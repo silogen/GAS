@@ -1,10 +1,10 @@
 {
   "defenseclaw": {
-    "version": "1.0.8",
+    "version": "1.0.12",
     "releases": "https://github.com/cisco-ai-defense/defenseclaw/releases",
-    "sha256": "c4c331c8d14d3eee1617554256b9fbdd7c7f146b62a6621cfca09ce885e428d1",
+    "sha256": "d03304b8cfccfbe5f55f846cc0d686a4cb01e25de1cb7fa95864272293c019d1",
     "git": "https://github.com/cisco-ai-defense/defenseclaw.git",
-    "commit": "ef28caa0e8381135b670508ef6e012af6edfc643"
+    "commit": "b27e7c6619263565c89f69eacba92f8ba271cd70"
   },
   "claude_code_linux": {
     "version": "2.1.317",

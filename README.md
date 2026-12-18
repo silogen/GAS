@@ -125,7 +125,10 @@ archive against the release's `SHA256SUMS` and its build provenance
 (`gh attestation verify`: signed by `release.yml` for that tag on a
 GitHub-hosted runner), unpacks it to `./gas-<version>` and runs its
 `install.sh` (arguments after `--` go to it, `install.sh` options below).
-`gas-<version>-linux-x86_64.spdx.json` beside it is its SBOM, and
+`gas-<version>-linux-x86_64.spdx.json` beside it is its SBOM,
+`linux-<tag>.tar.gz` the source of the session microVM's kernel (the
+archive's `prebuilt/microvm/SOURCES` says where the source of the guest's
+kernel and packages is), and
 `gas-<version>.sigstore.json` the signed provenance of every file in
 `SHA256SUMS`: both checks read it, so they do not depend on what GitHub still
 lists. v0.1.0 has no such file. Its checks look up GitHub's attestations
@@ -243,7 +246,7 @@ shell sources `env.sh`. Versions are pinned in
 [`stack/platforms/halo/versions.env`](./stack/platforms/halo/versions.env)
 (Rust is rustup stable).
 
-AXIS is built from `ROCm/axis` at `main` commit `a4cf70e`; set `AXIS_REF=main`
+AXIS is built from `ROCm/axis` at `main` commit `36e1c39`; set `AXIS_REF=main`
 to follow `main` instead. A GAS release carries AXIS's own nightly build of
 that commit, checked against the sha256 `versions.env` pins for it
 (`AXIS_NIGHTLY_SHA256`), and refuses another `AXIS_REF`. 0.4.0 is the first release with the

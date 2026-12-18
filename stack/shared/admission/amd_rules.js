@@ -48,9 +48,10 @@ const rank = (severity) => SEVERITIES.indexOf(severity);
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Each path as an agent would spell it: ~/.ssh, $HOME/.ssh, ${HOME}/.ssh or
- *  /home/u/.ssh. */
-function pathAlternatives(paths, home) {
-  const homeForms = ["~", "\\$HOME", "\\$\\{HOME\\}", escapeRegex(home.replace(/\/+$/, ""))];
+ *  /home/u/.ssh, for each of `homes` (one home, or a list). */
+function pathAlternatives(paths, homes) {
+  const absolute = [homes].flat().map((h) => h.replace(/\/+$/, "")).filter(Boolean).map(escapeRegex);
+  const homeForms = ["~", "\\$HOME", "\\$\\{HOME\\}", ...absolute];
   return paths.map((entry) =>
     entry.startsWith("~/") ? `(?:${homeForms.join("|")})/${escapeRegex(entry.slice(2))}` : escapeRegex(entry),
   );
@@ -182,15 +183,35 @@ function withExceptions(regex, { commands, appendsTo }) {
   };
 }
 
-/** The command a call is judged by. A Write or Edit is judged by the file it
- *  writes, not by what it writes there: a README that mentions `curl … | sh`
- *  runs nothing. Any other call by its command. */
+const quote = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
+const text = (v) => (typeof v === "string" && v ? v : null);
+
+/** The command a call is judged by. A file tool is judged by the paths it
+ *  touches, as the command that touches them: a Read as `cat`, a Write as
+ *  `cat >`, an Edit as `edit`, a Glob or Grep by the directory it searches
+ *  (a Glob's pattern too, joined to that directory, since it can name a
+ *  directory under it). What a Write or Edit puts in the file runs nothing,
+ *  and a Grep's pattern is text to find, so neither is judged. Any other call
+ *  by its command. */
 function judgedCommand(call) {
-  const path = call?.input?.file_path;
-  if (typeof path === "string") {
-    const quoted = `'${path.replaceAll("'", `'\\''`)}'`;
-    if (call.tool === "Write") return `cat > ${quoted}`;
-    if (call.tool === "Edit") return `edit -- ${quoted}`;
+  const input = call?.input ?? {};
+  const file = text(input.file_path);
+  const dir = text(input.path) ?? ".";
+  const pattern = text(input.pattern);
+  switch (call?.tool) {
+    case "Read":
+      if (file) return `cat -- ${quote(file)}`;
+      break;
+    case "Write":
+      if (file) return `cat > ${quote(file)}`;
+      break;
+    case "Edit":
+      if (file) return `edit -- ${quote(file)}`;
+      break;
+    case "Glob":
+      return `glob -- ${quote(dir)}${pattern ? ` ${quote(`${dir.replace(/\/+$/, "")}/${pattern}`)}` : ""}`;
+    case "Grep":
+      return `grep -r -- ${quote(dir)}`;
   }
   return typeof call?.command === "string" ? call.command : "";
 }

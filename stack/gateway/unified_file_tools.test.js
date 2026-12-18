@@ -5,7 +5,7 @@
 // The unified gateway's file tools (tool_plane/file_tools.js): offered on
 // /mcp unless GAS_FILE_TOOLS=off, and each call down run's path: the turn's
 // lease, the policy authority's verdict (DefenseClaw's on the call as Claude
-// Code's own tool, the AMD rules' on its shell form), the broker's receipt,
+// Code's own tool, the AMD rules' on the paths it touches), the broker's receipt,
 // then exec in the lease's workspace under the turn's envelope policy,
 // recorded with its tool and its contents as digests.
 
@@ -259,7 +259,7 @@ test("a write's and an edit's diff, as /mcp returns them, are the user's side to
   }, { exec: localExec });
 });
 
-test("the AMD rules judge the call's shell form: harness configuration and credential stores are refused before exec", async () => {
+test("the AMD rules judge the call's paths: harness configuration and credential stores are refused before exec", async () => {
   await withGateway({ GAS_POLICY_ENGINES: "amd" }, async ({ gw, execs }) => {
     const settings = await gw.runFileTool("write", { file_path: ".claude/settings.json", content: "{}" });
     assert.equal(settings.ran, false);
@@ -275,6 +275,25 @@ test("the AMD rules judge the call's shell form: harness configuration and crede
     assert.equal((await gw.runFileTool("read", { file_path: "README.md" })).ran, true);
     assert.equal((await gw.runFileTool("read", { file_path: ".claude/settings.json" })).ran, true, "reading it is not writing it");
     assert.equal(execs.length, 2);
+  });
+});
+
+test("the AMD rules judge a file tool by the paths it touches, under the harness's home in the session VM too", async () => {
+  await withGateway({ GAS_POLICY_ENGINES: "amd" }, async ({ gw, execs }) => {
+    for (const [name, args] of [
+      ["read", { file_path: "/home/harness/.ssh/id_rsa" }],
+      ["glob", { pattern: "*", path: "/home/harness/.ssh" }],
+      ["grep", { pattern: "PRIVATE KEY", path: `${homedir()}/.aws` }],
+    ]) {
+      const out = await gw.runFileTool(name, args);
+      assert.equal(out.ran, false, name);
+      assert.equal(out.event.block_reason, "policy", name);
+      assert.deepEqual([out.event.admission.engine.severity, out.event.admission.engine.rule_ids], ["HIGH", ["AMD-CRED-PATH"]], name);
+    }
+    assert.equal(execs.length, 0, "a refused call never reaches exec");
+
+    assert.equal((await gw.runFileTool("grep", { pattern: "~/.ssh/id_rsa" })).ran, true, "a grep pattern is not a path");
+    assert.equal((await gw.runFileTool("glob", { pattern: "**/*.md" })).ran, true);
   });
 });
 

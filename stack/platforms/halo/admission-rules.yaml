@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: MIT
 
 # AMD deskside admission rules, evaluated by stack/shared/admission/amd_rules.js
-# on every `run` call before the broker commits it, so before AXIS runs it.
+# on every `run` call and file tool call before the broker commits it, so
+# before AXIS runs it.
 #
 # AXIS decides what a command can touch; these decide whether it runs at all,
 # and the record names the rule that refused it. On today's AXIS policies the
@@ -26,7 +27,9 @@
 #                      command comes from the agent and can be long.
 #               path_from_axis_policy: deny
 #                      the AXIS policy's filesystem.deny entries, as written
-#                      with ~, $HOME, ${HOME} or the absolute home directory.
+#                      with ~, $HOME, ${HOME} or an absolute home directory:
+#                      the gateway's, the harness's in the session VM
+#                      (/home/harness) or a desk user's.
 #                      Keeping the list in one place means the rule and the
 #                      sandbox cannot drift apart.
 #             and optionally, beside either:
@@ -44,8 +47,12 @@
 #               except_appends_to: paths, spelled as in the deny list, that
 #                      any command may append to (>>). Needs except_commands.
 #
-# A Write or Edit file tool call is judged by the file it writes (`cat > path`,
-# `edit -- path`), not by its contents, which run nothing.
+# A file tool call is judged by the paths it touches, as the command that
+# touches them: a Read as `cat -- path`, a Write as `cat > path`, an Edit as
+# `edit -- path`, a Glob as `glob` of the directory it searches (and its
+# pattern under it), a Grep as `grep -r` of the directory it searches. What a
+# Write or Edit puts in the file runs nothing and a Grep's pattern is text to
+# find, so neither is judged.
 
 version: 1
 name: amd-deskside-default

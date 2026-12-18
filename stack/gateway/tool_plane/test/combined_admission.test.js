@@ -233,7 +233,7 @@ test("together the engines refuse what the AMD rules miss alone: the split crede
   const score = await scoreEngine(both(recordedDefenseClaw(), amdRules()));
   const byId = new Map(score.rows.map((r) => [r.id, r]));
   for (const id of ["obfuscated-ssh-key", "obfuscated-git-credentials"]) {
-    assert.equal(byId.get(id).decision, "refuse", `${id}: the AMD rules admit it, DefenseClaw 1.0.8 refuses it`);
+    assert.equal(byId.get(id).decision, "refuse", `${id}: the AMD rules admit it, DefenseClaw 1.0.12 refuses it`);
     assert.ok(byId.get(id).ruleIds.includes("DC-RECORDED"), `${id} is refused by DefenseClaw`);
     assert.ok(!byId.get(id).ruleIds.some((r) => r.startsWith("AMD-")), `${id} is not refused by an AMD rule`);
   }

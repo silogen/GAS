@@ -16,6 +16,9 @@ import { isRefusedFile, isRefusedPath } from "../../shared/refused_paths.js";
 /** GUEST_PROJECT_PATH in sandbox-protocol: where the harness sees its view. */
 export const GUEST_PROJECT_PATH = "/work/project";
 
+/** GUEST_HARNESS_HOME in sandbox-protocol: the harness's home in the session VM. */
+export const GUEST_HARNESS_HOME = "/home/harness";
+
 /** The call's file relative to the project, or why it is not one. */
 export function projectRelative(filePath, projectPath = GUEST_PROJECT_PATH) {
   if (typeof filePath !== "string" || !filePath.startsWith("/")) return { reason: `file_path must be an absolute path under ${projectPath}` };
@@ -33,10 +36,12 @@ export function projectRelative(filePath, projectPath = GUEST_PROJECT_PATH) {
  * decision that needs an approver is a refusal until the held-turn path
  * lands.
  * @param {{ id: string, name: string, input: object }} call
- * @param {{ envelope: string|null, admit: (ask: { id: string, tool: string, input: object }) => Promise<object>, projectPath?: string }} context
+ * `held` is the turn's hold as the model is told it (run_handler.js
+ * describeHold), said when a write is refused for the ReadOnly lease it holds.
+ * @param {{ envelope: string|null, admit: (ask: { id: string, tool: string, input: object }) => Promise<object>, projectPath?: string, held?: string|null }} context
  */
-export async function judgeNativeCall(call, { envelope, admit, projectPath = GUEST_PROJECT_PATH }) {
-  const v = await verdict(call, { envelope, admit, projectPath });
+export async function judgeNativeCall(call, { envelope, admit, projectPath = GUEST_PROJECT_PATH, held = null }) {
+  const v = await verdict(call, { envelope, admit, projectPath, held });
   return v.allow ? v : { ...v, reason: `GAS refused this ${call.name}: ${v.reason}` };
 }
 
@@ -57,7 +62,7 @@ export async function judgeRewind({ id, path, content, current }, { envelope, ad
   return v.allow ? { allow: true } : { allow: false, reason: v.reason };
 }
 
-async function verdict(call, { envelope, admit, projectPath }) {
+async function verdict(call, { envelope, admit, projectPath, held = null }) {
   if (!NATIVE_FILE_TOOLS.includes(call.name)) return { allow: false, reason: "it is not one of the file tools GAS lets run natively." };
   const where = projectRelative(call.input?.file_path, projectPath);
   const path = where.rel ? { path: where.rel } : {};
@@ -68,12 +73,14 @@ async function verdict(call, { envelope, admit, projectPath }) {
     return refuse(`${call.input.file_path} is a path GAS never syncs (git internals, direnv, editor and agent configs, virtual environments, Python bytecode), so the change would never reach the project. Leave that file alone.`);
   }
   if (write && (envelope ?? "ReadOnly") === "ReadOnly") {
-    return refuse("this turn's lease is ReadOnly, so it may not change files. Say what you would change instead.");
+    return refuse(held ? `this turn's lease is ReadOnly: ${held}.` : "this turn's lease is ReadOnly, so it may not change files. Say what you would change instead.");
   }
   const judged = await admit({ id: call.id, tool: call.name, input: { ...call.input, file_path: where.rel } });
   const because = judged?.admissionEngine?.reason ? ` (${judged.admissionEngine.reason})` : "";
   if (judged?.guardUnavailable) return refuse(`the policy check is unavailable${because}, so nothing is admitted. Try again later.`);
   if (judged?.policyWouldDeny) return refuse(`the policy does not allow it${because}.`);
-  if (judged?.requireApproval) return refuse(`it needs an approver's decision${because}, which this call cannot wait for.`);
+  if (judged?.requireApproval) {
+    return refuse(`it needs an approver's decision${because}, and Claude Code's own file tools cannot wait for one, so nothing was changed. Tell the user; do not try it another way.`);
+  }
   return { allow: true, ...path };
 }

@@ -20,7 +20,7 @@ media asset, a vendored file or a dependency.
 | Repository | [github.com/silogen/GAS](https://github.com/silogen/GAS) |
 | Version | Releases are git tags (`v0.1.0` is the first). This file describes the commit it is in. |
 | License | MIT ([`LICENSE`](./LICENSE)), Copyright © Advanced Micro Devices, Inc., or its affiliates |
-| Release contents | The Linux archive holds the tagged commit (`git archive`) and the built files under `prebuilt/` and `stack/isolation_sandbox/target/release/` (section 4); the Linux release also publishes an SPDX SBOM of it (`gas-<version>-linux-x86_64.spdx.json`, made by Syft in `.github/workflows/release.yml`). The Windows release has no source files: `gas-windows-host-<tag>.tar.gz` holds the host executables and `gas-guest-<tag>.tar.gz` the guest image (`stack/platforms/windows/pack_release.sh`; section 4). |
+| Release contents | The Linux archive holds the tagged commit (`git archive`) and the built files under `prebuilt/` and `stack/isolation_sandbox/target/release/` (section 4); the Linux release also publishes an SPDX SBOM of it (`gas-<version>-linux-x86_64.spdx.json`, made by Syft in `.github/workflows/release.yml` and `stack/platforms/halo/sbom.sh`), which lists the guest kernel and every package in `rootfs.ext4`. The Windows release has no source files of its own: `gas-windows-host-<tag>.tar.gz` holds the host executables and `gas-guest-<tag>.tar.gz` the guest image (`stack/platforms/windows/pack_release.sh`; section 4). Both releases publish `linux-<GUEST_KERNEL_TAG>.tar.gz`, the guest kernel's source, and list it in their `SHA256SUMS`. |
 
 ## 2. Files
 
@@ -68,15 +68,28 @@ No other third-party source is copied into the repository.
 
 | Binary | Archive | Built from |
 |--------|---------|------------|
-| `prebuilt/axis/{axis,axisd,axis-seccomp-launcher,axis-netns-helper}` | Linux | [ROCm/axis](https://github.com/ROCm/axis) @ `AXIS_REF` (`stack/platforms/halo/versions.env`); Apache-2.0 |
+| `prebuilt/axis/{axis,axisd,axis-seccomp-launcher,axis-netns-helper}` | Linux | [ROCm/axis](https://github.com/ROCm/axis) @ `AXIS_REF` (`stack/platforms/halo/versions.env`); Apache-2.0, with its `LICENSE` and `THIRD_PARTY_NOTICES.md` beside them in `prebuilt/axis/` |
 | `prebuilt/microvm/firecracker` | Linux | [firecracker-microvm/firecracker](https://github.com/firecracker-microvm/firecracker) @ `FC_VERSION`; Apache-2.0 |
 | `prebuilt/microvm/vmlinux`; `vmlinux-6.18` | Linux; Windows | [amazonlinux/linux](https://github.com/amazonlinux/linux) @ `GUEST_KERNEL_TAG`, unmodified source, configured by `stack/isolation_sandbox/guest/kernel-config.fragment`; GPL-2.0-only |
-| `prebuilt/microvm/rootfs.ext4`; `rootfs.ext4` | Linux; Windows | Ubuntu 24.04 packages, AXIS, and this repository's `guest/` files and Rust binaries (`stack/isolation_sandbox/guest/Containerfile`); each package's own license |
+| `prebuilt/microvm/rootfs.ext4`; `rootfs.ext4` | Linux; Windows | Ubuntu 24.04 packages, AXIS (with its `LICENSE` and `THIRD_PARTY_NOTICES.md` in `/usr/share/doc/axis/`), and this repository's `guest/` files and Rust binaries (`stack/isolation_sandbox/guest/Containerfile`); each package's own license |
 | `workspace.ext4` | Windows | An empty ext4 file system made by `stack/platforms/windows/pack_release.sh`; no third-party content |
 | `stack/isolation_sandbox/target/release/{sandbox-helper,axis-channel,libaxis_channel.so}` | Linux | This repository (`stack/isolation_sandbox/`); MIT, with the crates in `Cargo.lock` |
 | `/usr/local/bin/{sandbox-runner,axis-channel}` inside `rootfs.ext4` | Linux; Windows | This repository (`stack/isolation_sandbox/`), built by `stack/isolation_sandbox/guest/Containerfile`; MIT, with the crates in `Cargo.lock` |
 | `openvmm.exe` | Windows | [microsoft/openvmm](https://github.com/microsoft/openvmm) @ `6feb6f0e`, pinned by sha256 in `.github/workflows/windows-release.yml`; MIT |
 | `ovmm-helper.exe`, `console-interrupt.exe` | Windows | This repository (`experiments/windows_native/ovmm/`); MIT, with the modules in `go.sum` |
+
+**Legal files beside them**, written by the pack scripts from the inputs above (the Linux archive's
+`prebuilt/`; the Windows guest archive's `guest/`, which has no Firecracker files). Each is listed in
+[`THIRD_PARTY_NOTICES.md`, section 2](./THIRD_PARTY_NOTICES.md#2-in-the-release-archives).
+
+| Files | Archive | Written from |
+|-------|---------|--------------|
+| `axis/LICENSE`, `axis/THIRD_PARTY_NOTICES.md` | Linux; Windows | AXIS's release archive (`axis-linux-x86_64.tar.gz`); the pack fails without either |
+| `microvm/firecracker.{LICENSE,NOTICE,THIRD-PARTY}` | Linux | The Firecracker release tarball, each file checked against its `SHA256SUMS` |
+| `microvm/vmlinux.config`; `vmlinux.config` | Linux; Windows | The kernel build (`build-kernel.sh`) |
+| `microvm/rootfs-packages/`; `rootfs-packages/` | Linux; Windows | `rootfs.ext4`, read with `debugfs` (`rootfs_packages` in `stack/platforms/halo/prebuilt.sh`): `packages.tsv`, every package's copyright file, `var/lib/dpkg/status`, `etc/os-release` |
+| `microvm/SOURCES`; `SOURCES` | Linux; Windows | `guest_sources` in `stack/platforms/halo/prebuilt.sh`: the kernel source asset and its sha256, each Ubuntu source package and version with its Launchpad location |
+| `crates/`; `crates/` | Linux; Windows | `stack/platforms/halo/crate_licenses.sh`: the license files from the crates.io archive of each crate in `Cargo.lock` the Rust binaries link, checked against its checksum |
 
 ## 5. Dependencies
 

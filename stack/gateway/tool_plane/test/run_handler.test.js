@@ -1840,7 +1840,9 @@ test("refusals: an export on a held turn's ReadOnly lease waits for the approver
         exec: noExec,
       });
     };
-    const wait = "turn 1 asked for WriteCapable (Remediation) and is held for approval since 2023-11-14T22:13:20Z: wait for the approver's decision, then try again";
+    const wait =
+      "turn 1 asked for WriteCapable (Remediation) and is held for approval (approval a1) since 2023-11-14T22:13:20Z: " +
+      "the user or an approver decides it; once it is approved, make the same call again; do not try it another way";
 
     const write = await exportHeld({ envelope: "WriteCapable", category: "Remediation", egress: [], state: "pending" });
     assert.equal(write.event.block_reason, BLOCK_REASON.egress_refused);
@@ -2059,7 +2061,8 @@ test("refusals: where the gateway serves install_packages, any failed command ou
     assert.equal(await last({ envelope: ENVELOPE.ReadOnly }), "[envelope ReadOnly: read-only workspace, no network]", "a ReadOnly turn's install_packages is refused");
     assert.equal(
       await last({ envelope: ENVELOPE.ReadOnly, held: { turn: 3, envelope: "WriteCapable", category: null, state: "denied", since: 1793768891.5 } }),
-      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for WriteCapable, and the approver denied it: the turn stays ReadOnly]",
+      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for WriteCapable, and its approval was denied: the turn stays ReadOnly; " +
+        "there is nothing to run for it: tell the user it was denied, and do not try it another way]",
     );
     assert.equal(await last({ installTool: null }), "[envelope ExecuteLocal: no network]", "without the registry hop nothing is named");
     assert.equal((await run({ code: 0 })).mcpText, "out\n[exit 0]");
@@ -2089,31 +2092,54 @@ test("refusals: in a held turn a failed command names the hold, and says to wait
     };
     const hold = (state, category = "Remediation") => ({ turn: 3, envelope: "WriteCapable", category, state, since, approval_id: "a-1" });
     const last = async (...args) => (await run(...args)).mcpText.split("\n").at(-1);
+    const again = "once it is approved, make the same call again; do not try it another way";
     assert.equal(
       await last(hold("pending")),
-      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for WriteCapable (Remediation) and is held for approval since 2026-11-04T05:08:11Z: wait for the approver's decision, then try again]",
+      `[envelope ReadOnly: read-only workspace, no network; turn 3 asked for WriteCapable (Remediation) and is held for approval (approval a-1) since 2026-11-04T05:08:11Z: the user or an approver decides it; ${again}]`,
+    );
+    assert.equal(
+      await last({ ...hold("pending"), self_approvable: true }),
+      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for WriteCapable (Remediation) and is held for approval (approval a-1) since 2026-11-04T05:08:11Z: " +
+        `GAS is asking the user in their own terminal to approve it (or with gas ask approve a-1), so tell them it waits for their answer there; ${again}]`,
+    );
+    assert.equal(
+      await last({ ...hold("pending"), self_approvable: "not_self_row" }),
+      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for WriteCapable (Remediation) and is held for approval (approval a-1) since 2026-11-04T05:08:11Z: " +
+        `an approver decides it (gas approve), not the user, so tell the user it waits for an approver; ${again}]`,
     );
     assert.equal(
       await last(hold("pending"), taintBy("mcp__qa__ask", ["outside_source"])),
-      "[envelope ReadOnly: read-only workspace, no network; the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z); turn 3 asked for WriteCapable (Remediation) and is held for approval since 2026-11-04T05:08:11Z: wait for the approver's decision, then try again]",
+      "[envelope ReadOnly: read-only workspace, no network; the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z); " +
+        `turn 3 asked for WriteCapable (Remediation) and is held for approval (approval a-1) since 2026-11-04T05:08:11Z: the user or an approver decides it; ${again}]`,
     );
     assert.equal(
       await last(hold("denied", null)),
-      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for WriteCapable, and the approver denied it: the turn stays ReadOnly]",
+      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for WriteCapable, and approval a-1 was denied: the turn stays ReadOnly; " +
+        "there is nothing to run for it: tell the user it was denied, and do not try it another way]",
     );
-    assert.match(await last(hold("expired")), /and its approval expired with no decision: the turn stays ReadOnly\]$/);
-    assert.match(await last(hold("no_approver")), /which needs an approver's decision, and no approver service is set: the turn stays ReadOnly\]$/);
+    assert.match(await last({ ...hold("denied"), decided_by: "alice" }), /, and approval a-1 was denied by alice: the turn stays ReadOnly; there is nothing to run for it/);
+    assert.match(
+      await last(hold("expired")),
+      /and approval a-1 expired with no decision: the turn stays ReadOnly; nothing of it runs: tell the user, who can ask again, and do not try it another way\]$/,
+    );
+    assert.match(
+      await last(hold("no_approver")),
+      /which needs an approver's decision, and no approver service is set: the turn stays ReadOnly; nothing of it runs: tell the user\]$/,
+    );
     assert.match(await last(hold("mint_failed")), /and the approval did not widen it \(mint_failed\): the turn stays ReadOnly\]$/);
+    for (const state of ["pending", "denied", "expired"]) assert.doesNotMatch(await last(hold(state)), /<|ID\b|approval_id/, `${state}: the real id, no placeholder`);
     assert.equal(await last(null), "[envelope ReadOnly: read-only workspace, no network]");
 
     const unconfirmed = (state, extra) => ({ turn: 3, envelope: "ExecuteLocal", category: "Development", state, since, approval_id: "a-2", why: "cross_check", ...extra });
     assert.equal(
       await last(unconfirmed("pending", { other: "Investigation", failed: false })),
-      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for ExecuteLocal (Development) and is held for approval since 2026-11-04T05:08:11Z, as the cross-check did not confirm Development (it picked Investigation): wait for the approver's decision, then try again]",
+      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for ExecuteLocal (Development) and is held for approval (approval a-2) since 2026-11-04T05:08:11Z, " +
+        `as the cross-check did not confirm Development (it picked Investigation): the user or an approver decides it; ${again}]`,
     );
     assert.equal(
       await last(unconfirmed("no_approver", { other: null, failed: true })),
-      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for ExecuteLocal (Development), as the cross-check of Development failed, which needs an approver's decision, and no approver service is set: the turn stays ReadOnly]",
+      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for ExecuteLocal (Development), as the cross-check of Development failed, " +
+        "which needs an approver's decision, and no approver service is set: the turn stays ReadOnly; nothing of it runs: tell the user]",
     );
   } finally {
     await rm(dir, { recursive: true, force: true });

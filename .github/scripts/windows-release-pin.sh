@@ -46,5 +46,5 @@ if printf '%s\n' "$changed" | grep -qx "$pin"; then
 fi
 echo "::error file=$pin::these change what the Windows release is built from, but $pin still pins $(sed -n 's/.*"tag": *"\([^"]*\)".*/\1/p' "$pin" | head -1):"
 printf '%s\n' "$built_from" | sed 's/^/  /'
-echo "Pack a new release (stack/platforms/windows/pack_release.sh) and commit its artifacts.json in this PR."
+echo "Tag a new windows-v* release (windows-release.yml packs it) and commit its artifacts.json in this PR."
 exit 1

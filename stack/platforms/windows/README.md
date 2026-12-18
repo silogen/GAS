@@ -53,7 +53,7 @@ which holds the corporate proxy's root; Git's own store does not, and the
 clone fails with "SSL peer certificate ... was not OK".
 
 `install` downloads the release named in [`artifacts.json`](./artifacts.json)
-(the host tools and the guest image) and DefenseClaw 1.0.8, the version
+(the host tools and the guest image) and DefenseClaw 1.0.12, the version
 Linux runs ([`versions.json`](./versions.json)), and refuses
 anything whose sha256 differs from the pin. The GAS repo is private, so the
 release download signs in as you: with `GITHUB_TOKEN`, `gh`, or the GitHub
@@ -243,8 +243,10 @@ managed device; enterprise policy may forbid virtualization.
 - **The release is a preview.** Each `windows-v*` release is a GitHub
   prerelease; `artifacts.json` names the one this clone uses. CI
   (`.github/workflows/windows-release.yml`) builds the host tools, with
-  `openvmm.exe` from OpenVMM's CI build; the guest image is
-  `guest/build-rootfs.sh`'s build on Linux, attached by hand. A GAS release
+  `openvmm.exe` from OpenVMM's CI build, and packs the guest image from the
+  session microVM's kernel and rootfs in a GAS Linux release or nightly, which
+  must have been built from the same sandbox sources. Both archives carry `LICENSE` and
+  `THIRD_PARTY_NOTICES.md`. A GAS release
   (`vX.Y.Z`, `.github/workflows/release.yml`) has no Windows archive of its
   own: on Windows it is that tag's source, whose `artifacts.json` names the
   `windows-v*` release `install` downloads.

@@ -13,10 +13,11 @@
 // Code's own Read, Write, Edit, Glob or Grep (shared/admission/defenseclaw.js)
 // with exactly the arguments its schemas for those tools accept, so its path
 // and content rules apply to the call itself rather than to a shell string.
-// The AMD rules read a command, so they get the shell command a person would
-// type for the call (cat for read, a heredoc for write, grep for grep), which
-// carries the path and the content where their rules look. An approver sees
-// that command too.
+// The AMD rules judge the call by the paths it touches (a read as cat of its
+// file, glob and grep by the directory they search), not by what a write puts
+// in the file or the text a grep looks for (shared/admission/amd_rules.js).
+// An approver sees the shell command a person would type for the call (cat
+// for read, a heredoc for write, grep for grep).
 //
 // What runs. A fixed program (FILE_TOOL_SCRIPT, python3 in isolated mode: no
 // environment variables, no site packages, nothing on sys.path from the

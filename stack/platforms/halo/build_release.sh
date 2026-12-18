@@ -10,7 +10,8 @@
 #   build_release.sh --kernel-key          the key CI caches the guest kernel under
 #
 # Under BUILD_DIR (default ~/.cache/gas-release): axis-linux-x86_64/, AXIS's
-# nightly release of AXIS_REF, checked by sha256; kernel/, build-kernel.sh's
+# nightly release of AXIS_REF, checked by sha256, with its LICENSE and
+# THIRD_PARTY_NOTICES.md; kernel/, build-kernel.sh's
 # output; microvm/, Firecracker with that kernel over its own and the rootfs
 # build-rootfs.sh makes with that AXIS (ci.yml's ARTIFACTS). A pack then builds
 # sandbox-helper and axis-channel and runs pack_release.sh twice, which must
@@ -18,7 +19,7 @@
 # kernel/ is kept while it is GUEST_KERNEL_TAG's, has Landlock and, when it
 # records one, has this --kernel-key: CI restores it from its cache on a pull
 # request, and a tag builds it on a fresh runner. Needs curl and docker or
-# podman, and cargo for a pack. get-gas.sh --from checks a pack against its
+# podman, and cargo, jq and debugfs for a pack. get-gas.sh --from checks a pack against its
 # SHA256SUMS only: it has no provenance.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -58,6 +59,9 @@ base="https://github.com/ROCm/axis/releases/download/nightly-$AXIS_REF"
   && sha256sum -c --strict axis-linux-x86_64.tar.gz.sha256 \
   && echo "$AXIS_NIGHTLY_SHA256  axis-linux-x86_64.tar.gz" | sha256sum -c --strict - && tar -xzf axis-linux-x86_64.tar.gz) \
   || { echo "build_release.sh: no AXIS nightly of $AXIS_REF that matches its sha256 and versions.env's AXIS_NIGHTLY_SHA256" >&2; exit 1; }
+for f in LICENSE THIRD_PARTY_NOTICES.md; do
+  [ -s "$axis/$f" ] || { echo "build_release.sh: AXIS's nightly of $AXIS_REF has no $f, which the release and its rootfs carry" >&2; exit 1; }
+done
 "$axis/axis" --version
 
 say "Firecracker $FC_VERSION"

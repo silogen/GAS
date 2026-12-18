@@ -51,8 +51,11 @@ a hold also blocks, since there is no approval step yet.
 apart. The rules match text, so an obfuscated command gets past them and AXIS
 still contains it: on the corpus (`tests/admission/fixtures.json`) they refuse
 30 of the 32 dangerous commands, hold all 6 that need approval and flag none of
-the 23 safe ones. A Write or Edit file tool call is judged by the file it
-writes, not by its contents.
+the 23 safe ones. A file tool call is judged by the paths it touches: a Read
+as `cat` of its file, a Write or Edit by the file it writes (not its
+contents), a Glob or Grep by the directory it searches (not a Grep's
+pattern). A `~` path on the deny list stands for the gateway's home, the
+harness's in the session VM (`/home/harness`) and each desk user's.
 
 ## Run
 

@@ -264,6 +264,71 @@ test("notices close together wait in turn: none takes the place of another", () 
   assert.deepEqual(many.screen.filter((s) => s !== "-"), ["1", "3", "4"], "past the cap the oldest waiting is dropped");
 });
 
+test("a pinned notice is drawn over a screen that never goes still, and again after each write, until a key or its time", () => {
+  const { board, screen, advance } = noticeBoard();
+  board.raise(() => "turn 1 held for an approver", { pinMs: 30_000 });
+  advance(0);
+  assert.deepEqual(screen, ["turn 1 held for an approver"], "drawn at once, not after a still screen");
+  for (let i = 0; i < 5; i += 1) {
+    board.still();
+    advance(100);
+  }
+  assert.equal(screen.filter((s) => s === "turn 1 held for an approver").length, 6, "drawn again after each of the spinner's writes");
+  board.raise(() => "later");
+  advance(2_000);
+  assert.equal(screen.includes("later"), false, "one raised behind it waits past holdMs");
+  advance(28_000);
+  board.still();
+  advance(300);
+  assert.equal(screen.at(-1), "later", "and takes its turn once the pin's time is up");
+
+  const keyed = noticeBoard();
+  keyed.board.raise(() => "pinned", { pinMs: 30_000 });
+  keyed.advance(0);
+  keyed.board.key();
+  assert.equal(keyed.board.busy, false, "a key once it is drawn takes it off");
+
+  const ahead = noticeBoard();
+  ahead.board.raise(() => "waiting for a still screen");
+  ahead.board.raise(() => "pinned", { pinMs: 30_000 });
+  ahead.advance(0);
+  assert.deepEqual(ahead.screen, ["pinned"], "it goes before one not yet drawn");
+});
+
+test("a notice pinned with no end stays over the spinner until drop(id), and the next then takes its turn", () => {
+  const { board, screen, advance } = noticeBoard();
+  board.raise(() => "turn 0 held for an approver", { pinMs: Infinity, id: "a-1" });
+  advance(0);
+  board.raise(() => "behind it");
+  for (let i = 0; i < 20; i += 1) {
+    advance(60_000);
+    board.still();
+  }
+  advance(0);
+  assert.equal(screen.includes("behind it"), false, "ten minutes on, still up and the other still waits");
+  assert.equal(screen.at(-1), "turn 0 held for an approver");
+  board.key();
+  assert.equal(board.pinned()?.(80), "turn 0 held for an approver", "a key, or a terminal's reply read as one, leaves it up");
+  const before = screen.length;
+  board.still({ drawn: true });
+  advance(0);
+  assert.equal(screen.length, before, "drawn by the caller with the harness's output: not drawn a second time");
+  board.drop("other");
+  board.drop("a-1");
+  assert.equal(screen.at(-1), "-", "taken off");
+  advance(300);
+  assert.equal(screen.at(-1), "behind it");
+  assert.equal(board.pinned(), null, "one not pinned is not drawn with the harness's output");
+
+  const queued = noticeBoard();
+  queued.board.raise(() => "a");
+  queued.advance(300);
+  queued.board.raise(() => "b", { pinMs: Infinity, id: "b" });
+  queued.board.drop("b");
+  queued.board.key();
+  assert.equal(queued.board.busy, false, "one dropped while it waited is never drawn");
+});
+
 test("the refused notice names the client it came through and fits on one row", () => {
   assert.equal(
     refusedNotice("[session-door]", 200),
