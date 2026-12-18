@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +22,8 @@ import { callFor, scoreEngine } from "../../../shared/admission/fixtures.js";
 import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
-import { connectorAdmission } from "../admission.js";
+import { agentHomes, connectorAdmission } from "../admission.js";
+import { GUEST_HARNESS_HOME } from "../native_files.js";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const AXIS_POLICY = join(HERE, "..", "..", "..", "platforms", "halo", "axis-policy-native.yaml");
@@ -160,6 +161,26 @@ test("the gateway's engine knows the harness's home in the session VM", async ()
   });
   assert.equal(judged.policyWouldDeny, true);
   assert.deepEqual([judged.admissionEngine.severity, judged.admissionEngine.rule_ids], ["HIGH", ["AMD-CRED-PATH"]]);
+});
+
+test("agentHomes: the gateway's own, the harness's in the session VM, and each desk user's", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "amd-homes-"));
+  try {
+    const accounts = { alice: "/home/alice", bob: "/srv/bob", gas: "/var/lib/gas" };
+    const homes = (env) => agentHomes(env, { ownHome: "/var/lib/gas", lookupHome: (name) => accounts[name] ?? null });
+    assert.deepEqual(homes({}), ["/var/lib/gas", GUEST_HARNESS_HOME]);
+    assert.deepEqual(homes({ AXIS_USER: "alice" }), ["/var/lib/gas", GUEST_HARNESS_HOME, "/home/alice"]);
+    const file = join(dir, "desk-users");
+    await writeFile(file, "# desk users\nalice\nbob\nnobody\n");
+    assert.deepEqual(
+      homes({ AXIS_USER: "alice", GATEWAY_DESK_USERS_FILE: file }),
+      ["/var/lib/gas", GUEST_HARNESS_HOME, "/home/alice", "/srv/bob"],
+      "an account the user database does not know adds no home",
+    );
+    assert.deepEqual(homes({ AXIS_USER: "gas", GATEWAY_DESK_USERS_FILE: join(dir, "missing") }), ["/var/lib/gas", GUEST_HARNESS_HOME]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("the digest covers the AXIS policy as well as the rules", () => {

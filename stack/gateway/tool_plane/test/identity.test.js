@@ -10,7 +10,7 @@ import { userInfo } from "node:os";
 import { makeSessionId, SessionIdentity, resolveUser } from "../identity.js";
 import { ProxyIdentity } from "../../inference_plane/identity.js";
 import { identityFromWire, identityToWire } from "../../../broker/identity_wire.js";
-import { accountForUid } from "../../../shared/identity_utils.js";
+import { accountForUid, homeOfAccount } from "../../../shared/identity_utils.js";
 
 test("makeSessionId honors injected session", () => {
   assert.equal(makeSessionId("my-sess"), "my-sess");
@@ -268,4 +268,13 @@ test("accountForUid reads the user database's line for that uid, and nothing els
   assert.equal(accountForUid(1001, { lookup: line("bob:x:1002:1002::/home/bob:/bin/bash") }), null, "another uid's line");
   assert.equal(accountForUid(1001, { lookup: line("malformed") }), null);
   assert.equal(accountForUid(-1, { lookup: line("root:x:0:0::/root:/bin/bash") }), null);
+});
+
+test("homeOfAccount reads the home from the user database's line for that name, and nothing else", () => {
+  const line = (s) => () => s;
+  assert.equal(homeOfAccount("bob", { lookup: line("bob:x:1001:1001:Bob:/home/bob:/bin/bash\n") }), "/home/bob");
+  assert.equal(homeOfAccount("bob", { lookup: line("") }), null);
+  assert.equal(homeOfAccount("bob", { lookup: line("alice:x:1002:1002::/home/alice:/bin/bash") }), null, "another account's line");
+  assert.equal(homeOfAccount("bob", { lookup: line("bob:x:1001:1001::::") }), null, "no home");
+  assert.equal(homeOfAccount("", { lookup: line("bob:x:1001:1001::/home/bob:/bin/bash") }), null);
 });
