@@ -3361,9 +3361,9 @@ ledger, which stays the record.
   `evaluator_name` (the engine, or `gas`), `check_stage` `pre`, `applies_to`
   (`tool_call`, or `trace_call` for the prompt), `action` (`deny` for a
   refusal or hold, else `observe`), `matched` and `error_message` (an engine
-  that gave no verdict); its input and output are in the conventions' parts
-  form (`[{"role", "parts": [{"type": "text", "content"}]}]`), the only one
-  Splunk reads for a control span. Splunk allows no span under a control span, so a
+  that gave no verdict). Splunk shows a control span's output as its
+  `agent_control` action and match and does not show its input, so what a
+  check judged is also `gas.policy.checked`. Splunk allows no span under a control span, so a
   check with engines under it is `workflow`. Under a tool call's
   `execute_tool`: `apply_guardrail gas tool_call`, the combined verdict
   (`gas.policy.decision`, `gas.policy.decided_by`, the engines whose verdict

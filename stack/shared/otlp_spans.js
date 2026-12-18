@@ -90,8 +90,6 @@ const TOOL_ROWS = {
 
 const withheld = (what) => `[withheld by GAS: ${what}]`;
 const messages = (role, content) => JSON.stringify([{ role, content }]);
-// A control span's input is read only in the GenAI conventions' parts form.
-const partsMessages = (role, content) => JSON.stringify([{ role, parts: [{ type: "text", content }] }]);
 const said = (c) => (typeof c?.text === "string" ? `${c.text}${c.truncated ? `\n[cut by GAS at ${c.text.length} of ${c.chars} chars]` : ""}` : null);
 const nanos = (seconds) => BigInt(Math.round(seconds * 1e6)) * 1000n;
 const plural = (n, word) => `${n ?? "?"} ${word}${n === 1 ? "" : "s"}`;
@@ -669,8 +667,9 @@ function controlShape({ name, event, summary, attributes, failed, guard = null, 
       ...(leaf ? agentControl(leaf) : {}),
       ...attributes,
       "gas.policy.summary": summary,
-      "gen_ai.input.messages": (leaf ? partsMessages : messages)("user", input ?? `[GAS policy: ${event}]`),
-      "gen_ai.output.messages": (leaf ? partsMessages : messages)("assistant", summary),
+      "gas.policy.checked": input,
+      "gen_ai.input.messages": messages("user", input ?? `[GAS policy: ${event}]`),
+      "gen_ai.output.messages": messages("assistant", summary),
       ...failed?.attributes,
     },
     status: failed?.status ?? null,

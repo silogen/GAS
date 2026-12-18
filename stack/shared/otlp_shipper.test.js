@@ -444,10 +444,10 @@ test("each policy check is a control span: admission and its engines under execu
     .map((k) => dcSpan.span.attributes[k]), ["control", "defenseclaw", "pre", "tool_call", "observe", false], "an engine's check is a leaf, so a Splunk control span");
   assert.deepEqual([admission.span.attributes["gen_ai.operation.name"], admission.span.attributes["galileo.span.kind"]], ["apply_guardrail", undefined],
     "admission has its engines under it, so it is not one");
-  const said = (c) => { const [m] = JSON.parse(c.span.attributes["gen_ai.input.messages"]); return m.parts?.[0]?.content ?? m.content; };
-  assert.deepEqual(admitted.map(said), ["ls", "ls", "ls", "ls"], "each check's input is the command it judged");
-  assert.deepEqual(JSON.parse(dcSpan.span.attributes["gen_ai.input.messages"]), [{ role: "user", parts: [{ type: "text", content: "ls" }] }],
-    "a control span's, in the parts form Splunk reads for one");
+  assert.deepEqual(admitted.map((c) => JSON.parse(c.span.attributes["gen_ai.input.messages"])[0].content), ["ls", "ls", "ls", "ls"],
+    "each check's input is the command it judged");
+  assert.deepEqual(admitted.map((c) => c.span.attributes["gas.policy.checked"]), ["ls", "ls", "ls", "ls"],
+    "and so is gas.policy.checked, which Splunk shows for a control span, whose input it does not");
   assert.deepEqual(["gas.policy.engine", "gas.policy.stage", "gas.policy.decision", "gas.policy.version", "gas.policy.evaluation_id", "gas.policy.latency_ns", "gas.timing"]
     .map((k) => dcSpan.span.attributes[k]), ["defenseclaw", "command", "admit", "1.0.12", "ev-1", 25e6, "reconstructed"]);
   assert.equal(amdSpan.span.attributes["gas.policy.summary"], "AMD rules amd-deskside-default@1 admitted");
@@ -514,7 +514,7 @@ test("each policy check is a control span: admission and its engines under execu
   assert.deepEqual(["gas.policy.engine", "gas.policy.stage", "gas.policy.class", "gas.timing"].map((k) => prompt.span.attributes[k]),
     ["defenseclaw", "prompt", "clean", "reconstructed"]);
   assert.deepEqual(["agent_control.applies_to", "agent_control.action"].map((k) => prompt.span.attributes[k]), ["trace_call", "observe"]);
-  assert.match(JSON.parse(prompt.span.attributes["gen_ai.input.messages"])[0].parts[0].content, /withheld by GAS: the prompt of turn 0/,
+  assert.match(prompt.span.attributes["gas.policy.checked"], /withheld by GAS: the prompt of turn 0/,
     "its input is the prompt, withheld when the ledger has no text");
   const [bad] = decisionSpansOfRow(classified({ ...ask, class: "CRITICAL", verdict: "refuse", severity: "CRITICAL", rule_ids: ["JB-1"] }));
   assert.deepEqual([bad.span.attributes["gas.policy.decision"], bad.span.status], ["refuse", null]);
