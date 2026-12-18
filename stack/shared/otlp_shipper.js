@@ -159,8 +159,30 @@ export async function shipOtlp({
         WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') IN ('llm.request', 'axis.turn_end')
           AND id <= ? ORDER BY id`,
     );
-    const closesTurn = (traceId, id) =>
-      closersOfTrace.all(traceId, id).find((r) => closesTurnKind(JSON.parse(r.data)))?.id === id;
+    const firstCloser = (traceId, id) => closersOfTrace.all(traceId, id).find((r) => closesTurnKind(JSON.parse(r.data)))?.id ?? null;
+    const turnBetween = db.prepare(
+      `SELECT id FROM events
+        WHERE id > ? AND id < ? AND json_extract(data, '$.event') = 'llm.turn_classified' AND json_extract(data, '$.identity.session') = ?
+        LIMIT 1`,
+    );
+    // A turn the session's next turn already ended (turnRootOfRow) is not
+    // ended again by a closer that comes after it.
+    const closesTurn = (traceId, id) => {
+      if (firstCloser(traceId, id) !== id) return false;
+      const open = turnOpener(traceId);
+      return !open || !turnBetween.get(open.id, id, open.data.identity?.session ?? null);
+    };
+    const lastTurn = db.prepare(
+      `SELECT id, data FROM events
+        WHERE id < ? AND json_extract(data, '$.event') = 'llm.turn_classified' AND json_extract(data, '$.identity.session') = ?
+        ORDER BY id DESC LIMIT 1`,
+    );
+    const openTurnBefore = (id, session) => {
+      const row = lastTurn.get(id, session);
+      if (!row) return null;
+      const t = { id: row.id, data: JSON.parse(row.data) };
+      return firstCloser(t.data.trace_id, id) === null ? t : null;
+    };
     const rootOfTrace = db.prepare(
       `SELECT json_extract(data, '$.parent_span_id') AS root FROM events
         WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') IN ('llm.turn_classified', 'llm.request')
@@ -231,7 +253,7 @@ export async function shipOtlp({
         const span = spanOfRow(r, { turnRoot, toolName, turnAt });
         if (span) converted.push(span, ...decisionSpansOfRow(r, { turnRoot, toolName, turnAt }));
         else untraced += 1;
-        const root = turnRootOfRow(r, { turnOpener, closesTurn, turnAnswer });
+        const root = turnRootOfRow(r, { turnOpener, closesTurn, turnAnswer, openTurnBefore });
         if (root) converted.push(root);
       }
       const outgoing = spanSet === "all" ? converted : converted.filter((c) => c.genai);

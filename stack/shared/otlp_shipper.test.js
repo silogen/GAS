@@ -432,16 +432,24 @@ test("each policy check is a control span: admission and its engines under execu
     { name: "apply_guardrail amd-rules tool_call", parent: admission.span.spanId, start: ns(99.77), end: ns(99.775) },
     { name: "sandbox run", parent: CALL, start: ns(99.8), end: ns(100) },
   ], "the engines run side by side from admission's start; the run follows admission");
-  assert.deepEqual([tool.startNs, tool.endNs, tool.attributes["gas.run.duration_ms"], tool.attributes["gas.admission.duration_ms"]],
-    [ns(99.77), ns(100), 200, 30], "execute_tool covers admission and the run; the run's own length is an attribute");
+  assert.deepEqual([tool.startNs, tool.endNs, tool.attributes["gas.run.duration_ns"], tool.attributes["gas.admission.duration_ns"]],
+    [ns(99.77), ns(100), 200e6, 30e6], "execute_tool covers admission and the run; their lengths are attributes, in nanoseconds as Splunk reads them");
   assert.ok(admitted.every((c) => c.genai && c.span.attributes["gas.span.type"] === "control" && c.span.traceId === T && c.span.status === null
     && c.span.attributes["gas.ledger.row"] === 7 && c.span.attributes["gen_ai.conversation.id"] === "s"));
   assert.deepEqual(admission.span.attributes["gas.policy.decided_by"], ["defenseclaw", "amd-rules"]);
   assert.deepEqual(["gen_ai.operation.name", "gen_ai.guardian.name", "gen_ai.guardian.version", "gen_ai.security.target.type", "gen_ai.security.decision.type",
     "gen_ai.security.decision.reason", "gen_ai.security.policy.id"].map((k) => dcSpan.span.attributes[k]),
-  ["apply_guardrail", "defenseclaw", "1.0.12", "tool_call", "allow", null, "sha256:dc"], "the GenAI draft's apply_guardrail attributes");
-  assert.deepEqual(["gas.policy.engine", "gas.policy.stage", "gas.policy.decision", "gas.policy.version", "gas.policy.evaluation_id", "gas.policy.latency_ms", "gas.timing"]
-    .map((k) => dcSpan.span.attributes[k]), ["defenseclaw", "command", "admit", "1.0.12", "ev-1", 25, "reconstructed"]);
+  ["control", "defenseclaw", "1.0.12", "tool_call", "allow", null, "sha256:dc"], "the GenAI draft's apply_guardrail attributes, on a Splunk control span");
+  assert.deepEqual(["galileo.span.kind", "agent_control.control_name", "agent_control.check_stage", "agent_control.applies_to", "agent_control.action", "agent_control.matched"]
+    .map((k) => dcSpan.span.attributes[k]), ["control", "defenseclaw", "pre", "tool_call", "observe", false], "an engine's check is a leaf, so a Splunk control span");
+  assert.deepEqual([admission.span.attributes["gen_ai.operation.name"], admission.span.attributes["galileo.span.kind"]], ["apply_guardrail", undefined],
+    "admission has its engines under it, so it is not one");
+  const said = (c) => { const [m] = JSON.parse(c.span.attributes["gen_ai.input.messages"]); return m.parts?.[0]?.content ?? m.content; };
+  assert.deepEqual(admitted.map(said), ["ls", "ls", "ls", "ls"], "each check's input is the command it judged");
+  assert.deepEqual(JSON.parse(dcSpan.span.attributes["gen_ai.input.messages"]), [{ role: "user", parts: [{ type: "text", content: "ls" }] }],
+    "a control span's, in the parts form Splunk reads for one");
+  assert.deepEqual(["gas.policy.engine", "gas.policy.stage", "gas.policy.decision", "gas.policy.version", "gas.policy.evaluation_id", "gas.policy.latency_ns", "gas.timing"]
+    .map((k) => dcSpan.span.attributes[k]), ["defenseclaw", "command", "admit", "1.0.12", "ev-1", 25e6, "reconstructed"]);
   assert.equal(amdSpan.span.attributes["gas.policy.summary"], "AMD rules amd-deskside-default@1 admitted");
   assert.deepEqual(["gas.policy.engine", "gas.policy.decision", "gas.policy.summary"].map((k) => run.span.attributes[k]),
     ["axis", "enforced", "ran for 200 ms in firecracker, exit 0; AXIS enforced policy e22d2c0278ce"]);
@@ -460,13 +468,16 @@ test("each policy check is a control span: admission and its engines under execu
     "a refusal is a decision, not an error");
   assert.equal(refused[1].span.attributes["gas.policy.summary"], "DefenseClaw 1.0.12 refused, severity CRITICAL, rules PATH-SSH-KEY");
   assert.deepEqual(refused.map((c) => c.span.attributes["gen_ai.security.decision.type"]), ["deny", "deny", "deny"]);
-  assert.equal(refused[0].span.attributes["gen_ai.security.decision.reason"], "defenseclaw: block");
+  assert.equal(refused[0].span.attributes["gen_ai.security.decision.reason"], "defenseclaw: block: PATH-SSH-KEY, AMD-CRED-PATH",
+    "GAS's reason names the rules that matched");
+  assert.deepEqual(refused.slice(1).map((c) => [c.span.attributes["agent_control.action"], c.span.attributes["agent_control.matched"]]), [["deny", true], ["deny", true]]);
   assert.equal(spanOfRow(refusedRow).span.startNs, ns(99.96));
   assert.equal(spanOfRow(refusedRow).span.status.code, STATUS_CODE.ERROR, "the blocked call is still an error");
 
   const down = decisionSpansOfRow(call({}, { engines: [dc, { name: "amd-rules", reachable: false, reason: "timeout", latency_ms: 30 }] }));
   assert.deepEqual([down[2].span.status.code, down[2].span.attributes["error.type"], down[1].span.status],
     [STATUS_CODE.ERROR, "engine_unreachable", null], "only an engine that gave no verdict is an error");
+  assert.equal(down[2].span.attributes["agent_control.error_message"], "timeout");
   assert.deepEqual(down[0].span.attributes["gas.policy.decided_by"], ["defenseclaw"]);
 
   const unavailable = (row, why) => {
@@ -484,12 +495,15 @@ test("each policy check is a control span: admission and its engines under execu
   assert.deepEqual(["gas.policy.decision", "gen_ai.security.decision.type"].map((k) => hold[0].span.attributes[k]), ["require_approval", "deny"],
     "a hold is deny in the GenAI draft, which has no hold");
   const slow = unavailable(call({}, { engines: [{ ...dc, latency_ms: 50 }, amd] }), "engine_slower_than_admission");
-  assert.equal(slow[1].span.attributes["gas.policy.latency_ms"], 50, "the measured latency is kept");
+  assert.equal(slow[1].span.attributes["gas.policy.latency_ns"], 50e6, "the measured latency is kept");
   unavailable(call({}, { latency_ms: undefined }), "no_admission_latency");
   assert.deepEqual(decisionSpansOfRow(call({ admission: { decision: "admit" } })), [], "no engine, no policy spans");
   assert.deepEqual(decisionSpansOfRow(call({ admission: undefined })), []);
   const single = decisionSpansOfRow(call({}, { name: "amd-rules", engines: undefined }));
   assert.deepEqual(single.map((c) => c.span.name), ["apply_guardrail gas tool_call", "sandbox run"], "one engine is the admission itself");
+  assert.deepEqual([single[0].span.attributes["gen_ai.operation.name"], single[0].span.attributes["agent_control.control_name"]], ["control", "gas"],
+    "which has nothing under it, so is a control span");
+  assert.equal(single[1].span.attributes["galileo.span.kind"], undefined, "the run is not a check");
 
   const classified = (consult, classify_ms = 120) => ({ id: 1, data: { event: "llm.turn_classified", time: 10, trace_id: T, span_id: "9".repeat(16),
     parent_span_id: TURN, identity: { session: "s" }, turn: 0, envelope: "ReadOnly", consult, classify_ms } });
@@ -499,6 +513,9 @@ test("each policy check is a control span: admission and its engines under execu
     "the check starts with the classification and lasts its own latency, under the turn");
   assert.deepEqual(["gas.policy.engine", "gas.policy.stage", "gas.policy.class", "gas.timing"].map((k) => prompt.span.attributes[k]),
     ["defenseclaw", "prompt", "clean", "reconstructed"]);
+  assert.deepEqual(["agent_control.applies_to", "agent_control.action"].map((k) => prompt.span.attributes[k]), ["trace_call", "observe"]);
+  assert.match(JSON.parse(prompt.span.attributes["gen_ai.input.messages"])[0].parts[0].content, /withheld by GAS: the prompt of turn 0/,
+    "its input is the prompt, withheld when the ledger has no text");
   const [bad] = decisionSpansOfRow(classified({ ...ask, class: "CRITICAL", verdict: "refuse", severity: "CRITICAL", rule_ids: ["JB-1"] }));
   assert.deepEqual([bad.span.attributes["gas.policy.decision"], bad.span.status], ["refuse", null]);
   assert.deepEqual(decisionSpansOfRow(classified(null)), [], "no check, no span");
@@ -723,6 +740,31 @@ test("a tool or policy row written outside its turn goes under the turn it happe
       assert.equal(of(e), undefined, `${e} is housekeeping`);
     }
     assert.equal(others, 5 + 4, "and counted with the others: the turns' workflow rows and the four");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a turn nothing closed ends where the session's next turn begins, or where the session ends; a closer after that does not end it again", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  const [A, B, C] = ["1", "2", "3"].map((d) => d.repeat(32));
+  const [RA, RB, RC] = ["4", "5", "6"].map((d) => d.repeat(16));
+  const turn = (trace, root, n, time) => ({ event: "llm.turn_classified", time, identity, trace_id: trace, span_id: `${7 + n}`.repeat(16), parent_span_id: root, turn: n, envelope: "ReadOnly" });
+  const chat = (trace, root, time, stop, s) => ({ event: "llm.request", time, identity, trace_id: trace, span_id: s, parent_span_id: root,
+    request: { seq: 0, model: "m" }, decision: "allow", result: { status: 200, stop_reason: stop, tool_use_ids: [] } });
+  const rows = [
+    turn(A, RA, 0, 100), chat(A, RA, 101, "refusal", "b".repeat(16)),
+    turn(B, RB, 1, 102), { event: "axis.turn_end", time: 102.5, identity, trace_id: A, span_id: "c".repeat(16), parent_span_id: RA, turn_end: { turn: 0, reason: "next_turn" } },
+    chat(B, RB, 103, "end_turn", "d".repeat(16)),
+    turn(C, RC, 2, 104), chat(C, RC, 105, "refusal", "e".repeat(16)),
+    { event: "llm.session_end", time: 106, identity, trace_id: ST, span_id: "f".repeat(16), parent_span_id: null },
+  ].map((e) => ({ event_id: eid(), ...e }));
+  try {
+    commit(dbPath, rows);
+    await shipOtlp({ dbPath, otlp });
+    const roots = rx.spans().filter((s) => s.name === "invoke_agent").map((s) => [s.traceId, s.spanId, Number(s.end / 1_000_000n) / 1000]);
+    assert.deepEqual(roots.sort(), [[A, RA, 102], [B, RB, 103], [C, RC, 106]].sort(),
+      "the refused turn ends as the resent one begins, once; the last ends with the session");
   } finally {
     await cleanup();
   }

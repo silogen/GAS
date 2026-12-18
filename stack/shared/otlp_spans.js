@@ -90,6 +90,8 @@ const TOOL_ROWS = {
 
 const withheld = (what) => `[withheld by GAS: ${what}]`;
 const messages = (role, content) => JSON.stringify([{ role, content }]);
+// A control span's input is read only in the GenAI conventions' parts form.
+const partsMessages = (role, content) => JSON.stringify([{ role, parts: [{ type: "text", content }] }]);
 const said = (c) => (typeof c?.text === "string" ? `${c.text}${c.truncated ? `\n[cut by GAS at ${c.text.length} of ${c.chars} chars]` : ""}` : null);
 const nanos = (seconds) => BigInt(Math.round(seconds * 1e6)) * 1000n;
 const plural = (n, word) => `${n ?? "?"} ${word}${n === 1 ? "" : "s"}`;
@@ -248,8 +250,8 @@ function tool(e, [toolName, callId]) {
     duration: e.result?.duration_ms,
     startAt: t?.timing === "reconstructed" ? t.admitStart : undefined,
     attributes: {
-      "gas.run.duration_ms": t ? t.runMs : Number.isFinite(Number(e.result?.duration_ms)) ? Number(e.result.duration_ms) : null,
-      "gas.admission.duration_ms": t?.total ?? null,
+      "gas.run.duration_ns": nanosOf(t ? t.runMs : e.result?.duration_ms),
+      "gas.admission.duration_ns": nanosOf(t?.total),
       "gas.admission.timing": t?.timing ?? null,
       "gen_ai.operation.name": "execute_tool",
       "gen_ai.provider.name": "gas",
@@ -435,6 +437,8 @@ function refusalOf(e) {
  *  succeeded and asked for no tool (not one the model refused, which the
  *  harness retries), or the turn's end. The shipper's
  *  `closesTurn` asks the ledger which such row of a trace came first. */
+const ENDS_OPEN_TURN = new Set(["llm.turn_classified", "llm.session_end"]);
+
 export function closesTurnKind(e) {
   if (e?.event === "axis.turn_end") return true;
   if (e?.event !== "llm.request") return false;
@@ -471,9 +475,19 @@ export function spanOfRow(row, ctx = {}) {
  *   `turnOpener`: the trace's `llm.turn_classified` row; `closesTurn`: whether
  *   the row with this id is the first of its trace that closesTurnKind; and
  *   `turnAnswer`: the `content.output` of the last model call of a trace that
- *   has one, for a turn its `axis.turn_end` closes
+ *   has one, for a turn its `axis.turn_end` closes; `openTurnBefore`: the
+ *   session's latest turn before the row with this id, when nothing has
+ *   closed it yet
  */
-export function turnRootOfRow({ id, data: e }, { turnOpener = () => null, closesTurn = () => false, turnAnswer = () => null } = {}) {
+export function turnRootOfRow({ id, data: e }, { turnOpener = () => null, closesTurn = () => false, turnAnswer = () => null, openTurnBefore = () => null } = {}) {
+  // A turn nothing closed (a model's refusal, which the harness resent as a
+  // new turn on the same lease, or the session's last) ends where the next
+  // turn, or the session, begins its end.
+  if (ENDS_OPEN_TURN.has(e?.event)) {
+    const open = typeof e.identity?.session === "string" ? openTurnBefore(id, e.identity.session) : null;
+    if (!open || !SPAN.test(open.data?.parent_span_id ?? "") || !TRACE.test(open.data?.trace_id ?? "")) return null;
+    return toSpan(open, {}, { end: Number(e.time), answer: turnAnswer(open.data.trace_id), closedBy: id, refused: null });
+  }
   if (!closesTurnKind(e) || !TRACE.test(e.trace_id ?? "") || !closesTurn(e.trace_id, id)) return null;
   const open = turnOpener(e.trace_id);
   if (!open || !SPAN.test(open.data?.parent_span_id ?? "")) return null;
@@ -587,9 +601,19 @@ function admissionTiming(e) {
   };
 }
 
+/** An admission from one engine is that engine's check, with no span under it. */
+const singleEngine = (t) => t.engines.length === 1 && t.engines[0] === t.engine;
+
 const ENGINE_LABEL = { defenseclaw: "defenseclaw", "amd-rules": "amd_rules" };
 const engineLabel = (name) => ENGINE_LABEL[name] ?? String(name ?? "engine").replace(/[^A-Za-z0-9_.-]/g, "_");
 const latency = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
+// Splunk Agent Observability reads a duration attribute as nanoseconds.
+const nanosOf = (ms) => (latency(ms) == null ? null : Math.round(Number(ms) * 1e6));
+/** What a check judged, as its span's input: the command, or the prompt. */
+const checkedCommand = (e) => (Array.isArray(e.command?.argv_redacted) ? e.command.argv_redacted.map(String).join(" ") : withheld("the arguments"));
+const checkedPrompt = (e) => said(e.content?.prompt) ?? withheld(`the prompt of turn ${e.turn ?? "?"}`);
+/** A refusal's reason and the rules that matched, for gen_ai.security.decision.reason. */
+const withRules = (reason, rules) => (rules.length ? `${reason ?? "refused"}: ${rules.join(", ")}` : reason);
 
 // The OpenTelemetry GenAI draft for guardrails (semantic-conventions #3233,
 // apply_guardrail) has no verdict for a hold: it is `deny` there, as the call
@@ -614,17 +638,39 @@ function guardrail({ guardian, version = null, stage, verdict, reason = null, po
   };
 }
 
-function controlShape({ name, event, summary, attributes, failed, guard = null }) {
+// Splunk Agent Observability types a span as control from the attributes its
+// SDK's ControlSpan writes (splunk_ao/converter/attribute_mapping.py), and
+// only a span with no children may be one: an engine's check, and an
+// admission from a single engine. gen_ai.operation.name is then `control`,
+// not the GenAI draft's `apply_guardrail`.
+const APPLIES_TO = { prompt: "trace_call", command: "tool_call" };
+function agentControl({ name, stage, verdict, unreachable = null }) {
+  const denied = verdict === "refuse" || verdict === "require_approval";
+  return {
+    "galileo.span.kind": "control",
+    "gen_ai.operation.name": "control",
+    "agent_control.control_name": name,
+    "agent_control.evaluator_name": name,
+    "agent_control.check_stage": "pre",
+    "agent_control.applies_to": APPLIES_TO[stage] ?? null,
+    "agent_control.action": denied ? "deny" : "observe",
+    "agent_control.matched": denied,
+    "agent_control.error_message": unreachable,
+  };
+}
+
+function controlShape({ name, event, summary, attributes, failed, guard = null, input = null, leaf = null }) {
   return {
     name: guard?.name ?? name,
     attributes: {
       "gas.span.type": "control",
       "gas.policy.event": event,
       ...guard?.attributes,
+      ...(leaf ? agentControl(leaf) : {}),
       ...attributes,
       "gas.policy.summary": summary,
-      "gen_ai.input.messages": messages("user", `[GAS policy: ${event}]`),
-      "gen_ai.output.messages": messages("assistant", summary),
+      "gen_ai.input.messages": (leaf ? partsMessages : messages)("user", input ?? `[GAS policy: ${event}]`),
+      "gen_ai.output.messages": (leaf ? partsMessages : messages)("assistant", summary),
       ...failed?.attributes,
     },
     status: failed?.status ?? null,
@@ -634,12 +680,14 @@ function controlShape({ name, event, summary, attributes, failed, guard = null }
 
 /** One engine's verdict, on a prompt or a command. A refusal is a decision;
  *  only an engine that gave no verdict is an error. */
-function engineShape(g, stage, timing, why) {
+function engineShape(g, stage, timing, why, input) {
   const label = engineLabel(g?.name);
   const rules = Array.isArray(g?.rule_ids) ? g.rule_ids.map(String) : [];
   return controlShape({
     guard: guardrail({ guardian: String(g?.name ?? label), version: g?.version ?? null, stage, verdict: g?.verdict, reason: g?.reason ?? null, policy: g?.policy_digest ?? null }),
     event: `${label}.${stage}`,
+    input,
+    leaf: { name: String(g?.name ?? label), stage, verdict: g?.verdict, unreachable: g?.reachable === false ? String(g?.reason ?? "no verdict") : null },
     summary: engineOf(label, g).line,
     failed: g?.reachable === false ? error("engine_unreachable", `${g?.name ?? "engine"} gave no verdict: ${g?.reason ?? "?"}`) : null,
     attributes: {
@@ -653,7 +701,7 @@ function engineShape(g, stage, timing, why) {
       "gas.policy.policy_digest": g?.policy_digest ?? null,
       "gas.policy.version": g?.version ?? null,
       "gas.policy.evaluation_id": g?.evaluation_id ?? null,
-      "gas.policy.latency_ms": latency(g?.latency_ms),
+      "gas.policy.latency_ns": nanosOf(g?.latency_ms),
       "gas.timing": timing,
       "gas.timing.why": why ?? null,
     },
@@ -668,9 +716,13 @@ function admissionShape(e, t) {
   const blocked = e.decision === "block" && e.block_reason && e.block_reason !== a.reason ? `; blocked (${e.block_reason})` : "";
   const summary = `GAS ${verdictWord(a.decision)} the call${e.envelope ? ` under ${e.envelope}` : ""}` +
     `${decidedBy.length ? `, decided by ${decidedBy.join(" and ")}` : ""}${a.reason ? ` (${a.reason})` : ""}${blocked}`;
+  const rules = [...new Set(t.engines.filter((x) => decidedBy.includes(String(x?.name)))
+    .flatMap((x) => (Array.isArray(x?.rule_ids) ? x.rule_ids.map(String) : [])))];
   return controlShape({
-    guard: guardrail({ guardian: "gas", stage: "command", verdict: a.decision, reason: a.reason ?? null, policy: a.policy_digest ?? g?.policy_digest ?? null }),
+    guard: guardrail({ guardian: "gas", stage: "command", verdict: a.decision, reason: withRules(a.reason ?? null, rules), policy: a.policy_digest ?? g?.policy_digest ?? null }),
     event: "gas.admission",
+    input: checkedCommand(e),
+    leaf: singleEngine(t) ? { name: "gas", stage: "command", verdict: a.decision, unreachable: g?.reachable === false ? String(g?.reason ?? "no verdict") : null } : null,
     summary,
     failed: g?.reachable === false ? error("engine_unreachable", `${g.name ?? "engine"} gave no verdict: ${g.reason ?? "?"}`) : null,
     attributes: {
@@ -681,7 +733,7 @@ function admissionShape(e, t) {
       "gas.policy.decided_by": decidedBy,
       "gas.policy.policy_digest": a.policy_digest ?? g?.policy_digest ?? null,
       "gas.policy.evaluation_id": g?.evaluation_id ?? null,
-      "gas.policy.latency_ms": t.total,
+      "gas.policy.latency_ns": nanosOf(t.total),
       "gas.policy.approval_id": g?.approval?.approval_id ?? null,
       "gas.policy.approver": g?.approval?.approver ?? null,
       "gas.lease.envelope": e.envelope ?? null,
@@ -704,6 +756,7 @@ function runShape(e, t) {
   return controlShape({
     name: "sandbox run",
     event: "axis.run",
+    input: checkedCommand(e),
     summary,
     attributes: {
       "gas.policy.engine": "axis",
@@ -715,7 +768,7 @@ function runShape(e, t) {
       "gas.axis.degraded": degraded,
       "gas.axis.degraded_lines": Array.isArray(e.axis_degraded_lines) ? e.axis_degraded_lines.map(String) : [],
       "gas.sandbox.backend": e.sandbox?.backend ?? null,
-      "gas.run.duration_ms": t.runMs,
+      "gas.run.duration_ns": nanosOf(t.runMs),
       "gas.run.exit": e.result?.exit ?? null,
       "gas.run.outcome": e.outcome ?? null,
       "gas.timing": "reconstructed",
@@ -771,13 +824,13 @@ export function decisionSpansOfRow(row, ctx = {}) {
   if (!base) return [];
   const known = t.timing === "reconstructed";
   const admission = childOf(base, "admission", base.span.spanId, t.admitStart, known ? t.admitEnd : t.admitStart, admissionShape(e, t));
-  const engines = t.engines.length === 1 && t.engines[0] === t.engine ? [] : t.engines;
+  const engines = singleEngine(t) ? [] : t.engines;
   return [
     admission,
     ...engines.map((g, i) => {
       const start = t.admitStart;
       const end = known ? start + Number(g.latency_ms) / 1000 : start;
-      return childOf(base, `engine:${i}:${g?.name ?? "?"}`, admission.span.spanId, start, end, engineShape(g, "command", t.timing, t.why));
+      return childOf(base, `engine:${i}:${g?.name ?? "?"}`, admission.span.spanId, start, end, engineShape(g, "command", t.timing, t.why, checkedCommand(e)));
     }),
     ...(t.ran ? [childOf(base, "run", base.span.spanId, t.runStart, t.runEnd, runShape(e, t))] : []),
   ];
@@ -800,7 +853,7 @@ function promptCheckSpans(row, ctx) {
       : checked > took + ROUNDING_MS ? "check_slower_than_classification" : null;
   const start = why ? time : time - took / 1000;
   const end = why ? time : start + checked / 1000;
-  const shape = engineShape({ name: c.producer ?? "defenseclaw", ...c }, "prompt", why ? "unavailable" : "reconstructed", why);
+  const shape = engineShape({ name: c.producer ?? "defenseclaw", ...c }, "prompt", why ? "unavailable" : "reconstructed", why, checkedPrompt(e));
   shape.attributes["gas.policy.class"] = c.class ?? null;
   return [childOf(base, "prompt", base.span.parentSpanId ?? base.span.spanId, start, end, shape)];
 }

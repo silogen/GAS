@@ -3251,8 +3251,13 @@ ledger, which stays the record.
   `model_refusal`, its output `[refused by the model: …]` and any partial
   text, and a turn whose last answer was such a refusal ends saying so. So a turn is sent once, as soon as it has its outcome, and a
   shipper following the ledger never sends a root without one. `llm.turn_classified` is itself a
-  workflow span under the root. A turn with no `llm.turn_classified` (the
-  two-process connector) has no root span, nor does one that nothing closed.
+  workflow span under the root. A turn nothing closed by the time the
+  session's next `llm.turn_classified` or its `llm.session_end` is written
+  (the harness resent a refused prompt as a new turn on the same lease, so no
+  `axis.turn_end` came; or it was the session's last) ends at that row, which
+  `gas.turn.closed_by_row` names, with the trace's last answer; a closer of
+  that trace written after it does not send the root again. A turn with no
+  `llm.turn_classified` (the two-process connector) has no root span.
 - **A model call names the model the gateway asked the provider for.** The
   gateway may send another model than the harness asked for (a forced
   frontier model, the router's pick), so `gen_ai.request.model` is the
@@ -3343,9 +3348,23 @@ ledger, which stays the record.
   `version`, `gen_ai.security.target.type` (`tool_call` or `llm_input`),
   `gen_ai.security.decision.type` (`allow` or `deny`; the draft has no hold,
   so a hold is `deny` and `gas.policy.decision` says `require_approval`),
-  `gen_ai.security.decision.reason` when not allowed, and
-  `gen_ai.security.policy.id`, the policy digest. Splunk Agent Observability
-  types them `workflow`. Under a tool call's
+  `gen_ai.security.decision.reason` when not allowed (for the combined
+  verdict, GAS's reason and the rules of the engines it took, such as
+  `policy: PATH-SSH-KEY, AMD-CRED-PATH`), and
+  `gen_ai.security.policy.id`, the policy digest. A check's input is what it
+  judged: the command, or the turn's prompt (withheld without
+  `GAS_LEDGER_CONTENT`). A check with nothing under it, an engine's and an
+  admission from a single engine, is also a Splunk Agent Observability control
+  span, with the attributes its SDK's `ControlSpan` writes:
+  `galileo.span.kind` `control`, `gen_ai.operation.name` `control` (in place
+  of `apply_guardrail`), and `agent_control.control_name` and
+  `evaluator_name` (the engine, or `gas`), `check_stage` `pre`, `applies_to`
+  (`tool_call`, or `trace_call` for the prompt), `action` (`deny` for a
+  refusal or hold, else `observe`), `matched` and `error_message` (an engine
+  that gave no verdict); its input and output are in the conventions' parts
+  form (`[{"role", "parts": [{"type": "text", "content"}]}]`), the only one
+  Splunk reads for a control span. Splunk allows no span under a control span, so a
+  check with engines under it is `workflow`. Under a tool call's
   `execute_tool`: `apply_guardrail gas tool_call`, the combined verdict
   (`gas.policy.decision`, `gas.policy.decided_by`, the engines whose verdict
   it took, and `gas.policy.approval_id` and `gas.policy.approver` for a run
@@ -3362,7 +3381,8 @@ ledger, which stays the record.
   (`prompt`, `command` or `run`), `gas.policy.decision`, and, for an engine,
   `gas.policy.reason`, `severity`, `rule_ids`, `reachable`, `policy_digest`,
   `version`, `evaluation_id` (which joins DefenseClaw's own record) and
-  `latency_ms`, and `gas.policy.summary` as its output. A refusal is a
+  `latency_ns`, and `gas.policy.summary` as its output. Durations on spans
+  are in nanoseconds, as Splunk Agent Observability reads them. A refusal is a
   decision, not an error; only an engine that gave no verdict is an error,
   `engine_unreachable`. No row has these spans' times, so they are rebuilt and
   say so, `gas.timing` `reconstructed`: a run ends at its row's time and lasts
@@ -3377,8 +3397,8 @@ ledger, which stays the record.
   spans have no length, at the start of their parent's run, with
   `gas.timing` `unavailable` and `gas.timing.why`; their latencies stay as
   attributes. `execute_tool` starts with admission when its timing is
-  `reconstructed`, else with the run, and carries `gas.run.duration_ms`,
-  `gas.admission.duration_ms` and `gas.admission.timing`.
+  `reconstructed`, else with the run, and carries `gas.run.duration_ns`,
+  `gas.admission.duration_ns` and `gas.admission.timing`.
 - **Each row in its turn.** A trace is one turn, with one root. A tool call or
   authority row written with no parent outside a turn's trace (on the
   session's trace, such as a refused `axis.fetch`, or with ids made from its
