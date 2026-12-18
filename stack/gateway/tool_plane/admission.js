@@ -10,12 +10,30 @@
 // defenseclaw.js), whichever GAS_POLICY_ENGINES names; both by default, the
 // strictest verdict deciding (shared/admission/combined.js).
 
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 
 import { admissionFromEnv } from "../../shared/admission/factory.js";
 import { admissionPlanInputs, buildAdmissionCall, engineBlock, judgeCall } from "../../shared/admission/contract.js";
+import { homeOfAccount } from "../../shared/identity_utils.js";
 import { ensureLeaseWorkspace } from "../../shared/state_namespace.js";
+import { loadDeskUsers } from "../session_door.js";
 import { redactCommand } from "./axis.js";
+import { GUEST_HARNESS_HOME } from "./native_files.js";
+
+/**
+ * The homes an agent's paths can be under, which the AMD rules read a ~ path
+ * in the AXIS policy's deny list (~/.ssh) as: the gateway's own, the
+ * harness's in the session VM, and each desk user's (AXIS_USER and
+ * GATEWAY_DESK_USERS_FILE), where a harness on the host runs. Read once, at
+ * startup; a desk user the user database does not know adds none.
+ */
+export function agentHomes(env = process.env, { ownHome = homedir(), lookupHome = homeOfAccount } = {}) {
+  const file = String(env.GATEWAY_DESK_USERS_FILE || "").trim();
+  const names = [String(env.AXIS_USER || "").trim(), ...((file && loadDeskUsers(file).names) || [])].filter(Boolean);
+  const homes = [ownHome, GUEST_HARNESS_HOME, ...names.map((name) => lookupHome(name))];
+  return [...new Set(homes.filter((h) => typeof h === "string" && h))];
+}
 
 /** The directory the command runs in, as handleRun picks it (the lease's
  *  workspace, else the gateway's own), absolute and existing: DefenseClaw
@@ -39,7 +57,7 @@ export function admissionCwd(stateRoot, identity) {
  *   is admitted only with: a read's other names for its file.
  */
 export function connectorAdmission(env = process.env) {
-  const { name, engine, mode } = admissionFromEnv(env);
+  const { name, engine, mode } = admissionFromEnv(env, { home: agentHomes(env) });
   return {
     label: engine ? `${name}/${mode}` : "none",
     name,

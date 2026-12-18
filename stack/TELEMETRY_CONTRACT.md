@@ -1959,7 +1959,11 @@ its policy digest is `sha256:` and the content hash of DefenseClaw's running
 configuration (`/health` `provenance.content_hash`), which pins the rule pack.
 `amd` asks the AMD rules (`platforms/halo/admission-rules.yaml`,
 `ADMISSION_RULES` to override), in process, and its digest is the rules
-file's and the AXIS policy's. The default, `defenseclaw,amd`, asks both at
+file's and the AXIS policy's. They judge a `run` call by its command and a
+file tool call by the paths it touches (a `read` as `cat` of its file, `glob`
+and `grep` by the directory they search), and read a `~` path in the AXIS
+policy's deny list under the gateway's home, the session VM harness's and
+each desk user's. The default, `defenseclaw,amd`, asks both at
 once and enforces the stricter verdict: either engine's refusal refuses the
 call, either's hold holds it, and the call is admitted only when both admit
 it. An engine with no answer refuses the call (`guard_unavailable`) unless the

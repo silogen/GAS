@@ -16,6 +16,9 @@ import { isRefusedFile, isRefusedPath } from "../../shared/refused_paths.js";
 /** GUEST_PROJECT_PATH in sandbox-protocol: where the harness sees its view. */
 export const GUEST_PROJECT_PATH = "/work/project";
 
+/** GUEST_HARNESS_HOME in sandbox-protocol: the harness's home in the session VM. */
+export const GUEST_HARNESS_HOME = "/home/harness";
+
 /** The call's file relative to the project, or why it is not one. */
 export function projectRelative(filePath, projectPath = GUEST_PROJECT_PATH) {
   if (typeof filePath !== "string" || !filePath.startsWith("/")) return { reason: `file_path must be an absolute path under ${projectPath}` };

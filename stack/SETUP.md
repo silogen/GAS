@@ -110,7 +110,8 @@ to it.
 command, and the connector enforces the stricter verdict. The default,
 `defenseclaw,amd`, asks DefenseClaw (below) and the AMD rules, in process. The
 two parse commands differently, so each refuses commands the other admits
-(`tests/admission/fixtures.json` records which). `GAS_POLICY_ENGINES=amd`
+(`tests/admission/fixtures.json` records which). The AMD rules judge a file
+tool call (`read`, `glob`, `grep`, `write`, `edit`) by the paths it touches. `GAS_POLICY_ENGINES=amd`
 runs the AMD rules alone, with no DefenseClaw. Switching means restarting the
 connector. Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/admission`
 ([`demos/admission/`](./demos/admission/README.md)).

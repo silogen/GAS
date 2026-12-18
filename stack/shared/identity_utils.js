@@ -43,16 +43,18 @@ export function makeSessionId(envSession, prefix) {
   return `${prefix}-${randomUUID()}`;
 }
 
-function passwdLine(uid) {
+/** The user database's line for a uid (a number) or an account name. */
+function passwdLine(key) {
   try {
-    return execFileSync("getent", ["passwd", String(uid)], {
+    return execFileSync("getent", ["passwd", String(key)], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 2000,
     });
   } catch {
+    const field = typeof key === "number" ? 2 : 0;
     try {
-      return readFileSync("/etc/passwd", "utf8").split("\n").find((l) => l.split(":")[2] === String(uid)) ?? "";
+      return readFileSync("/etc/passwd", "utf8").split("\n").find((l) => l.split(":")[field] === String(key)) ?? "";
     } catch {
       return "";
     }
@@ -67,6 +69,14 @@ export function accountForUid(uid, { lookup = passwdLine } = {}) {
   const f = String(lookup(uid) || "").trim().split("\n")[0].split(":");
   if (f.length < 7 || !f[0] || Number(f[2]) !== uid) return null;
   return { name: f[0], uid, gid: Number(f[3]), home: f[5], shell: f[6] };
+}
+
+/** The home directory of the account `name` in the system's user database,
+ *  or null when there is no such account. */
+export function homeOfAccount(name, { lookup = passwdLine } = {}) {
+  if (typeof name !== "string" || !name) return null;
+  const f = String(lookup(name) || "").trim().split("\n")[0].split(":");
+  return f.length >= 7 && f[0] === name && f[5] ? f[5] : null;
 }
 
 /** Resolve the acting user and WHERE it came from.
