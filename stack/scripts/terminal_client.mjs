@@ -135,6 +135,13 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
           if (prompt.bytes <= HELD_OUTPUT_BYTES) prompt.held.push(frame.bytes);
           continue;
         }
+        const pin = notices.pinned();
+        if (pin && drawn) {
+          // One write: the terminal never shows the row without it.
+          process.stdout.write(Buffer.concat([Buffer.from(bottomRow("")), frame.bytes, Buffer.from(bottomRow(pin(sizeNow().cols)))]));
+          notices.still({ drawn: true });
+          continue;
+        }
         eraseNotice();
         process.stdout.write(frame.bytes);
         notices.still();

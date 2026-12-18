@@ -513,8 +513,8 @@ while it is up go to it, never to Claude Code. Ctrl-] still detaches. Esc,
 Ctrl-C or two minutes with no answer leave the turn held for `gas ask
 approve` later, and a decision made elsewhere takes the question down. A
 turn held for an approver instead shows one line on the bottom row, `held
-for an approver:` and why, until the approver decides it (or a key), and
-the agent is told an approver decides it.
+for an approver:` and why, until the approver decides it, and the agent is
+told an approver decides it.
 With no terminal attached nothing is asked and the turn waits as before.
 `GAS_ASK_IN_TERMINAL=off` in the developer's environment turns the question
 off. In the shipped interactive catalog only Publish holds a turn, so that

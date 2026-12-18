@@ -47,7 +47,10 @@ export function noticeLine(label, text, cols = 80) {
  * A notice raised with pinMs is drawn at once and again after each write of
  * the harness's, still or not (a spinner never is), and stays until a key or
  * pinMs, the others waiting behind it until then; it goes before one not yet drawn.
- * pinMs Infinity: until a key or drop(id) of the id it was raised with.
+ * pinMs Infinity: until drop(id) of the id it was raised with, not on a key
+ * (a terminal's own replies to the harness's queries read as keys).
+ * pinned() is the pinned notice on the screen, for the caller to draw again
+ * in the same write as the harness's output, so it does not flicker.
  * show(line) draws one ((cols) => text); hide() takes it off.
  */
 export class NoticeBoard {
@@ -97,14 +100,17 @@ export class NoticeBoard {
     if (this.#current.shown) this.#yieldLater();
   }
 
-  /** The harness wrote: the notice is drawn again once the screen is still. */
-  still() {
+  /**
+   * The harness wrote: the notice is drawn again once the screen is still.
+   * drawn: the caller drew the pinned notice again with the harness's output.
+   */
+  still({ drawn = false } = {}) {
     const notice = this.#current;
     if (!notice) return;
     this.#clearTimer(notice.timer);
     if (notice.pinMs) {
       if (this.#now() - notice.since >= notice.pinMs) this.#next();
-      else notice.timer = this.#setTimer(() => this.#draw(), 0);
+      else if (!drawn) notice.timer = this.#setTimer(() => this.#draw(), 0);
       return;
     }
     const left = this.#waitMs - (this.#now() - notice.since);
@@ -115,9 +121,14 @@ export class NoticeBoard {
     notice.timer = this.#setTimer(() => this.#draw(), Math.max(Math.min(this.#quietMs, left), 0));
   }
 
+  /** The pinned notice on the screen ((cols) => text), or null. */
+  pinned() {
+    return this.#current?.shown && this.#current.pinMs ? this.#current.line : null;
+  }
+
   /** The developer typed: a notice already drawn has been seen. */
   key() {
-    if (this.#current?.shown) this.#next();
+    if (this.#current?.shown && Number.isFinite(this.#current.pinMs)) this.#next();
   }
 
   /** The notice raised with `id` no longer holds: taken off, or out of the queue. */

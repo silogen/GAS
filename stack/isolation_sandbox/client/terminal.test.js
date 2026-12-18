@@ -307,11 +307,18 @@ test("a notice pinned with no end stays over the spinner until drop(id), and the
   advance(0);
   assert.equal(screen.includes("behind it"), false, "ten minutes on, still up and the other still waits");
   assert.equal(screen.at(-1), "turn 0 held for an approver");
+  board.key();
+  assert.equal(board.pinned()?.(80), "turn 0 held for an approver", "a key, or a terminal's reply read as one, leaves it up");
+  const before = screen.length;
+  board.still({ drawn: true });
+  advance(0);
+  assert.equal(screen.length, before, "drawn by the caller with the harness's output: not drawn a second time");
   board.drop("other");
   board.drop("a-1");
   assert.equal(screen.at(-1), "-", "taken off");
   advance(300);
   assert.equal(screen.at(-1), "behind it");
+  assert.equal(board.pinned(), null, "one not pinned is not drawn with the harness's output");
 
   const queued = noticeBoard();
   queued.board.raise(() => "a");
