@@ -8,8 +8,79 @@ import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { newTraceId, newSpanId, TraceState, readTraceState, traceStatePath } from "../trace.js";
+import { newTraceId, newSpanId, TraceState, readTraceState, traceStatePath, traceparent, parseTraceparent } from "../trace.js";
 import { isNewUserTurn } from "../anthropic.js";
+
+const scratch = async (fn) => {
+  const dir = await mkdtemp(join(tmpdir(), "trace-"));
+  try {
+    return await fn(new TraceState("sess", { AXIS_TRACE_STATE: join(dir, "t.json") }));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+};
+
+test("a call's trace is under the request that asked for it; a call no request asked for stays under the turn's root", () =>
+  scratch((ts) => {
+    const turn = ts.startTurn();
+    const asking = { trace_id: turn.trace_id, span_id: newSpanId() };
+    ts.noteAsked(["toolu_a", "toolu_b"], asking);
+    assert.deepEqual(ts.forCall("toolu_a"), { ...turn, parent_span_id: asking.span_id });
+    assert.deepEqual(ts.forCall("toolu_unknown"), turn);
+    assert.deepEqual(ts.forCall(null), turn);
+  }));
+
+test("a call whose request is in an earlier turn links to it instead", () =>
+  scratch((ts) => {
+    const first = ts.startTurn();
+    const asking = { trace_id: first.trace_id, span_id: newSpanId() };
+    ts.noteAsked(["toolu_a"], asking);
+    const second = ts.startTurn();
+    assert.deepEqual(ts.forCall("toolu_a"), {
+      ...second,
+      links: [{ trace_id: first.trace_id, span_id: asking.span_id, attributes: { "gas.link.type": "asked_by" } }],
+    });
+    assert.equal(ts.resultParent("toolu_a", second), null, "nor is its result under a span of another trace");
+  }));
+
+test("a result is under its call, else under the request that asked for it", () =>
+  scratch((ts) => {
+    const turn = ts.startTurn();
+    const asking = { trace_id: turn.trace_id, span_id: newSpanId() };
+    ts.noteAsked(["toolu_ran", "toolu_harness"], asking);
+    const call = { trace_id: turn.trace_id, span_id: newSpanId() };
+    ts.noteRan("toolu_ran", call);
+    assert.equal(ts.resultParent("toolu_ran", turn), call.span_id);
+    assert.equal(ts.resultParent("toolu_harness", turn), asking.span_id);
+    assert.equal(ts.resultParent("toolu_none", turn), null);
+  }));
+
+test("a request takes the links to the results it carried once, one per call", () =>
+  scratch((ts) => {
+    const turn = ts.startTurn();
+    const r1 = { trace_id: turn.trace_id, span_id: newSpanId() };
+    const again = { trace_id: turn.trace_id, span_id: newSpanId() };
+    ts.noteFed(3, "toolu_a", r1);
+    ts.noteFed(3, "toolu_a", again);
+    assert.deepEqual(ts.takeFed(3), [{ ...r1, attributes: { "gas.link.type": "fed_by", "gas.tool_use_id": "toolu_a" } }]);
+    assert.deepEqual(ts.takeFed(3), []);
+    assert.deepEqual(ts.takeFed(4), []);
+  }));
+
+test("the registry forgets the oldest calls past its size", () =>
+  scratch((ts) => {
+    const turn = ts.startTurn();
+    for (let i = 0; i < 1100; i += 1) ts.noteAsked([`toolu_${i}`], { trace_id: turn.trace_id, span_id: newSpanId() });
+    assert.equal(ts.forCall("toolu_0").parent_span_id, undefined);
+    assert.ok(ts.forCall("toolu_1099").parent_span_id);
+  }));
+
+test("traceparent round-trips a span and refuses anything else", () => {
+  const span = { trace_id: newTraceId(), span_id: newSpanId() };
+  assert.deepEqual(parseTraceparent(traceparent(span)), span);
+  assert.equal(traceparent({ trace_id: "t1", span_id: span.span_id }), null);
+  for (const bad of [null, "", "00-abc-def-01", `01-${span.trace_id}-${span.span_id}`]) assert.equal(parseTraceparent(bad), null);
+});
 
 test("trace/span ids use OTEL hex format (32 / 16 chars)", () => {
   assert.match(newTraceId(), /^[0-9a-f]{32}$/);

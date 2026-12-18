@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 
 import { redactCommand, formatToolResult } from "./axis.js";
 import { buildToolCall } from "./sqlite_events.js";
+import { ledgerContentConfig, toolContent } from "../ledger_content.js";
 import {
   auditRequired,
   envFlag,
@@ -467,6 +468,7 @@ export async function handleRun({
 }) {
   const enteredAt = Date.now();
   const argvRedacted = recordedArgv ?? ["bash", "-c", redactCommand(command)];
+  const capture = ledgerContentConfig(env);
   const launch = harnessLaunchFromEnv(env);
   const binding = native
     ? {
@@ -960,6 +962,7 @@ export async function handleRun({
       handleId: receipt?.handle_id,
       toolName,
       publishScan: read.scan,
+      content: toolContent(result, capture),
     });
     const durable = emitDurable({
       sqliteSink: sink,
@@ -1157,6 +1160,7 @@ export async function handleRun({
       handleId: receipt?.handle_id,
       toolName,
       publishScan: verified.scan,
+      content: toolContent(result, capture),
     });
     const durable = emitDurable({
       sqliteSink: sink,
@@ -1225,6 +1229,7 @@ export async function handleRun({
     harness,
     toolName,
     native: receipt?.native ?? null,
+    content: toolContent(result, capture),
   });
   const durable = emitDurable({
     sqliteSink: sink,

@@ -74,22 +74,22 @@ function splitPipeline(query) {
 }
 
 /** Evaluate the tiny search language the reader emits: `search index=X` plus
- *  zero or more `a.b="value"` terms, AND-ed, then optionally `| sort 0 _time`
+ *  zero or more `a.b="value"` or `a.b!="value"` terms, AND-ed, then optionally `| sort 0 _time`
  *  (a no-op: results are already in time order) and `| head N`. Anything else
  *  is rejected, so a reader that starts emitting something this fake cannot
  *  answer fails loudly. Returns the predicate and the row limit. */
 function matchSearch(query) {
   const [base, ...rest] = splitPipeline(query);
   const q = base.replace(/^\s*search\s+/, "").trim();
-  const term = /([\w.]+)=(?:"((?:[^"\\]|\\.)*)"|([^\s"]+))\s*/y;
+  const term = /([\w.]+)(!?)=(?:"((?:[^"\\]|\\.)*)"|([^\s"]+))\s*/y;
   const preds = [];
   let pos = 0;
   while (pos < q.length) {
     term.lastIndex = pos;
     const m = term.exec(q);
     if (!m) throw new Error(`fake HEC search cannot evaluate: ${q.slice(pos)}`);
-    const [, field, quoted, bare] = m;
-    preds.push({ field, value: quoted !== undefined ? quoted.replace(/\\(.)/g, "$1") : bare });
+    const [, field, not, quoted, bare] = m;
+    preds.push({ field, not: not === "!", value: quoted !== undefined ? quoted.replace(/\\(.)/g, "$1") : bare });
     pos = term.lastIndex;
   }
   let limit = Infinity;
@@ -99,12 +99,14 @@ function matchSearch(query) {
     if (head) limit = Number(head[1]);
     else throw new Error(`fake HEC search cannot evaluate stage: ${stage}`);
   }
+  // `field!="v"`, as in Splunk, matches events that have the field with another value.
   const pred = (envelope) =>
-    preds.every(({ field, value }) => {
-      if (field === "index") return envelope.index === value;
-      if (field === "sourcetype") return envelope.sourcetype === value;
-      const got = field.split(".").reduce((o, k) => (o == null ? undefined : o[k]), envelope.event);
-      return got !== undefined && String(got) === value;
+    preds.every(({ field, not, value }) => {
+      let got;
+      if (field === "index") got = envelope.index;
+      else if (field === "sourcetype") got = envelope.sourcetype;
+      else got = field.split(".").reduce((o, k) => (o == null ? undefined : o[k]), envelope.event);
+      return got !== undefined && (String(got) === value) !== not;
     });
   return { pred, limit };
 }

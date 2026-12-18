@@ -100,11 +100,47 @@ With those, `node scripts/audit_read.mjs --store splunk` reads it, and
 
 `node splunk/ship_ledger.mjs`, with `AUDIT_DB`, `SPLUNK_HEC_URL`,
 `SPLUNK_HEC_TOKEN_FILE` and `SPLUNK_HEC_ACK=1`, copies the ledger's new events
-to the main index. Nothing in this repository runs it: the orchestrator runs it
+to the main index, and its authority log as its own stream (sourcetype
+`axis:authority_log`, its hash chain checked before each page is sent;
+TELEMETRY_CONTRACT §14). Nothing in this repository runs it: the orchestrator runs it
 after each session, or a timer does. With the broker (`GAS_BROKER_SOCKET`), the
 ledger is the broker's `/var/lib/gas-broker/audit.db`, which only the
 `gas-broker` user can read: run the shipper as that user, with `AUDIT_DB` set
 to it.
+
+`node splunk/ship_otlp.mjs` sends the same rows to Splunk Agent Observability
+as OpenTelemetry spans (TELEMETRY_CONTRACT §14): `SPLUNK_AO_CONSOLE_URL` (or
+`SPLUNK_AO_OTLP_URL`, or `SPLUNK_AO_REALM` for Observability Cloud),
+`SPLUNK_AO_API_KEY_FILE` (or `SPLUNK_AO_O11Y_TOKEN_FILE`), `SPLUNK_AO_PROJECT`
+and `SPLUNK_AO_AGENT_STREAM`. It keeps its own watermark, so it runs beside
+`ship_ledger.mjs`, as the same user.
+
+To send them live through the Splunk OpenTelemetry Collector instead, run
+`sudo COLLECTOR_TARGET=o11y SPLUNK_REALM=<realm> SPLUNK_TOKEN_FILE=<file> bash platforms/halo/install_collector.sh`
+(`COLLECTOR_TARGET=ao` with `SPLUNK_AO_CONSOLE_URL`, `SPLUNK_AO_PROJECT` and
+`SPLUNK_AO_AGENT_STREAM` for Agent Observability; `COLLECTOR_TARGET=otlp` with
+`COLLECTOR_OTLP_URL` for any OTLP receiver, such as a local Tempo). It runs
+the collector as `gas-otelcol` on `127.0.0.1:4318`, with the key in
+`/etc/gas/otelcol/splunk.token`, and the service `gas-ship-otlp`, which runs
+`ship_otlp.mjs --follow` as `gas-broker` and sends each commit within a
+fraction of a second of it landing (`SPLUNK_AO_SPANS`, `SPLUNK_AO_LAYERS`). Run it from a checkout `gas-broker` can read, not one in
+a private home, with a `NODE` that `gas-broker` can run and that the
+checkout's `node_modules` were built for: it refuses one that cannot open the
+ledger with them. The collector's binary goes in `/usr/local/lib/gas-otelcol`,
+not `/opt/gas`, so a desk upgrade (which replaces `/opt/gas`) leaves it
+running. `--remove` takes it out and keeps the watermark.
+
+The same script installs the HEC copy when asked, and leaves it off
+otherwise: `GAS_SPLUNK_HEC=collector` sends it through the collector (its HEC
+receiver on `127.0.0.1:8088`, `COLLECTOR_HEC_PORT`), `GAS_SPLUNK_HEC=direct`
+straight to Splunk, each with `SPLUNK_HEC_URL` and `SPLUNK_HEC_TOKEN_FILE`
+(Splunk's HEC and its token), and a timer that runs `ship_ledger.mjs` as
+`gas-broker` on the same interval (`SPLUNK_INDEX`, `SPLUNK_SHIP_LAYERS`;
+`SPLUNK_SHIP_LAYERS=authority` for the authority rows and the authority log
+only). Direct, with `SPLUNK_HEC_ACK=1`, a row counts as shipped once Splunk
+indexed it; through the collector, once Splunk answered 200
+(TELEMETRY_CONTRACT §14). Rerunning with `GAS_SPLUNK_HEC=off` takes the HEC
+copy out and keeps its watermarks.
 
 **Policy engines.** `GAS_POLICY_ENGINES` picks the engines that judge each
 command, and the connector enforces the stricter verdict. The default,

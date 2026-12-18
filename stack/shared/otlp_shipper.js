@@ -1,0 +1,235 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Sends the ledger's committed events to an OTLP/HTTP trace receiver, such as
+// Splunk Agent Observability, as spans (otlp_spans.js) in protobuf's binary
+// encoding (otlp_proto.js). Like the HEC copy (ledger_shipper.js) it only
+// reads the ledger, which stays the record; the receiver holds a view of it.
+//
+// Rows go in id order after a watermark of its own, `<row id> <event_id>
+// <layers>/<spans>` in `$AUDIT_DB.splunk-ao-shipped`, which moves only after the
+// receiver accepted a page, so a failed run resends from there: delivery is
+// at-least-once, and a resent span has the same trace and span id. A ledger
+// that no longer holds that event at that row was replaced, and is refused.
+// `layers` leaves whole rows of other layers out, and a run with other layers
+// than the watermark names is refused, as for the HEC copy. `spans` is the
+// span set (otlp_spans.js parseSpanSet): `genai` sends only Splunk Agent
+// Observability's span types and counts the rest as `others`; the watermark
+// names it beside the layers, `<layers>/<spans>`, and a run with the other
+// set is refused too.
+//
+// Network errors, timeouts, 5xx and 429 are retried; any other status is
+// final, and the page stays unshipped. A redirect is not followed (it would
+// carry the key's header to another host, and a collector's on this host
+// would not stay there): it is final too. A receiver can accept a page and
+// still reject spans of it (OTLP's partial_success, in the binary or JSON
+// answer): those are counted and reported, not resent, since the same spans
+// would be rejected again. A 2xx answer that is neither encoding is final,
+// as which spans were taken is not known.
+
+import Database from "better-sqlite3";
+
+import { layersKey, readWatermark, writeWatermark } from "./ledger_shipper.js";
+import { decodeExportTraceResponse, encodeExportTraceRequest } from "./otlp_proto.js";
+import { closesTurnKind, groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf, turnRootOfRow } from "./otlp_spans.js";
+import { layerOf } from "./trace_layers.js";
+
+export function otlpWatermarkPath(dbPath) {
+  return `${dbPath}.splunk-ao-shipped`;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The partial_success of a 2xx answer, from its JSON or binary encoding (by
+// content type; a body of neither is tried as both). Throws when the body is
+// neither, as then whether spans were rejected is not known.
+function partialSuccess(contentType, bytes) {
+  if (!bytes.length) return null;
+  const json = () => JSON.parse(bytes.toString("utf8"))?.partialSuccess ?? null;
+  if (/json/i.test(contentType ?? "")) return json();
+  try {
+    return decodeExportTraceResponse(bytes);
+  } catch (binary) {
+    if (/protobuf/i.test(contentType ?? "")) throw binary;
+    try {
+      return json();
+    } catch {
+      throw binary;
+    }
+  }
+}
+
+async function post({ url, headers, body, fetchImpl, maxRetries, retryBaseMs, requestTimeoutMs }) {
+  for (let attempt = 0; ; attempt += 1) {
+    let res;
+    let bytes = Buffer.alloc(0);
+    let failure;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), requestTimeoutMs);
+    try {
+      res = await fetchImpl(url, {
+        method: "POST",
+        headers: { ...headers, "content-type": "application/x-protobuf" },
+        body,
+        signal: ctrl.signal,
+        redirect: "manual",
+      });
+      bytes = Buffer.from(await res.arrayBuffer());
+    } catch (e) {
+      failure = { retryable: true, error: `OTLP receiver unreachable: ${e.message || e}` };
+    } finally {
+      clearTimeout(timer);
+    }
+    const text = bytes.toString("utf8");
+    if (!failure && (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400))) {
+      const to = res.headers?.get?.("location");
+      return { ok: false, error: `OTLP receiver redirected (${res.status || "3xx"}${to ? ` to ${to}` : ""}); redirects are not followed, so nothing was sent` };
+    }
+    if (!failure && res.status >= 200 && res.status < 300) {
+      let partial;
+      try {
+        partial = partialSuccess(res.headers?.get?.("content-type"), bytes);
+      } catch (e) {
+        return { ok: false, error: `OTLP receiver ${res.status}, but its answer is not an OTLP response (${e.message}), so which spans it took is not known` };
+      }
+      return { ok: true, rejected: Math.max(0, Number(partial?.rejectedSpans) || 0), message: partial?.errorMessage || null };
+    }
+    failure ??= {
+      retryable: res.status >= 500 || res.status === 429,
+      error: `OTLP receiver ${res.status}: ${text.slice(0, 200)}`,
+    };
+    if (!failure.retryable || attempt >= maxRetries) return { ok: false, error: failure.error };
+    await sleep(retryBaseMs * 2 ** attempt);
+  }
+}
+
+/**
+ * Send every committed row after the watermark as spans. Throws when the
+ * ledger or the watermark cannot be used; a delivery failure is returned as
+ * `error`, with the watermark left at the last page the receiver accepted.
+ *
+ * @param {{ dbPath: string, otlp: { url: string, headers: object }, statePath?: string,
+ *           pageSize?: number, layers?: Set<string>|null, spans?: string, fetchImpl?: Function,
+ *           maxRetries?: number, retryBaseMs?: number, requestTimeoutMs?: number }} args
+ * @returns {Promise<{ spans: number, untraced: number, withheld?: number, others?: number,
+ *           rejected: number, watermark: number, error: string|null }>}
+ *   `untraced`: rows with no trace and span, so no span; `rejected`: spans the
+ *   receiver accepted the page of but refused; `withheld`: rows of the layers
+ *   left out; `others`: with the span set `genai`, the workflow spans left out
+ */
+export async function shipOtlp({
+  dbPath, otlp, statePath = otlpWatermarkPath(dbPath), pageSize = 200, layers = null, spans = "genai",
+  fetchImpl = globalThis.fetch, maxRetries = 5, retryBaseMs = 250, requestTimeoutMs = 10_000,
+}) {
+  const layerKey = layersKey(layers);
+  const spanSet = parseSpanSet(spans);
+  const key = `${layerKey}/${spanSet}`;
+  const keep = layerKey === "all" ? () => true : (event) => layers.has(layerOf(event?.event));
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    let { id: watermark, eventId, layers: shippedWith } = readWatermark(statePath);
+    if (watermark > 0 && shippedWith !== key) {
+      throw new Error(
+        `${statePath} was shipped with layers/spans ${shippedWith}, not ${key}; ` +
+          `ship with ${shippedWith}, or delete it to send this ledger again with ${key}`,
+      );
+    }
+    if (watermark > 0) {
+      const at = db.prepare("SELECT json_extract(data, '$.event_id') AS event_id FROM events WHERE id = ?").get(watermark);
+      if (String(at?.event_id ?? "-") !== eventId) {
+        throw new Error(
+          `${dbPath} does not hold event ${eventId} at row ${watermark}, so it is not the ledger that was shipped; ` +
+            `delete ${statePath} to ship this one from the start`,
+        );
+      }
+    }
+    const page = db.prepare("SELECT id, data FROM events WHERE id > ? ORDER BY id LIMIT ?");
+    const openerOfTrace = db.prepare(
+      `SELECT id, data FROM events
+        WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') = 'llm.turn_classified'
+        ORDER BY id LIMIT 1`,
+    );
+    const turnOpener = (traceId) => {
+      const row = openerOfTrace.get(traceId);
+      return row ? { id: row.id, data: JSON.parse(row.data) } : null;
+    };
+    const closersOfTrace = db.prepare(
+      `SELECT id, data FROM events
+        WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') IN ('llm.request', 'axis.turn_end')
+          AND id <= ? ORDER BY id`,
+    );
+    const closesTurn = (traceId, id) =>
+      closersOfTrace.all(traceId, id).find((r) => closesTurnKind(JSON.parse(r.data)))?.id === id;
+    const rootOfTrace = db.prepare(
+      `SELECT json_extract(data, '$.parent_span_id') AS root FROM events
+        WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') IN ('llm.turn_classified', 'llm.request')
+        ORDER BY json_extract(data, '$.event') = 'llm.turn_classified' DESC, id LIMIT 1`,
+    );
+    const callRow = db.prepare(
+      `SELECT data FROM events
+        WHERE json_extract(data, '$.event') IN (${TOOL_EVENTS.map(() => "?").join(", ")})
+          AND ? IN (json_extract(data, '$.harness.tool_use_id'), json_extract(data, '$.call.tool_use_id'),
+                    json_extract(data, '$.fetch.tool_use_id'), json_extract(data, '$.search.tool_use_id'),
+                    json_extract(data, '$.subagent.tool_use_id'))
+        ORDER BY id LIMIT 1`,
+    );
+    const cached = (fn) => {
+      const seen = new Map();
+      return (k) => (seen.has(k) ? seen.get(k) : seen.set(k, fn(k)).get(k));
+    };
+    const answerOfTrace = db.prepare(
+      `SELECT json_extract(data, '$.content.output') AS answer FROM events
+        WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') = 'llm.request'
+          AND json_extract(data, '$.content.output.text') IS NOT NULL
+        ORDER BY id DESC LIMIT 1`,
+    );
+    const turnAnswer = (traceId) => {
+      const answer = answerOfTrace.get(traceId)?.answer;
+      return answer ? JSON.parse(answer) : null;
+    };
+    const turnRoot = cached((traceId) => rootOfTrace.get(traceId)?.root ?? null);
+    const toolName = cached((toolUseId) => {
+      const row = callRow.get(...TOOL_EVENTS, toolUseId);
+      return row ? (toolCallOf(JSON.parse(row.data))?.[0] ?? null) : null;
+    });
+    const totals = { spans: 0, untraced: 0, withheld: 0, others: 0, rejected: 0 };
+    const result = (error) => {
+      const { withheld, others, ...rest } = totals;
+      return {
+        ...rest, ...(layerKey === "all" ? {} : { withheld }), ...(spanSet === "all" ? {} : { others }), watermark, error,
+      };
+    };
+    let rejectedWhy = null;
+    for (;;) {
+      const rows = page.all(watermark, pageSize).map((r) => ({ id: r.id, data: JSON.parse(r.data) }));
+      if (rows.length === 0) return result(rejectedWhy && `${totals.rejected} span(s) rejected: ${rejectedWhy}`);
+      const sending = rows.filter((r) => keep(r.data));
+      const converted = [];
+      let untraced = 0;
+      for (const r of sending) {
+        const span = spanOfRow(r, { turnRoot, toolName });
+        if (span) converted.push(span);
+        else untraced += 1;
+        const root = turnRootOfRow(r, { turnOpener, closesTurn, turnAnswer });
+        if (root) converted.push(root);
+      }
+      const outgoing = spanSet === "all" ? converted : converted.filter((c) => c.genai);
+      if (outgoing.length) {
+        const body = encodeExportTraceRequest(groupByResource(outgoing));
+        const sent = await post({ url: otlp.url, headers: otlp.headers, body, fetchImpl, maxRetries, retryBaseMs, requestTimeoutMs });
+        if (!sent.ok) return result(sent.error);
+        totals.rejected += sent.rejected;
+        if (sent.rejected) rejectedWhy = sent.message ?? "the receiver gave no reason";
+      }
+      watermark = rows.at(-1).id;
+      writeWatermark(statePath, watermark, String(rows.at(-1).data.event_id ?? "-"), key);
+      totals.spans += outgoing.length;
+      totals.others += converted.length - outgoing.length;
+      totals.untraced += untraced;
+      totals.withheld += rows.length - sending.length;
+    }
+  } finally {
+    db.close();
+  }
+}

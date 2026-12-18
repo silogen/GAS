@@ -84,6 +84,7 @@ import { sessionEnabled } from "../../shared/admit_consult.js";
 import { createReleaseGate, refusalMessage } from "../../shared/harness_release.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
 import { enforceLayout } from "../../shared/gas_layout.js";
+import { contentText, lastMessageText, ledgerContentConfig } from "../ledger_content.js";
 
 const upstreamTimeoutMs = (await applyUpstreamTimeout()) ?? undefined;
 
@@ -258,6 +259,7 @@ export function createInferenceProxy({
     throw new Error(`GAS_RESPONSES_UPSTREAM must be an http(s) URL, got ${cfg.responses.upstream}`);
   }
   if (!cfg.responses.path.startsWith("/")) throw new Error(`GAS_RESPONSES_PATH must start with /, got ${cfg.responses.path}`);
+  const capture = ledgerContentConfig(env);
   const wires = wiresInForce({ responses: Boolean(cfg.responses.upstream) });
   // A local model on the selector's port gets the conversation: it is called
   // only while that port's AXIS_SELECTOR_UID answers, as the selector is.
@@ -294,7 +296,8 @@ export function createInferenceProxy({
 
   const telemetry = { llm_requests: 0, llm_with_tokens: 0, last_event_time: null };
   function emitLlmRequest(args) {
-    const ev = buildLlmRequest({ ...args, harness: requestHarness() });
+    const ev = buildLlmRequest({ ...args, links: traceState.takeFed(args.seq), harness: requestHarness() });
+    traceState.noteAsked(ev.result?.tool_use_ids, ev);
     telemetry.llm_requests += 1;
     if (ev.result?.tokens_measured) telemetry.llm_with_tokens += 1;
     telemetry.last_event_time = ev.time;
@@ -336,10 +339,15 @@ export function createInferenceProxy({
         onIngress,
         onCheck: onIngressCheck,
         trustedOrigin,
-        emit: (record, { identity: who, trace, lineage, requestSeq }) =>
-          theSink.emit(buildLlmIngress(who, trace, record, lineage, requestSeq)),
+        emit: (record, { identity: who, trace, lineage, requestSeq }) => {
+          const parentSpanId = traceState.resultParent(record.tool_use_id, trace);
+          const ev = buildLlmIngress(who, trace, record, lineage, requestSeq, { parentSpanId });
+          traceState.noteFed(requestSeq, record.tool_use_id, ev);
+          theSink.emit(ev);
+        },
         emitClassified: (record, { identity: who, trace, lineage, requestSeq }) => {
-          theSink.emit(buildLlmIngressClassified(who, trace, record, lineage, requestSeq));
+          const parentSpanId = traceState.resultParent(record.tool_use_id, trace);
+          theSink.emit(buildLlmIngressClassified(who, trace, record, lineage, requestSeq, { parentSpanId }));
           onIngressClassified?.(record);
         },
       })
@@ -442,9 +450,11 @@ export function createInferenceProxy({
   let ungovernedRefused = false;
   const clipName = (n) => String(n).slice(0, 128);
 
+  let sessionStarted = null;
   async function ensureStarted() {
     if (identity.start()) {
-      theSink.emit(buildLlmSessionStart(identity, sessionTrace, undefined, governance));
+      sessionStarted = buildLlmSessionStart(identity, sessionTrace, undefined, governance);
+      theSink.emit(sessionStarted);
     }
   }
 
@@ -786,7 +796,7 @@ export function createInferenceProxy({
       try {
         const classifyText = userText(reqInfo.lastUserText || reqInfo.promptText, ingressCfg.harness);
         const cls = await classifyTurn(classifyText, env, { catalog, trace, lineage: requestLineage() });
-        theSink.emit(buildTurnClassified(identity, trace, cls));
+        theSink.emit(buildTurnClassified(identity, trace, cls, capture ? { prompt: contentText(classifyText, capture) } : null));
         if (typeof onTurnClassified === "function") {
           const ownWords = userText(wire.userWords(reqBody), ingressCfg.harness);
           await onTurnClassified(identity.session, trace.turn ?? 0, cls, { ownWords });
@@ -1093,6 +1103,9 @@ export function createInferenceProxy({
       retryOfTurn: retryOf,
       providerRefusal,
       release: placed.release,
+      content: capture
+        ? { input: contentText(lastMessageText(reqBody), capture), output: contentText(parsed.completionText, capture) }
+        : null,
     });
     for (const call of nativeCalls) theSink.emit(buildLlmNativeCall(identity, trace, call, requestLineage(), seq));
   }
@@ -1249,7 +1262,7 @@ export function createInferenceProxy({
 
   function shutdown() {
     if (identity.end()) {
-      theSink.emit(buildLlmSessionEnd(identity, sessionTrace, telemetry, requestLineage()));
+      theSink.emit(buildLlmSessionEnd(identity, sessionTrace, telemetry, requestLineage(), sessionStarted));
     }
     if (ownSink) theSink.close();
   }

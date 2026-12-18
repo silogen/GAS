@@ -47,8 +47,10 @@ export function resourceBlock(identity) {
 /** The common OTEL envelope fields added to every event. A row without a turn
  *  `trace` (the session's bookends, and rows not about one call) is a root span
  *  of the session's trace (identity.sessionTrace), shared on the unified
- *  gateway with the inference plane's session rows. */
-export function otelEnvelope({ identity, trace, spanId, parentSpanId }) {
+ *  gateway with the inference plane's session rows. `links`: OpenTelemetry
+ *  span links ({ trace_id, span_id, attributes }), the causal edges that are
+ *  not the parent; absent when there are none. */
+export function otelEnvelope({ identity, trace, spanId, parentSpanId, links = null }) {
   const session = trace ? null : identity?.sessionTrace ?? null;
   return {
     event_id: newEventId(),
@@ -57,6 +59,7 @@ export function otelEnvelope({ identity, trace, spanId, parentSpanId }) {
     trace_id: trace?.trace_id ?? session?.trace_id ?? null,
     span_id: spanId ?? (session ? newSpanId() : null),
     parent_span_id: trace ? (parentSpanId ?? null) : null,
+    ...(links?.length ? { links } : {}),
     resource: resourceBlock(identity),
   };
 }

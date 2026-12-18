@@ -21,6 +21,7 @@ import { COMPACTION_INSTRUCTION } from "./inference_plane/anthropic.js";
 import { startFakeAnthropic } from "../shared/testing/fake_anthropic.js";
 import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
 import { lineageReport } from "../shared/lineage_report.js";
+import { traceDag } from "../shared/trace_dag.js";
 
 const okExec = async () => ({
   code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1,
@@ -111,6 +112,46 @@ test("one turn links by key from the prompt to the next call", async () => {
   }, { commands: ["echo one", "echo two"] });
 });
 
+test("the spans make the turn a tree: a call under the request that asked for it, its result under the call, linked from the request it fed", async () => {
+  await withGateway(async ({ gw, api, post, rows, env }) => {
+    const history = [{ role: "user", content: "run the tests" }];
+    await post(history);
+    for (const [i, command] of ["echo one", "echo two"].entries()) {
+      const id = api.toolUseIds[i];
+      await gw.runTool(command, undefined, { client: CLAUDE, toolUseId: id });
+      history.push(
+        { role: "assistant", content: [{ type: "tool_use", id, name: "mcp__axis__run", input: { command } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "ok" }] },
+      );
+      await post(history);
+    }
+    await gw.runTool("echo unasked", undefined, { client: CLAUDE, toolUseId: "toolu_nobody_asked" });
+    const requests = rows("llm.request");
+    const calls = rows("axis.toolcall");
+    const results = rows("llm.ingress");
+    const [turn] = rows("llm.turn_classified");
+    for (const i of [0, 1]) {
+      assert.equal(calls[i].parent_span_id, requests[i].span_id, `call ${i} is under the request that asked for it`);
+      assert.equal(results[i].parent_span_id, calls[i].span_id, `result ${i} is under its call`);
+      assert.deepEqual(requests[i + 1].links, [
+        { trace_id: results[i].trace_id, span_id: results[i].span_id, attributes: { "gas.link.type": "fed_by", "gas.tool_use_id": calls[i].harness.tool_use_id } },
+      ], `request ${i + 1} links to the result it carried`);
+    }
+    assert.equal(requests[0].links, undefined, "a prompt's request was fed by no result");
+    assert.equal(requests[0].parent_span_id, turn.parent_span_id, "requests stay under the turn's root");
+    assert.equal(calls[2].parent_span_id, turn.parent_span_id, "a call no request asked for stays under the turn's root");
+
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    try {
+      const dag = traceDag(db);
+      assert.equal(dag.acyclic, true);
+      assert.deepEqual(dag.spans, { edges: 6, agree: 6, disagree: [] });
+    } finally {
+      db.close();
+    }
+  }, { commands: ["echo one", "echo two"] });
+});
+
 test("both planes' session rows share one session trace, and no row is without a trace", async () => {
   await withGateway(async ({ gw, post, rows, env }) => {
     await post([{ role: "user", content: "run the tests" }]);
@@ -149,6 +190,30 @@ test("a session's end row is written once, on the session trace, and names the l
     assert.equal(end.trace_id, start.trace_id, "both bookends are on the session trace");
     const [llmEnd] = rows("llm.session_end");
     assert.equal(llmEnd.trace_id, end.trace_id, "as is the inference plane's end");
+  });
+});
+
+test("each plane's session end links to its own start, and the trace DAG confirms the end", async () => {
+  await withGateway(async ({ gw, post, rows, env }) => {
+    await post([{ role: "user", content: "run the tests" }]);
+    await gw.runTool("echo hi", undefined, { toolUseId: "toolu_t1" });
+    await gw.close();
+    const ends = (start) => [{ trace_id: start.trace_id, span_id: start.span_id, attributes: { "gas.link.type": "ends" } }];
+    const [start] = rows("axis.session_start");
+    const [llmStart] = rows("llm.session_start");
+    assert.deepEqual(rows("axis.session_end")[0].links, ends(start));
+    assert.deepEqual(rows("llm.session_end")[0].links, ends(llmStart));
+    assert.equal(start.links, undefined, "a session no one delegated links to nothing");
+
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    try {
+      const dag = traceDag(db);
+      const ended = dag.edges.filter((e) => e.kind === "ended");
+      assert.deepEqual(ended.map((e) => [e.from, e.to, e.span]), [["S:lineage-1", "E:lineage-1", "agree"]]);
+      assert.equal(dag.acyclic, true);
+    } finally {
+      db.close();
+    }
   });
 });
 

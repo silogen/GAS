@@ -30,8 +30,16 @@
 // SQLite `data` column, so a query written against either store reads the
 // same JSON. The envelope around it only adds routing: index, sourcetype,
 // source (the producing plane) and host (the device).
+//
+// `eventAsString: true` sends `event` as a JSON string holding those bytes
+// (the row's own when emit() is given them) instead of as an object. A hop
+// that decodes and re-encodes the envelope, as the Splunk OpenTelemetry
+// Collector does, re-sorts an object's keys but passes a string through.
 
 import { randomUUID } from "node:crypto";
+
+/** The authority log's copy (ledger_shipper.js shipAuthorityLog), beside the events in their index. */
+export const AUTHORITY_LOG_SOURCETYPE = "axis:authority_log";
 
 /** Sourcetype per event family. Kept stable so saved Splunk searches survive. */
 export function sourcetypeFor(eventName) {
@@ -44,15 +52,18 @@ export function sourcetypeFor(eventName) {
 }
 
 /** The HEC envelope for one audit event. Exported for tests and for tools that
- *  replay an existing record into Splunk. */
-export function hecEnvelope(event, { index }) {
+ *  replay an existing record into Splunk. A stream that is not of events (the
+ *  authority log's records) names its own sourcetype and source. With
+ *  `asString`, `event` is `raw` (the event's stored JSON) or else the event
+ *  serialised. */
+export function hecEnvelope(event, { index, sourcetype = null, source = null, asString = false, raw = null }) {
   const envelope = {
-    sourcetype: sourcetypeFor(event?.event),
+    sourcetype: sourcetype ?? sourcetypeFor(event?.event),
     index,
-    event,
+    event: asString ? (raw ?? JSON.stringify(event)) : event,
   };
   if (typeof event?.time === "number" && Number.isFinite(event.time)) envelope.time = event.time;
-  if (event?.ingest_source) envelope.source = event.ingest_source;
+  if (event?.ingest_source ?? source) envelope.source = event?.ingest_source ?? source;
   if (event?.identity?.device_id) envelope.host = event.identity.device_id;
   return envelope;
 }
@@ -81,6 +92,9 @@ export class SplunkHecSink {
   #ackPollMs;
   #fetch;
   #log;
+  #sourcetype;
+  #source;
+  #eventAsString;
 
   #queue = [];
   #inflight = 0;
@@ -107,7 +121,13 @@ export class SplunkHecSink {
     ackPollMs = 500,
     fetchImpl = globalThis.fetch,
     log = (...a) => console.error("[splunk-hec-sink]", ...a),
+    sourcetype = null,
+    source = null,
+    eventAsString = false,
   } = {}) {
+    this.#sourcetype = sourcetype;
+    this.#source = source;
+    this.#eventAsString = Boolean(eventAsString);
     this.#base = hecBaseUrl(url);
     this.#token = token ?? "";
     this.#index = index;
@@ -156,12 +176,15 @@ export class SplunkHecSink {
 
   /** Queue one event for the next flush(). Never throws. The event is
    *  serialised here, so an unserialisable event is a drop now rather than a
-   *  surprise later. */
-  emit(event) {
+   *  surprise later. `raw`, the event as stored, is what goes as the string
+   *  with eventAsString. */
+  emit(event, raw = null) {
     try {
       if (!this.#open) throw new Error("sink is closed");
       if (this.#misconfigured) throw new Error(this.#misconfigured);
-      const line = JSON.stringify(hecEnvelope(event, { index: this.#index }));
+      const line = JSON.stringify(hecEnvelope(event, {
+        index: this.#index, sourcetype: this.#sourcetype, source: this.#source, asString: this.#eventAsString, raw,
+      }));
       if (typeof line !== "string") throw new Error("event is not serialisable to JSON");
       this.#queue.push(line);
     } catch (e) {
@@ -283,6 +306,8 @@ export class SplunkHecSink {
         },
         body,
         signal: ctrl.signal,
+        // A redirect is final: following it would leave a collector's host.
+        redirect: "manual",
       });
     } finally {
       clearTimeout(timer);

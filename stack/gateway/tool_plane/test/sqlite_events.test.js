@@ -21,6 +21,7 @@ import {
   buildHarnessConversation,
   harnessBlock,
   buildAuthorityMismatch,
+  projectRecorder,
 } from "../sqlite_events.js";
 import { hashEventData } from "../../../shared/sqlite_sink.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
@@ -351,6 +352,31 @@ test("buildSessionEnd carries identity", () => {
 test("buildSessionEnd stamps proxy coverage when given", () => {
   const e = buildSessionEnd(id(), { llm_requests: 2, llm_with_tokens: 1, last_event_time: 9 });
   assert.deepEqual(e.telemetry, { llm_requests: 2, llm_with_tokens: 1, last_event_time: 9 });
+});
+
+test("buildSessionEnd links to the session_start it ends, and to nothing without one", () => {
+  const identity = id();
+  const start = buildSessionStart(identity, { platform: null });
+  const end = buildSessionEnd(identity, null, start);
+  assert.deepEqual(end.links, [{ trace_id: start.trace_id, span_id: start.span_id, attributes: { "gas.link.type": "ends" } }]);
+  assert.equal(end.trace_id, start.trace_id);
+  assert.equal(buildSessionEnd(identity).links, undefined);
+});
+
+test("projectRecorder: a pull's landed row links to the project_out that sent that lease's files, and to nothing for another lease", () => {
+  const written = [];
+  const record = projectRecorder(id(), (e) => written.push(e));
+  record("in", { lease_id: "L1", files: 3, bytes: 30, digest: "sha256:in", skipped: [] });
+  record("out", { lease_id: "L1", files: 1, bytes: 10, digest: "sha256:old" });
+  record("out", { lease_id: "L1", files: 2, bytes: 20, digest: "sha256:new" });
+  const landed = { written: 2, removed: 0, kept: 0, reasons: {}, written_digest: null, removed_digest: null, kept_digest: null };
+  record("landed", { lease_id: "L1", ...landed });
+  record("landed", { lease_id: "L2", ...landed });
+  assert.deepEqual(written.map((e) => e.event), ["axis.project_in", "axis.project_out", "axis.project_out", "axis.project_landed", "axis.project_landed"]);
+  const [, , last, here, other] = written;
+  assert.deepEqual(here.links, [{ trace_id: last.trace_id, span_id: last.span_id, attributes: { "gas.link.type": "landed_from" } }]);
+  assert.equal(other.links, undefined, "no files of L2 were sent out");
+  assert.equal(written[0].links, undefined);
 });
 
 test("buildToolCall carries admission.* and D1 lineage; never persists raw argv", () => {

@@ -30,6 +30,7 @@ import { canonicalJson } from "../shared/canonical_json.js";
 import { defaultCatalogPath, shippedCatalogPath } from "../shared/catalog.js";
 import { __setLayaLoaderForTests } from "../shared/laya_selector.js";
 import { startFakeAnthropic } from "../shared/testing/fake_anthropic.js";
+import { selectLayers, traceDag } from "../shared/trace_dag.js";
 
 const GAS_APPROVE = fileURLToPath(new URL("../approver/gas-approve.mjs", import.meta.url));
 
@@ -166,6 +167,60 @@ test("with the llm selector, an edit request runs as the row the model named say
   } finally {
     __setLayaLoaderForTests(null);
     await new Promise((r) => selector.close(r));
+  }
+});
+
+test("a turn's approval rows link to the root span of that turn, and the trace DAG puts them under it in the authority layer", async () => {
+  const api = await startFakeAnthropic();
+  const upstream = { LEMON_UPSTREAM: api.url, LEMON_TRANSLATE_LOCAL: "0", DEVICE_SAMPLE_INTERVAL_MS: "0" };
+  try {
+    await withApprover(
+      async ({ gw, env, approver, admin }) => {
+        await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
+        try {
+          const res = await fetch(`http://127.0.0.1:${gw.httpServer.address().port}/v1/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "m", max_tokens: 16, messages: [{ role: "user", content: "apply the fix and patch the production file" }] }),
+          });
+          await res.text();
+          assert.equal(res.status, 200);
+          await waitFor(() => approver.pending.size === 1);
+          const [held] = (await admin({ op: "list" })).pending;
+          await admin({ op: "approve", approval_id: held.approval_id });
+          await waitFor(() => approver.pending.size === 0);
+          await gw.approvalsSettled();
+        } finally {
+          await new Promise((r) => gw.httpServer.close(r));
+        }
+
+        const db = new Database(env.AUDIT_DB, { readonly: true });
+        try {
+          const rows = (event) => db.prepare("SELECT data FROM events WHERE event = ? ORDER BY id").all(event).map((r) => JSON.parse(r.data));
+          const [turn] = rows("llm.turn_classified");
+          assert.ok(turn?.trace_id && turn.parent_span_id, "the proxied turn has a trace and a root span");
+          const root = [{ trace_id: turn.trace_id, span_id: turn.parent_span_id, attributes: { "gas.link.type": "for_turn" } }];
+          assert.deepEqual(rows("axis.approval.pending")[0].links, root);
+          assert.deepEqual(rows("axis.approval.decided")[0].links, root);
+
+          const dag = traceDag(db);
+          const approvals = dag.edges.filter((e) => e.kind === "approval");
+          assert.equal(approvals.length, 2);
+          assert.ok(approvals.every((e) => e.from === `T:${env.AXIS_SESSION}:${turn.trace_id}` && e.span === "agree"));
+          assert.ok(approvals.every((e) => dag.nodes.find((n) => n.id === e.to).layer === "authority"));
+          const work = selectLayers(dag, ["work"]);
+          assert.equal(work.nodes.some((n) => n.layer === "authority"), false);
+          const layer = new Map(dag.nodes.map((n) => [n.id, n.layer]));
+          const workEdges = dag.edges.filter((e) => layer.get(e.from) === "work" && layer.get(e.to) === "work");
+          assert.deepEqual(work.edges, workEdges, "leaving the authority out leaves every edge of the work");
+        } finally {
+          db.close();
+        }
+      },
+      { env: upstream },
+    );
+  } finally {
+    await api.close();
   }
 });
 

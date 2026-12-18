@@ -98,6 +98,7 @@ const PARENT_ONLY = [
   "HARNESS_TTY_ROWS",
   "HARNESS_TTY_COLS",
   "HARNESS_TERM",
+  "TRACEPARENT",
 ];
 
 /** The env of a subagent's gateway: the parent's, without that session's own
@@ -107,12 +108,14 @@ const PARENT_ONLY = [
  *  parent's checkpointer keeps checkpointing the ledger: a second one on the
  *  same ledger would fork the chain the witness holds. It does not stage
  *  (GAS_TURN_STAGING): what it changes comes back to the delegating turn's
- *  inbox/, and only that turn's staging releases into the work. */
-export function subagentGatewayEnv(env, { session, parentSession, lease, parentLease, envelope, token, depth, deadline, rootSession }) {
+ *  inbox/, and only that turn's staging releases into the work.
+ *  `traceparent` names the axis.subagent.start span its session links to. */
+export function subagentGatewayEnv(env, { session, parentSession, lease, parentLease, envelope, token, depth, deadline, rootSession, traceparent = null }) {
   const out = { ...env };
   for (const key of PARENT_ONLY) delete out[key];
   return {
     ...out,
+    ...(traceparent ? { TRACEPARENT: traceparent } : {}),
     AXIS_SESSION: session,
     AXIS_PARENT_SESSION: parentSession,
     AXIS_LEASE_ID: lease,

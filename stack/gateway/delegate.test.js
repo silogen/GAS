@@ -15,11 +15,14 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import Database from "better-sqlite3";
+
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { askSessionDoor } from "./session_door.js";
 import { readHead } from "./tool_plane/workspace_seed.js";
 import { inSandboxDir } from "./tool_plane/session_sandbox.js";
 import { conversation, done, FIX, fileExec, withDelegation } from "./delegate_testing.js";
+import { traceDag } from "../shared/trace_dag.js";
 
 test("delegate mints the subagent's lease under the turn, runs it on a gateway of its own, and returns its answer", async () => {
   await withDelegation(async ({ gw, env, post, rows, lease, childrenOf }) => {
@@ -69,9 +72,42 @@ test("delegate mints the subagent's lease under the turn, runs it on a gateway o
     assert.deepEqual([end.subagent.outcome, end.subagent.tool_calls, end.subagent.exit_code, end.subagent.changes], ["answered", 1, 0, null]);
     assert.ok(end.subagent.revoked >= 2);
     assert.equal(JSON.stringify([start, end]).includes("pytest -x"), false, "never the task or the answer");
+    const [subStart] = rows("axis.session_start").filter((e) => e.identity.session === out.session);
+    assert.deepEqual(subStart.links, [{ trace_id: start.trace_id, span_id: start.span_id, attributes: { "gas.link.type": "delegated_by" } }],
+      "the subagent's session links to the span that started it");
+    assert.equal(rows("axis.session_start").find((e) => e.identity.session === "parent").links, undefined);
 
     // The work's head is still the parent's turn: its next turn starts from its own files.
     assert.equal(readHead(env.AXIS_STATE_ROOT, root), turn);
+  });
+});
+
+test("a subagent's end links to its start and to its session's end, which the trace DAG reads as the answer entering the turn", async () => {
+  await withDelegation(async ({ gw, env, post, rows }) => {
+    assert.equal(await post(conversation("run the tests")), 200);
+    const out = await gw.delegate("run the tests and report the failures RUN<<pytest -x>>", { toolUseId: "toolu_d1" });
+    assert.equal(out.outcome, "answered", out.text);
+    assert.equal(await post(conversation("run the tests", [{ id: "toolu_d1", tool: "mcp__axis__delegate", text: out.text }])), 200);
+    const link = (row, type) => ({ trace_id: row.trace_id, span_id: row.span_id, attributes: { "gas.link.type": type } });
+    const [start] = rows("axis.subagent.start");
+    const [end] = rows("axis.subagent.end");
+    const [subStart] = rows("axis.session_start").filter((e) => e.identity.session === out.session);
+    const [subEnd] = rows("axis.session_end").filter((e) => e.identity.session === out.session);
+    assert.ok(subEnd, "the subagent's session ended before its end was recorded");
+    assert.deepEqual(end.links, [link(start, "ends"), link(subEnd, "returned_by")]);
+    assert.deepEqual(subEnd.links, [link(subStart, "ends")]);
+
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    try {
+      const dag = traceDag(db);
+      assert.equal(dag.acyclic, true);
+      const answered = dag.edges.find((e) => e.kind === "answered");
+      assert.deepEqual([answered?.from, answered?.to, answered?.span], [`E:${out.session}`, "I:parent:toolu_d1", "agree"]);
+      assert.ok(dag.edges.some((e) => e.kind === "returned" && e.from === "C:parent:toolu_d1" && e.to === "I:parent:toolu_d1"));
+      assert.deepEqual(dag.spans.disagree, []);
+    } finally {
+      db.close();
+    }
   });
 });
 

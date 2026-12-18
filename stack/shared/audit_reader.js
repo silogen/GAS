@@ -20,6 +20,8 @@
 
 import Database from "better-sqlite3";
 
+import { AUTHORITY_LOG_SOURCETYPE } from "./splunk_hec_sink.js";
+
 export class SqliteAuditReader {
   #dbPath;
 
@@ -76,9 +78,11 @@ export function splunkQuote(value) {
 
 /** The SPL for one query. Field filters sit in the base search, so Splunk can
  *  use its term index for them; they rely on its search-time JSON extraction,
- *  which is on by default (SETUP.md). */
+ *  which is on by default (SETUP.md). The authority log the ledger shipper
+ *  also sends to the index is left out there, before `head`, as the SQLite
+ *  reader reads only `events`. */
 export function splunkSearchFor(index, { session, traceId, event, limit } = {}) {
-  const terms = [`index=${splunkQuote(index)}`];
+  const terms = [`index=${splunkQuote(index)}`, `sourcetype!=${splunkQuote(AUTHORITY_LOG_SOURCETYPE)}`];
   if (session !== undefined) terms.push(`identity.session=${splunkQuote(session)}`);
   if (event !== undefined) terms.push(`event=${splunkQuote(event)}`);
   if (traceId !== undefined) terms.push(`trace_id=${splunkQuote(traceId)}`);
