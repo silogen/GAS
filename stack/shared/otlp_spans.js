@@ -387,11 +387,17 @@ function control(e) {
   if (!policy["gas.policy.decision"] && decision) policy["gas.policy.decision"] = decision;
   if (summary) policy["gas.policy.summary"] = summary;
   const verdict = summary ?? [policy["gas.policy.decision"], policy["gas.policy.reason"]].filter(Boolean).join(": ");
+  // A decided approval lasts as long as its approver took: the wait of what
+  // it held, from the request to the decision.
+  const waited = e.event === "axis.approval.decided" ? latency(e.approval?.latency_ms ?? e.latency_ms) : null;
+  const wait = waited != null && waited >= 0 && Number.isFinite(Number(e.time));
   return {
-    name: `policy ${e.event}`,
+    name: wait ? `approval wait ${e.approval?.kind ?? "turn"}` : `policy ${e.event}`,
     kind: SPAN_KIND.INTERNAL,
+    startAt: wait ? Number(e.time) - waited / 1000 : undefined,
     attributes: {
       "gas.span.type": "control",
+      ...(wait ? { "gas.approval.wait_ns": nanosOf(waited), "gas.approval.id": e.approval?.approval_id ?? null } : {}),
       ...policy,
       "gen_ai.input.messages": messages("user", `[GAS policy: ${e.event}]`),
       "gen_ai.output.messages": messages("assistant", verdict || "[the row as written is in gas.data]"),

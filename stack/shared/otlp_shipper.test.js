@@ -341,6 +341,12 @@ test("a control span whose row names no decision gets one, and a line saying wha
     ["pending", "lease Remediation WriteCapable held for an approver (approval 0123456789ab)"]);
   assert.deepEqual(out({ event: "axis.approval.decided", approval: { approval_id: "0123456789abcdef", kind: "lease", outcome: "denied", approver: "bob", latency_ms: 42_000 } }),
     ["denied", "lease 0123456789ab denied by bob after 42s"]);
+  const waited = spanOf({ event: "axis.approval.decided", time: 100, approval: { approval_id: "0123456789abcdef", kind: "command", outcome: "approved", approver: "bob", latency_ms: 42_000 } });
+  assert.deepEqual([waited.name, waited.startNs, waited.endNs, waited.attributes["gas.approval.wait_ns"], waited.attributes["gas.approval.id"]],
+    ["approval wait command", 58_000_000_000n, 100_000_000_000n, 42e9, "0123456789abcdef"], "a decided approval lasts as long as the approver took");
+  assert.equal(spanOf({ event: "axis.approval.decided", approval: { approval_id: "0123456789abcdef", outcome: "expired" } }).name, "policy axis.approval.decided",
+    "with no latency, it is the moment of the decision");
+  assert.equal(spanOf({ event: "axis.approval.decided", time: 100, approval: { latency_ms: 5000 } }).name, "approval wait turn", "a held turn's has no kind");
   assert.deepEqual(out({ event: "axis.turn_end", turn_end: { turn: 0, reason: "next_turn", revoked: ["L1", "L2"] } }),
     ["ended", "turn 0 ended (next_turn): 2 leases revoked"]);
   const detach = spanOf({ event: "axis.terminal.detach", lease_id: "L1", reason: "harness_ended" });

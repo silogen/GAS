@@ -3305,7 +3305,10 @@ ledger, which stays the record.
   or `refused`, a terminal `attached` or `detached`, the policy probe and the
   catalog `admitted` (the roles, how many minted, and the rows held), an
   approval `pending` (its kind, row and envelope) and decided (its outcome,
-  approver and wait), an authority
+  approver and wait; a decided row with `latency_ms` is the span
+  `approval wait <kind>`, `turn` for a held turn, which starts `latency_ms`
+  before the decision, so the trace shows how long what it held waited, with
+  `gas.approval.wait_ns` and `gas.approval.id`), an authority
   claim `not_honoured` (its reason and what ran instead) and a turn `ended`
   (its reason and the leases revoked). Any other row's output is its decision
   and reason, else `[the row as written is in gas.data]`. A row of it that names only a lease
@@ -3363,7 +3366,12 @@ ledger, which stays the record.
   refusal or hold, else `observe`), `matched` and `error_message` (an engine
   that gave no verdict). Splunk shows a control span's output as its
   `agent_control` action and match and does not show its input, so what a
-  check judged is also `gas.policy.checked`. Splunk allows no span under a control span, so a
+  check judged is also `gas.policy.checked`. Splunk's own Control filters on
+  the Spans tab (Control Name, Action, Evaluator, …) fail with `Invalid filter
+  name: 'control.name'` (error 1029), as its UI asks for fields its search
+  does not have, and Control Id matches nothing, as no GAS check is an Agent
+  Control definition; find them by Name (`defenseclaw`, `amd-rules`), the
+  Type column (`control`) or, in a trace, Type: Control. Splunk allows no span under a control span, so a
   check with engines under it is `workflow`. Under a tool call's
   `execute_tool`: `apply_guardrail gas tool_call`, the combined verdict
   (`gas.policy.decision`, `gas.policy.decided_by`, the engines whose verdict
