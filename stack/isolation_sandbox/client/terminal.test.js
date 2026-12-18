@@ -295,6 +295,33 @@ test("a pinned notice is drawn over a screen that never goes still, and again af
   assert.deepEqual(ahead.screen, ["pinned"], "it goes before one not yet drawn");
 });
 
+test("a notice pinned with no end stays over the spinner until drop(id), and the next then takes its turn", () => {
+  const { board, screen, advance } = noticeBoard();
+  board.raise(() => "turn 0 held for an approver", { pinMs: Infinity, id: "a-1" });
+  advance(0);
+  board.raise(() => "behind it");
+  for (let i = 0; i < 20; i += 1) {
+    advance(60_000);
+    board.still();
+  }
+  advance(0);
+  assert.equal(screen.includes("behind it"), false, "ten minutes on, still up and the other still waits");
+  assert.equal(screen.at(-1), "turn 0 held for an approver");
+  board.drop("other");
+  board.drop("a-1");
+  assert.equal(screen.at(-1), "-", "taken off");
+  advance(300);
+  assert.equal(screen.at(-1), "behind it");
+
+  const queued = noticeBoard();
+  queued.board.raise(() => "a");
+  queued.advance(300);
+  queued.board.raise(() => "b", { pinMs: Infinity, id: "b" });
+  queued.board.drop("b");
+  queued.board.key();
+  assert.equal(queued.board.busy, false, "one dropped while it waited is never drawn");
+});
+
 test("the refused notice names the client it came through and fits on one row", () => {
   assert.equal(
     refusedNotice("[session-door]", 200),

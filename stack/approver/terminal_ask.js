@@ -14,7 +14,7 @@
 // approves; n or Enter denies. Esc or Ctrl-C, a timeout, or a detach leaves
 // it pending, said on the bottom row with the command that decides it later.
 // A decision made elsewhere takes the question down. A held turn that is an
-// approver's is said in one line, once. Keys within guardMs of the question
+// approver's is said in one line, once, up until it is decided. Keys within guardMs of the question
 // going up are dropped: they were typed for the harness. Only a key read by
 // itself answers: a paste, a mouse report or a burst of typing does not.
 
@@ -43,7 +43,9 @@ const DOES = Object.freeze({
 const WIDTH = 52;
 // A line that says a turn waits: it comes while the harness's spinner runs, so
 // it is drawn over it (NoticeBoard's pinMs) rather than waiting for a still screen.
+// One that an approver decides stays until the decision: a hold can wait minutes.
 const PINNED = Object.freeze({ pinMs: 30_000 });
+const UNTIL_DECIDED = Object.freeze({ pinMs: Infinity });
 
 /** Why a held turn is an approver's, in a few words. */
 export function shortReason(code) {
@@ -94,6 +96,7 @@ export class TerminalAsk {
   #session;
   #decide;
   #notify;
+  #unnotify;
   #open;
   #cols;
   #timeoutMs;
@@ -105,18 +108,21 @@ export class TerminalAsk {
   #current = null;
   #said = new Set();
   #ours = new Set();
+  #approvers = new Map();
   #stopped = false;
 
   /**
    * session: this terminal's session; only its held turns are asked.
    * decide(msg): sends { op: "approve"|"deny", approval_id, reason? } on the requester socket, resolves with the reply.
-   * notify(text, { pinMs }?): one line on the harness's bottom row; pinMs, drawn over a busy screen.
+   * notify(text, { pinMs, id }?): one line on the harness's bottom row; pinMs, drawn over a busy screen.
+   * unnotify(id): takes down the line raised with id.
    * open({ onKeys, onResize }): takes the screen and the keys, returns { write(text), close() }.
    */
-  constructor({ session, decide, notify, open, cols = () => 80, timeoutMs = 120_000, guardMs = 400, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
+  constructor({ session, decide, notify, unnotify = () => {}, open, cols = () => 80, timeoutMs = 120_000, guardMs = 400, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
     this.#session = session;
     this.#decide = decide;
     this.#notify = notify;
+    this.#unnotify = unnotify;
     this.#open = open;
     this.#cols = cols;
     this.#timeoutMs = timeoutMs;
@@ -152,7 +158,8 @@ export class TerminalAsk {
     if (this.#said.has(id) || this.#current?.approval.approval_id === id || this.#queue.some((q) => q.approval_id === id)) return;
     if (verdict !== true) {
       this.#said.add(id);
-      this.#notify(`turn ${a.turn} held for an approver: ${shortReason(verdict)}`, PINNED);
+      this.#approvers.set(id, a.turn);
+      this.#notify(`turn ${a.turn} held for an approver: ${shortReason(verdict)}`, { ...UNTIL_DECIDED, id });
       return;
     }
     this.#queue.push(a);
@@ -161,6 +168,13 @@ export class TerminalAsk {
 
   #settled(m) {
     const id = m.approval_id;
+    if (this.#approvers.has(id)) {
+      const turn = this.#approvers.get(id);
+      this.#approvers.delete(id);
+      this.#unnotify(id);
+      this.#notify(`turn ${turn} ${shown(m.decision)}${m.approver ? ` by ${shown(m.approver)}` : ""}`, PINNED);
+      return;
+    }
     this.#queue = this.#queue.filter((q) => q.approval_id !== id);
     if (this.#current?.approval.approval_id !== id || this.#ours.has(id)) return;
     const a = this.#current.approval;

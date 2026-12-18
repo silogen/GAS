@@ -31,6 +31,7 @@ function rig({ reply = { type: "ok", approver: "alice" }, timeoutMs = 1000, guar
   const sent = [];
   const notices = [];
   const pins = [];
+  const dropped = [];
   const harness = [];
   const screens = [];
   let open = null;
@@ -45,6 +46,7 @@ function rig({ reply = { type: "ok", approver: "alice" }, timeoutMs = 1000, guar
       notices.push(text);
       pins.push(opts?.pinMs ?? 0);
     },
+    unnotify: (id) => dropped.push(id),
     open: (hooks) => {
       const screen = { hooks, text: "", closed: false };
       screens.push(screen);
@@ -84,7 +86,7 @@ function rig({ reply = { type: "ok", approver: "alice" }, timeoutMs = 1000, guar
     while (replies.length) replies.shift()();
     await new Promise((r) => setImmediate(r));
   };
-  return { ask, sent, notices, pins, harness, screens, type, advance, settle, open: () => open };
+  return { ask, sent, notices, pins, dropped, harness, screens, type, advance, settle, open: () => open };
 }
 
 test("the question is laid out as GAS asks it, and nothing in the request's words acts on the terminal", () => {
@@ -165,7 +167,7 @@ test("a decision made elsewhere takes the question down; one this terminal sent 
   assert.equal(r.ask.asking, false, "a watch that lists it again does not ask again");
 });
 
-test("a held turn that is an approver's is said once in one line, and nothing is asked", () => {
+test("a held turn that is an approver's is said once in one line, up until its decision, and nothing is asked", () => {
   const r = rig();
   r.ask.message({ type: "held_for_approver", approval: { ...held(), self_approvable: "not_self_row" } });
   r.ask.message({ type: "held_for_approver", approval: { ...held(), self_approvable: "not_self_row" } });
@@ -176,9 +178,14 @@ test("a held turn that is an approver's is said once in one line, and nothing is
     "turn 3 held for an approver: its catalog row does not say approver: self",
     "turn 4 held for an approver: the session has read untrusted content",
   ]);
-  assert.ok(r.pins.every((ms) => ms > 0), "drawn over the harness's spinner, not after it");
+  assert.deepEqual(r.pins, [Infinity, Infinity], "drawn over the harness's spinner, and kept up while the turn waits");
   r.type("y");
   assert.deepEqual([r.sent, r.harness], [[], ["y"]]);
+  r.ask.message({ type: "settled", approval_id: "a-1", kind: "turn", decision: "approved", approver: "alice", approver_role: "approver" });
+  r.ask.message({ type: "settled", approval_id: "a-2", kind: "turn", decision: "expired", approver: null, approver_role: null });
+  assert.deepEqual(r.dropped, ["a-1", "a-2"], "the decision takes the line down");
+  assert.deepEqual(r.notices.slice(2), ["turn 3 approved by alice", "turn 4 expired"]);
+  assert.equal(r.ask.asking, false);
 });
 
 test("another session's held turn, and what is not a held turn, are not asked", () => {

@@ -569,6 +569,7 @@ function askInTerminal(session) {
     session,
     decide: (msg) => requestOnce(path, msg),
     notify: (text, opts) => screen.notify(text, opts),
+    unnotify: (id) => screen.unnotify(id),
     open: (hooks) => screen.openPrompt(hooks) ?? { write() {}, close() {} },
     cols: () => sizeNow().cols,
     timeoutMs: ASK_WAIT_MS,

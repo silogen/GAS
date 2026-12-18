@@ -64,10 +64,10 @@ export function detachKeyOrExit(label) {
  * Runs the terminal `attached` names ({ socket, reader, sandboxId, pid,
  * frames }) until it ends, and exits: with the harness's exit code when it
  * ends, 0 on a detach, 1 when the terminal closes. `exitNote`, when given, is
- * said after the harness's exit. Returns { notify(text, { pinMs }),
- * titleNote(text), openPrompt({ onKeys, onResize }) }: a notice on the bottom
- * row, as a refusal's, or with pinMs drawn over a busy screen until a key or
- * pinMs (NoticeBoard); what the title says until titleNote(null); and a
+ * said after the harness's exit. Returns { notify(text, { pinMs, id }),
+ * unnotify(id), titleNote(text), openPrompt({ onKeys, onResize }) }: a notice
+ * on the bottom row, as a refusal's, or with pinMs drawn over a busy screen
+ * until a key, pinMs or unnotify(id) (NoticeBoard); what the title says until titleNote(null); and a
  * question over the harness's screen, { write(text), close() }, or null when
  * one is up already or the terminal has closed.
  */
@@ -258,8 +258,11 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
   for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => socket.destroy());
 
   return {
-    notify(text, { pinMs = 0 } = {}) {
-      if (!done) notices.raise((cols) => noticeLine(label, text, cols), { pinMs });
+    notify(text, { pinMs = 0, id = null } = {}) {
+      if (!done) notices.raise((cols) => noticeLine(label, text, cols), { pinMs, id });
+    },
+    unnotify(id) {
+      if (!done) notices.drop(id);
     },
     titleNote(text) {
       if (done) return;

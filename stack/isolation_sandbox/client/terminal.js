@@ -47,6 +47,7 @@ export function noticeLine(label, text, cols = 80) {
  * A notice raised with pinMs is drawn at once and again after each write of
  * the harness's, still or not (a spinner never is), and stays until a key or
  * pinMs, the others waiting behind it until then; it goes before one not yet drawn.
+ * pinMs Infinity: until a key or drop(id) of the id it was raised with.
  * show(line) draws one ((cols) => text); hide() takes it off.
  */
 export class NoticeBoard {
@@ -80,8 +81,8 @@ export class NoticeBoard {
     return this.#current !== null;
   }
 
-  raise(line, { pinMs = 0 } = {}) {
-    const notice = { line, since: this.#now(), timer: null, shown: false, shownAt: null, pinMs };
+  raise(line, { pinMs = 0, id = null } = {}) {
+    const notice = { line, since: this.#now(), timer: null, shown: false, shownAt: null, pinMs, id };
     if (!this.#current || (pinMs && !this.#current.shown)) {
       if (this.#current) {
         this.#clearTimer(this.#current.timer);
@@ -119,6 +120,15 @@ export class NoticeBoard {
     if (this.#current?.shown) this.#next();
   }
 
+  /** The notice raised with `id` no longer holds: taken off, or out of the queue. */
+  drop(id) {
+    if (id === null || id === undefined) return;
+    this.#queue = this.#queue.filter((n) => n.id !== id);
+    if (this.#current?.id !== id) return;
+    if (this.#current.shown) this.#hide();
+    this.#next();
+  }
+
   stop() {
     this.#clearTimer(this.#current?.timer);
     this.#clearTimer(this.#yield);
@@ -142,6 +152,7 @@ export class NoticeBoard {
     const wait = current.pinMs
       ? Math.max(current.pinMs - (this.#now() - current.since), 0)
       : Math.max(this.#holdMs - (this.#now() - current.shownAt), 0);
+    if (!Number.isFinite(wait)) return;
     this.#yield = this.#setTimer(() => {
       this.#yield = null;
       this.#hide();
