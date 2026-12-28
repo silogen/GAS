@@ -787,12 +787,14 @@ test("the turn's root names its agent, the harness of its session; a subagent's 
   const chat = (who, trace, root, time, s, asked = []) => ({ event: "llm.request", time, identity: who, trace_id: trace, span_id: s, parent_span_id: root, harness,
     attributes: { "gen_ai.provider.name": "anthropic" }, request: { seq: 0, model: "m" }, decision: "allow", result: { status: 200, tool_use_ids: asked } });
   const rows = [
+    { event: "axis.session_start", time: 99, identity, trace_id: ST, span_id: "f".repeat(16), parent_span_id: null },
     { event: "llm.turn_classified", time: 100, identity, trace_id: P, span_id: "a".repeat(16), parent_span_id: RP, turn: 0, envelope: "ExecuteLocal" },
     chat(identity, P, RP, 101, "b".repeat(16), ["toolu_d1"]),
-    { event: "axis.subagent.start", time: 102, identity, trace_id: P, span_id: DELEGATE, parent_span_id: "b".repeat(16), lease_id: "L1",
+    { event: "axis.subagent.start", time: 102, identity, trace_id: ST, span_id: DELEGATE, parent_span_id: null, lease_id: "L1",
+      links: [{ trace_id: P, span_id: "b".repeat(16), attributes: { "gas.link.type": "asked_by" } }],
       subagent: { session: SUB, lease_id: "L2", parent_lease_id: "L1", tool_use_id: "toolu_d1", depth: 1, root_session: S } },
     { event: "axis.session_start", time: 102.1, identity: subIdentity, trace_id: "6".repeat(32), span_id: "7".repeat(16), parent_span_id: null,
-      links: [{ trace_id: P, span_id: DELEGATE, attributes: { "gas.link.type": "delegated_by" } }] },
+      links: [{ trace_id: ST, span_id: DELEGATE, attributes: { "gas.link.type": "delegated_by" } }] },
     { event: "llm.turn_classified", time: 102.2, identity: subIdentity, trace_id: Q, span_id: "8".repeat(16), parent_span_id: RQ, turn: 0, envelope: "ExecuteLocal" },
     chat(subIdentity, Q, RQ, 102.5, "9".repeat(16), ["toolu_s1"]),
     { event: "axis.toolcall", time: 103, identity: subIdentity, trace_id: Q, span_id: "c".repeat(16), parent_span_id: "9".repeat(16), lease_id: "L2",

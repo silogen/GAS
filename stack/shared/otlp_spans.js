@@ -914,7 +914,7 @@ export function asAgent(converted, { agentOf = () => null, traceOf = (t) => t } 
   span.attributes["gen_ai.conversation.id"] = agent.conversation;
   span.traceId = agent.under.traceId;
   span.parentSpanId ??= agent.under.spanId;
-  span.links = span.links.map((l) => ({ ...l, traceId: traceOf(l.traceId) }));
+  span.links = span.links.map((l) => ({ ...l, traceId: l.spanId === agent.under.spanId ? agent.under.traceId : traceOf(l.traceId) }));
   return { ...converted, resource: { ...converted.resource, "splunk_ao.session.id": agent.conversation }, span };
 }
 

@@ -3463,7 +3463,10 @@ ledger, which stays the record.
   and does not draw a link, so a `delegated_by` link alone would leave it a
   trace of its own. What has no parent there (its turns' roots, its
   session's rows) goes under the `execute_tool delegate` span that started
-  it, so the trace keeps one span with no parent. Its spans keep
+  it, so the trace keeps one span with no parent. That trace is the one the
+  delegate span is sent in: `axis.subagent.start` is written in the
+  delegating session's own trace, and goes under the turn it happened in
+  like any tool row. Its spans keep
   `gas.session`, the trace the ledger gave them in `gas.trace.written`, and
   name `gas.agent.parent_session` and `gas.agent.depth`; their links follow
   their traces, and `gen_ai.conversation.id` and `splunk_ao.session.id` are

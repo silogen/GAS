@@ -244,7 +244,7 @@ export async function shipOtlp({
         ORDER BY id LIMIT 1`,
     );
     const startOfSubagent = db.prepare(
-      `SELECT data FROM events
+      `SELECT id, data FROM events
         WHERE json_extract(data, '$.event') = 'axis.subagent.start' AND json_extract(data, '$.subagent.session') = ?
         ORDER BY id LIMIT 1`,
     );
@@ -266,8 +266,11 @@ export async function shipOtlp({
       const parentSession = start?.identity?.session ?? null;
       const parent = parentSession ? agentOf(parentSession, seen) : null;
       const base = harness?.name ?? parent?.base ?? null;
-      const under = start && /^[0-9a-f]{32}$/.test(start.trace_id ?? "") && /^[0-9a-f]{16}$/.test(start.span_id ?? "")
-        ? { traceId: parent?.under?.traceId ?? start.trace_id, spanId: start.span_id }
+      // The delegate span as sent: written in the session's trace, it goes
+      // under the turn it happened in.
+      const delegate = start ? spanOfRow({ id: row.id, data: start }, { turnRoot, toolName, turnAt })?.span : null;
+      const under = delegate && /^[0-9a-f]{32}$/.test(delegate.traceId ?? "") && /^[0-9a-f]{16}$/.test(delegate.spanId ?? "")
+        ? { traceId: parent?.under?.traceId ?? delegate.traceId, spanId: delegate.spanId }
         : null;
       const agent = {
         base,
