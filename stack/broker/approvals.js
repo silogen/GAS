@@ -82,6 +82,8 @@ export function approvalRecordFromWire(sink, msg, { now = Date.now() / 1000, ttl
     if (why) return { ok: false, reason: why };
   }
   const category = text(msg.category, 128);
+  // An approval of a withdrawn row would mint nothing; it is not recorded.
+  if ([category, ...labels].some((l) => l && sink.leases()?.rowWithdrawal?.(l))) return { ok: false, reason: "row_withdrawn" };
   const grant_id = !pull_request && catalog ? authorityId(catalog, { label: category, labels }) : null;
   // Pre-multi-row approvers only knew single rows. Never accept a sibling by
   // label alone, or let a later catalog edit change what the person saw.

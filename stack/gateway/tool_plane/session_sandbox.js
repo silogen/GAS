@@ -79,6 +79,7 @@ export const RELEASE_ON = new Set([
   "dependency_not_active",
   "dependency_limit",
   "authority_changed",
+  "row_withdrawn",
   "lease_expired",
   "lease_completed",
   "stale_epoch",

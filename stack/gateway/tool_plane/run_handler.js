@@ -298,6 +298,12 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   if (blockReason === BLOCK_REASON.dependency_limit) {
     return say("[blocked] dependency limit", { why: DEPENDENCY_LIMIT_WHY });
   }
+  if (blockReason === BLOCK_REASON.row_withdrawn) {
+    const w = extra.withdrawal;
+    return say(`[blocked] row withdrawn${w?.label ? ` (${w.label}, withdrawal ${w.withdrawal_id})` : ""}`, {
+      why: "an operator withdrew the catalog row this lease was granted under, for every session; it does not run again and is not admitted again under that row. Do not retry: tell the developer",
+    });
+  }
   if (blockReason === BLOCK_REASON.authority_changed) {
     return say("[blocked] authority changed", {
       why: "the catalog row this lease was granted under, or the tools offered, changed so that the lease no longer fits, and it was revoked; what still fits carries on, and the gateway admits the rest again under what is in force now (which may ask for approval), retry",
@@ -825,7 +831,7 @@ export async function handleRun({
         classified.block_reason,
         admission.policyAdmission.decision,
         admission.policyAdmission.engine,
-        { candidates: started?.candidates, publishScan, egressCause, mismatch, exportPath, unseeded: workspaceNotSeeded, dependency, context: envelopeAndTaint(lease) },
+        { candidates: started?.candidates, publishScan, egressCause, mismatch, exportPath, unseeded: workspaceNotSeeded, dependency, context: envelopeAndTaint(lease), withdrawal: admission.policyAdmission.withdrawal },
       ),
     };
   };
@@ -1143,6 +1149,23 @@ export async function handleRun({
           : 0,
     });
     if (!mintedGrant.ok) {
+      if (mintedGrant.withdrawal && (mintedGrant.reason === "row_withdrawn" || mintedGrant.reason === "writer_row_withdrawn")) {
+        admission = {
+          run: false,
+          decision: "block",
+          outcome: "not_run",
+          block_reason: BLOCK_REASON.row_withdrawn,
+          policyAdmission: buildPolicyAdmission({
+            decision: ADMISSION_DECISION.refuse,
+            reason: mintedGrant.reason,
+            policy_digest: admission.policyAdmission?.policy_digest ?? null,
+            approver: admission.policyAdmission?.approver ?? null,
+            evidence: admission.policyAdmission?.evidence ?? [],
+            withdrawal: mintedGrant.withdrawal,
+          }),
+        };
+        return emitBlocked(classifyToolCall({ admitted: false, blockReason: BLOCK_REASON.row_withdrawn, result: null }), { lease });
+      }
       if (isPublishLivenessReason(mintedGrant.reason)) {
         const reason = mintedGrant.reason;
         admission = {

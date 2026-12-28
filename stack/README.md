@@ -623,6 +623,32 @@ hold. Neither `gas-ask` (`session_held`) nor the developer's session door
 (`approver_hold`) can approve it. `gas-approve unhold <session> <reason>`
 lifts the hold; it publishes nothing and does not decide pending requests.
 
+### Withdrawing a catalog row
+
+`gas-approve withdraw-row <label> --reason <reason>` withdraws one catalog
+row for every session at once, without a new catalog and without naming
+sessions. The approver service, on its admin socket only (never the
+requester's), sends it with the approver the kernel named to the broker's
+approver socket; the broker writes one record to the authority log, and
+`axis.row.withdrawn` with it (`broker/row_withdrawal.js`). From then on every
+lease minted under the row before it, and every lease under one, is refused
+at its next call, receipt redeem, publish grant (as publisher or as writer),
+push or fetch ticket and staging release, with `row_withdrawn` naming the
+withdrawal; each check reads the record in its own write, beside the
+ACTIVE check. No lease is minted under the row and no approval of it is
+recorded until `gas-approve restore-row <label> [<withdrawal_id>] --reason <reason>`,
+or until the broker starts on a signed catalog whose manifest version is
+higher and that changes or removes the row; a catalog that carries the row
+unchanged leaves it withdrawn. Neither brings back a lease the withdrawal
+refused. `gas-approve rows` lists the withdrawals in force.
+
+A withdrawal is per ledger and immediate; follow it with a signed catalog
+that narrows or removes the row, so a fresh ledger, another desk or a
+reinstall does not grant it again. A withdrawal is a stop, not a normal end:
+a version a withdrawn lease staged is not released, also when its turn
+ended before the withdrawal, and a lease that received work from one is
+refused too.
+
 ## Decisions
 
 - **The ledger is the record.** The planes write only the SQLite ledger.

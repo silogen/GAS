@@ -181,6 +181,10 @@ const RELEASE_TEXT = {
           : "Nothing was released. Do not call release again: tell the developer.")
       : "release_refused: lease_revoked: this turn's lease is no longer live, so it cannot release. Nothing was released, and the staging is kept: " +
         "the developer can release or discard it at the session door. Do not call release again: tell the developer.",
+  row_withdrawn: (r) =>
+    `release_refused: row_withdrawn: an operator withdrew the catalog row ${r.withdrawal?.label ?? "?"} (withdrawal ${r.withdrawal?.withdrawal_id ?? "?"}) ` +
+    `that ${r.not_live === "turn" ? "this turn's lease" : "a staged version"} was granted under, for every session. Nothing was released, and the staging is kept. ` +
+    "Do not call release again: tell the developer.",
 };
 
 const decider = (e) => `${e.decided_role === "requester" || e.decided_role === "developer" ? "the developer" : "the approver"} ${e.decided_by ?? "?"}`;
@@ -216,6 +220,9 @@ const DECIDED_TEXT = {
   lease_revoked: (r, e) =>
     `release ${e.approval_id} was approved, but ${r.not_live === "source" ? "a staged version no longer has verified authority" : r.not_live === "work" ? "the work's authority ended meanwhile" : "this turn's lease is no longer live"}: ` +
     "nothing was released, and the staging is kept. Tell the developer.",
+  row_withdrawn: (r, e) =>
+    `release ${e.approval_id} was approved, but an operator withdrew the catalog row ${r.withdrawal?.label ?? "?"} (withdrawal ${r.withdrawal?.withdrawal_id ?? "?"}) ` +
+    "it depends on: nothing was released, and the staging is kept. Tell the developer.",
   held: (r, e) =>
     `${decider(e)} approved release ${e.approval_id}, but this work's releases are on hold, and only an approver's approval under that hold lands one (held): ` +
     "nothing was released, and the staging is kept. Call release again to ask an approver.",
@@ -772,6 +779,7 @@ export function createStagingPlane({
       ...(r.files ? { digest: pathsDigest(r.files) } : {}),
       ...(r.attribution ? { attribution: byCommit(r.attribution) } : {}),
       ...(r.not_live ? { not_live: r.not_live } : {}),
+      ...(r.withdrawal ? { withdrawal: r.withdrawal } : {}),
       ...(r.changed ? { changed: r.changed } : {}),
       ...(approval
         ? { approval_id: approval.approval_id, approved_by: approval.decided_by ?? null, approved_role: approval.decided_role ?? null, changes_digest: approval.digest }
@@ -825,6 +833,7 @@ export function createStagingPlane({
       };
       const result = check({ work: store.work, asking, rows, sources, writers, fence });
       if (result.changed || (entry && result.ok && entry.bound.rule !== result.rule)) return { outcome: "decision_stale", changed: "approver_rule" };
+      if (result.withdrawal) return { outcome: "row_withdrawn", not_live: result.not_live ?? "work", withdrawal: result.withdrawal };
       if (result.ok !== true || (fence && result.digest !== fence.digest)) return { outcome: "lease_revoked", not_live: result.not_live ?? "work" };
       if (!next) review = { state, bound: { taint: key, rule: result.rule, provenance } };
       return { ok: true };

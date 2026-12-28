@@ -16,8 +16,10 @@
 // Only transitions are recorded: mint (root), hop (child mint), renew (epoch
 // bump, a legacy root's first expiry, an identity stamp), revoke (to DRAINING,
 // then to REVOKED), end (to COMPLETING, COMPLETED or EXPIRED), and admission
-// for key gates (publish grant mint and apply) and for a lease's dependency
-// on another's work (`lease.depends`, never removed). The per-call renew that fences
+// for key gates (publish grant mint and apply), for a lease's dependency
+// on another's work (`lease.depends`, never removed), and for an operator's
+// withdrawal of a catalog row and its restore (`row.withdraw`, `row.restore`,
+// on the pseudo lease id `row:<label>`). The per-call renew that fences
 // an admit changes nothing and writes nothing here: toolcalls never enter this
 // log. The sliding expiry an admitted call moves is carried by that call's
 // axis.toolcall.intent event instead (`expiry`); a mint record notes the TTL
@@ -46,6 +48,22 @@ export const L4_TYPE = {
 const L4_TYPES = new Set(Object.values(L4_TYPE));
 
 export const GENESIS_PREV = "0".repeat(64);
+
+/** Admission kinds for an operator's withdrawal of a catalog row, and its restore. */
+export const ROW_KIND = Object.freeze({ withdraw: "row.withdraw", restore: "row.restore" });
+
+/** The pseudo lease id a row's withdrawal records are filed under. */
+export const rowRecordId = (label) => `row:${label}`;
+
+/** The row label a lease's authority stamp names (authority_epoch.js stampText), or null. */
+export function stampLabel(text) {
+  try {
+    const label = JSON.parse(text)?.label;
+    return typeof label === "string" && label ? label : null;
+  } catch {
+    return null;
+  }
+}
 
 /** The event whose `expiry` explains an admitted call's sliding expiry. */
 export const INTENT_EVENT = "axis.toolcall.intent";
@@ -337,6 +355,10 @@ export class AuthorityFold {
   #leases = new Map();
   #grants = new Map();
   #depends = new Map();
+  // Per lease, the seq of its mint record; per row label, its last withdrawal
+  // and whether a restore has lifted it since.
+  #minted = new Map();
+  #rows = new Map();
   #broken = null;
   #stmts = null;
   #intentStmts = null;
@@ -369,7 +391,44 @@ export class AuthorityFold {
     this.#leases = new Map();
     this.#grants = new Map();
     this.#depends = new Map();
+    this.#minted = new Map();
+    this.#rows = new Map();
     this.#broken = null;
+  }
+
+  /** The withdrawal in force for row `label`, or null. A new lease under it is not minted. */
+  rowWithdrawal(label) {
+    const w = label ? this.#rows.get(label) : null;
+    return w && !w.restored ? w : null;
+  }
+
+  /** Every row withdrawal in force, oldest first. */
+  rowWithdrawals() {
+    return [...this.#rows.values()].filter((w) => !w.restored).sort((a, b) => a.seq - b.seq);
+  }
+
+  /**
+   * The withdrawal that ends `lease_id`: the last one of the row its stamp
+   * names, recorded after the lease was minted, whether or not it has been
+   * restored since. A restore lets new leases be minted; it does not bring
+   * back the ones the withdrawal ended. Null for a lease no row stamps.
+   */
+  withdrawnLease(lease_id) {
+    const lease = lease_id ? this.#leases.get(lease_id) : null;
+    const label = lease ? stampLabel(lease.authority_epoch) : null;
+    const w = label ? this.#rows.get(label) : null;
+    return w && w.seq > (this.#minted.get(lease_id) ?? 0) ? w : null;
+  }
+
+  /** The first lease from `lease_id` up its parents that a withdrawal ended, with that withdrawal; null when none did. */
+  withdrawnChain(lease_id) {
+    let id = lease_id;
+    for (let hops = 0; id && hops < 64; hops += 1) {
+      const w = this.withdrawnLease(id);
+      if (w) return { lease_id: id, withdrawal: w };
+      id = this.#leases.get(id)?.parent_lease_id ?? null;
+    }
+    return null;
   }
 
   /** Catch up with the log, then the intents. A rolled-back or replaced tail is rebuilt from scratch. */
@@ -460,6 +519,7 @@ export class AuthorityFold {
         };
         for (const f of PRINCIPAL_FIELDS) lease[f] = p[f] ?? null;
         this.#leases.set(row.lease_id, lease);
+        this.#minted.set(row.lease_id, row.seq);
         break;
       }
       case L4_TYPE.renew:
@@ -499,6 +559,15 @@ export class AuthorityFold {
           const deps = this.#depends.get(row.lease_id) ?? new Set();
           deps.add(source);
           this.#depends.set(row.lease_id, deps);
+        } else if (p.kind === ROW_KIND.withdraw && typeof p.label === "string" && p.label) {
+          this.#rows.set(p.label, { ...p, seq: row.seq, time: row.time, restored: null });
+        } else if (p.kind === ROW_KIND.restore) {
+          const w = this.#rows.get(p.label);
+          if (!w || w.restored || w.withdrawal_id !== p.withdrawal_id) {
+            this.#broken = `authority_log restore of ${p.label} names no withdrawal in force at seq ${row.seq}`;
+            return;
+          }
+          w.restored = { ...p, seq: row.seq, time: row.time };
         }
         break;
       default:

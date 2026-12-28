@@ -38,7 +38,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { brokerApprovalRecorderFromEnv } from "../broker/client.js";
+import { brokerApprovalRecorderFromEnv, brokerRowsFromEnv } from "../broker/client.js";
 import { peercredHelper, readPeerCred } from "../shared/peercred.js";
 import { gasProfile } from "../shared/profile_env.js";
 import { SELF_APPROVE, startApprover } from "./server.js";
@@ -85,8 +85,10 @@ if (!SELF_APPROVE.includes(selfApprove)) {
 }
 
 let recordApproval;
+let rowAuthority;
 try {
   recordApproval = brokerApprovalRecorderFromEnv(env, { production: profile === "production" });
+  rowAuthority = brokerRowsFromEnv(env, { production: profile === "production" });
 } catch (e) {
   console.error(`[approver] FAIL: ${e.message}`);
   process.exit(2);
@@ -107,6 +109,7 @@ const approver = await startApprover({
   logPath: env.APPROVER_LOG || "/var/log/gas-approver/decisions.jsonl",
   readPeer,
   recordApproval,
+  rowAuthority,
   log: (...a) => console.error("[approver]", ...a),
 });
 

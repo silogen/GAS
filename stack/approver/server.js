@@ -7,7 +7,8 @@
 //   gateway socket  the gateway submits held turns and held commands and
 //                   waits. It can only request; approve/deny/stop are
 //                   refused here.
-//   admin socket    humans (gas-approve) list, approve, deny, and stop.
+//   admin socket    humans (gas-approve) list, approve, deny, and stop, and
+//                   withdraw or restore a catalog row for every session.
 //
 // Which principal can reach which socket is decided by file ownership and
 // mode (see platforms/halo/install_approver.sh), not by anything a client
@@ -120,6 +121,12 @@
 //      need a written reason. Only once the gateway confirms the hold does
 //      it invalidate earlier pending releases. Releases asked under a hold
 //      stay pending when it is lifted.
+//   -> {op:"withdraw_row", label, approver?, reason}   -> {op:"restore_row", label, withdrawal_id?, approver?, reason}
+//                         <- {type:"row_withdrawn"|"row_restored", withdrawal, replay} | {type:"error", error}
+//   -> {op:"rows"}        <- {type:"rows", withdrawals}
+//      With rowAuthority: withdraw a catalog row for every session at once,
+//      on the broker (broker/row_withdrawal.js), or restore it; both need a
+//      written reason. Answered once the broker has recorded it, or refused.
 // clear_taint, on a tainted held turn or plan, also lifts the session's taint
 // until the next result that taints; it needs a written reason, which goes to
 // the gateway's ledger and this log. The approve is answered once the gateway
@@ -164,7 +171,7 @@ import { isHeadSha, pullRequestDigest, pullRequestTextRefusal } from "../shared/
 import { FETCH_LIMITS } from "../shared/web_fetch.js";
 import { APPROVAL_LABELS, ASKED_CHARS, LABEL_CHARS, labelsWhole, outsideCallDigest, readLines, send } from "./protocol.js";
 
-const ADMIN_OPS = new Set(["list", "show", "files", "page", "approve", "deny", "answer", "stop", "hold", "unhold"]);
+const ADMIN_OPS = new Set(["list", "show", "files", "page", "approve", "deny", "answer", "stop", "hold", "unhold", "withdraw_row", "restore_row", "rows"]);
 const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages", "service", "pull_request", "release", "outside_call"]);
 const SERVICE_ID_RE = /^[a-z0-9-]{1,64}$/;
 const SERVICE_ENV = 16;
@@ -478,6 +485,7 @@ function listen(server, path, gid = null) {
  *   requesterSocket?: string|null, requesterGid?: number|null,
  *   selfApprove?: string, profile?: "dev"|"production", gatewayUid?: number|null,
  *   recordApproval?: ((record: object) => Promise<{ ok: boolean, error?: string }>)|null,
+ *   rowAuthority?: ((op: "withdraw"|"restore"|"list", msg: object) => Promise<{ ok: boolean, error?: string }>)|null,
  *   clearReportS?: number, stopReportS?: number,
  *   now?: () => number, log?: Function }} opts
  *   The gids set each socket's group (mode 0660): the gateway's group on the
@@ -486,7 +494,10 @@ function listen(server, path, gid = null) {
  *   the kernel (shared/peercred.js); lookupAccount names its uid. The
  *   requester socket needs readPeer: there, who asks is all that decides.
  *   recordApproval records a turn's or a plan's approval with the broker
- *   before the gateway hears of it, whoever approved it.
+ *   before the gateway hears of it, whoever approved it. rowAuthority asks
+ *   the broker to withdraw a catalog row for every session, restore it, or
+ *   list the withdrawals (broker/row_withdrawal.js), as the approver the
+ *   kernel named on the admin socket; the requester socket cannot.
  */
 export async function startApprover({
   gatewaySocket,
@@ -505,6 +516,7 @@ export async function startApprover({
   readPeer = null,
   lookupAccount = accountForUid,
   recordApproval = null,
+  rowAuthority = null,
   now = () => Date.now(),
   log = () => {},
 }) {
@@ -1246,6 +1258,45 @@ export async function startApprover({
         };
         record(hold);
         collectHold(hold, [...gatewayConns].filter((c) => send(c, hold)), (out) => send(socket, out), confirmed);
+        return;
+      }
+      case "withdraw_row":
+      case "restore_row": {
+        const who = approverOf(msg, peer);
+        if (who.error) return send(socket, { type: "error", error: who.error });
+        if (!rowAuthority) return send(socket, { type: "error", error: "this approver has no broker to withdraw rows with (APPROVER_BROKER_SOCKET)" });
+        const label = str(msg.label, 128);
+        if (!label) return send(socket, { type: "error", error: `${msg.op} needs the row's label` });
+        const reason = str(msg.reason, 500)?.trim() ?? "";
+        if (reason.length < MIN_CLEAR_REASON) {
+          return send(socket, { type: "error", error: `${msg.op.replace("_", "-")} needs a written reason (at least ${MIN_CLEAR_REASON} characters)` });
+        }
+        const withdraw = msg.op === "withdraw_row";
+        const ask = {
+          label,
+          withdrawal_id: withdraw ? `wd-${randomUUID()}` : str(msg.withdrawal_id, 128),
+          reason,
+          approver: who.name,
+          approver_uid: who.uid,
+          approver_source: who.source,
+          approver_role: "approver",
+          at: now() / 1000,
+        };
+        record({ type: msg.op, ...ask });
+        rowAuthority(withdraw ? "withdraw" : "restore", ask).then(
+          (reply) => send(socket, reply?.ok
+            ? { type: withdraw ? "row_withdrawn" : "row_restored", withdrawal: reply.withdrawal ?? null, replay: reply.replay === true }
+            : { type: "error", error: `the broker refused: ${reply?.error ?? "no reply"}` }),
+          (e) => send(socket, { type: "error", error: `the broker could not be asked: ${e?.message ?? e}` }),
+        );
+        return;
+      }
+      case "rows": {
+        if (!rowAuthority) return send(socket, { type: "error", error: "this approver has no broker to ask (APPROVER_BROKER_SOCKET)" });
+        rowAuthority("list", {}).then(
+          (reply) => send(socket, reply?.ok ? { type: "rows", withdrawals: reply.withdrawals ?? [] } : { type: "error", error: `the broker refused: ${reply?.error ?? "no reply"}` }),
+          (e) => send(socket, { type: "error", error: `the broker could not be asked: ${e?.message ?? e}` }),
+        );
         return;
       }
       default:

@@ -72,6 +72,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
     "publish_mismatch",
     "receipt_unbound",
     "resume_unresolved",
+    "row_withdrawn",
     "rules_mismatch",
     "stale_epoch",
     "unknown_lease",
@@ -81,6 +82,20 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
     "writer_lease_stale_epoch",
     "writer_walk_truncated",
   ]);
+});
+
+test("row_withdrawn: terminal, ranked above authority_changed, and names the withdrawal", () => {
+  assert.equal(reasonIsRetryable(BLOCK_REASON.row_withdrawn), false);
+  const withdrawal = { label: "Publish", withdrawal_id: "wd-1", withdrawn_lease_id: "L1", withdrawn_at: 1 };
+  const out = planAdmission({ sinkOk: true, auditRequired: true, rowWithdrawn: withdrawal, authorityChanged: true, leaseRevoked: true });
+  assert.equal(out.run, false);
+  assert.equal(out.block_reason, "row_withdrawn");
+  assert.equal(out.policyAdmission.decision, "refuse");
+  assert.equal(out.policyAdmission.reason, "row_withdrawn");
+  assert.deepEqual(out.policyAdmission.withdrawal, withdrawal);
+  const down = planAdmission({ sinkOk: false, auditRequired: true, rowWithdrawn: withdrawal });
+  assert.equal(down.block_reason, "audit_unavailable", "a ledger that is down is never read as a withdrawal");
+  assert.equal(buildPolicyAdmission({ decision: "admit" }).withdrawal, undefined, "only a refusal for a withdrawal carries one");
 });
 
 test("reasonIsRetryable: explicit allow-list, unmapped writer_* is terminal", () => {

@@ -46,6 +46,7 @@ import {
   dependencyStanding,
   detachTerminal as detachTerminalChecked,
   liveLease,
+  withdrawalNamed,
 } from "../../broker/checks.js";
 import {
   capMintToEnvelope,
@@ -81,6 +82,17 @@ function subagentDepthAt(store, id) {
     row = row.parent_lease_id ? store.get(row.parent_lease_id) : null;
   }
   return 0;
+}
+
+/** The withdrawal that ends `lease_id` or a lease above it, as a refusal names it; null when none does. */
+export function rowWithdrawnChain(sink, lease_id) {
+  const hit = lease_id ? sink?.leases?.()?.withdrawnChain?.(lease_id) ?? null : null;
+  return hit ? withdrawalNamed(hit.withdrawal, hit.lease_id) : null;
+}
+
+/** The broker's record that `check` refused because of a row withdrawal. */
+export function rowRefusedEvent(check, withdrawal, fields = {}) {
+  return { event: "axis.row.refused", time: Date.now() / 1000, check, reason: "row_withdrawn", ...withdrawal, ...fields };
 }
 
 function storeDown(result) {
@@ -128,6 +140,7 @@ function blockedAdmit(env, extra = {}) {
     leaseRevoked: extra.leaseRevoked === true,
     dependencyNotActive: extra.dependencyNotActive === true,
     dependencyLimit: extra.dependencyLimit === true,
+    rowWithdrawn: extra.rowWithdrawn ?? null,
     authorityChanged: extra.authorityChanged === true,
     leaseExpired: extra.leaseExpired === true,
     leaseCompleted: extra.leaseCompleted === true,
@@ -625,6 +638,23 @@ export function commitRunAdmit(sink, args) {
     bindDerivedCampaign(identity, renew.lease, sink);
     identity.lineage.lease_epoch = renew.lease.lease_epoch;
 
+    // A1's row-live conjunct: no lease from this one up was minted under a
+    // row an operator has withdrawn since. Read in this write, so no call is
+    // admitted past a withdrawal recorded before it.
+    const withdrawn = rowWithdrawnChain(sink, lease_id);
+    if (withdrawn) {
+      sink.insertEvent(rowRefusedEvent("admit", withdrawn, { lease_id, identity: identity.identityBlock?.() ?? null, seq }));
+      return {
+        authorityStoreOk: true,
+        leaseRevoked: false,
+        rowWithdrawn: withdrawn,
+        staleEpoch: false,
+        crossLeaseState: false,
+        receipt: null,
+        admission: blockedAdmit(env, { ...flags, rowWithdrawn: withdrawn }),
+      };
+    }
+
     // Work this lease received from a lease that was stopped since does not
     // run, nor does a lease staging could not bring up because of one.
     const standing =
@@ -1062,11 +1092,15 @@ export function commitTurnChild(sink, {
     ...(replacesForAuthority(sink, succeeds, parent, { tools, env }) ? { succeeds } : {}),
   });
   if (!mint?.ok) {
+    if (mint?.withdrawal) {
+      sink.emit?.(rowRefusedEvent("mint", mint.withdrawal, { lease_id: null, parent_lease_id: parent, identity: identity?.identityBlock?.() ?? null, kind: subagent ? STAMP_KIND.subagent : STAMP_KIND.turn }));
+    }
     return {
       minted: false,
       held: true,
       lease: mint?.lease ?? null,
       reason: mint?.code || "mint_failed",
+      ...(mint?.withdrawal ? { withdrawal: mint.withdrawal } : {}),
     };
   }
   // policyReason: why the child is ReadOnly when the effective envelope's policy did not verify.
@@ -1203,14 +1237,17 @@ function authorityRevoked(store, lease_id) {
  * writer sees it now? Not ok only for authority: the lease or one above it
  * was revoked because it no longer fit (`revoked`), it does not fit now, or
  * a turn's lease is offered `tools` its stamp lacks (`tools_added`). A lease
- * revoked for any other reason, or unknown, is ok here.
- * @returns {{ ok: boolean, reason: string|null, revoked_lease_id?: string, added?: string[] }}
+ * revoked for any other reason, or unknown, is ok here. A lease minted
+ * under a row withdrawn since, or under one that was, is row_withdrawn.
+ * @returns {{ ok: boolean, reason: string|null, revoked_lease_id?: string, added?: string[], withdrawal?: object }}
  */
 export function authorityStatus(sink, { lease_id, tools = [], env = process.env } = {}) {
   if (sink?.brokerRemote) return sink.brokerRemote.authorityStatus({ lease_id, tools });
   if (!lease_id) return { ok: true, reason: null };
   sweepAuthority(sink, env);
   const store = sink?.leases?.() ?? null;
+  const withdrawal = rowWithdrawnChain(sink, lease_id);
+  if (withdrawal) return { ok: false, reason: "row_withdrawn", withdrawal };
   const revoked = authorityRevoked(store, lease_id);
   if (revoked) return { ok: false, reason: "revoked", revoked_lease_id: revoked };
   const row = store?.get?.(lease_id) ?? null;
@@ -1227,6 +1264,9 @@ export function authorityStatus(sink, { lease_id, tools = [], env = process.env 
 export function currentAuthority(sink, { label = null, labels = [], selected = labels, tools = [] } = {}) {
   if (sink?.brokerRemote) return sink.brokerRemote.currentAuthority({ label, labels, selected, tools });
   const catalog = sink?.authorityCatalog?.current?.()?.catalog ?? null;
+  // A withdrawn row is not granted, so nothing asked under it can be approved.
+  const withdrawn = [label, ...labels].find((l) => l && sink?.leases?.()?.rowWithdrawal?.(l)) ?? null;
+  if (withdrawn) return { id: null, grant_id: null, withdrawn };
   return { id: authorityId(catalog, { label, labels: selected, tools }), grant_id: authorityId(catalog, { label, labels }) };
 }
 
@@ -1236,7 +1276,7 @@ export function currentAuthority(sink, { label = null, labels = [], selected = l
  *  Without a fence this only checks recovery / obtains the rule for review. */
 export function stagingAuthority(sink, args) {
   if (sink?.brokerRemote) return sink.brokerRemote.stagingAuthority(args);
-  const refuse = (not_live) => ({ ok: false, not_live });
+  const refuse = (not_live, withdrawal = null) => (withdrawal ? { ok: false, not_live, withdrawal } : { ok: false, not_live });
   const { work, asking, sources = [], writers = [], rows = [], fence = null } = args ?? {};
   if (!sink?.ok?.() || !sink.runInWriteTx || !work || safeLeaseId(work) !== work) return refuse("work");
   if (!Array.isArray(sources) || !Array.isArray(writers) || !Array.isArray(rows)) return refuse("source");
@@ -1245,9 +1285,20 @@ export function stagingAuthority(sink, args) {
     const catalog = sink.authorityCatalog?.current?.()?.catalog;
     const now = Date.now() / 1000;
     const live = (id) => liveLease(sink, id, { now });
+    // A version staged under a row withdrawn since is not released, even
+    // from a lease that ended with its turn before the withdrawal: a
+    // withdrawal is a stop, not a normal end.
+    const withdrawn = (not_live, id) => {
+      const w = rowWithdrawnChain(sink, id);
+      if (!w) return null;
+      sink.insertEvent(rowRefusedEvent("staging", w, { lease_id: id, campaign_id: work, not_live, staging_id: fence?.staging_id ?? null }));
+      return refuse(not_live, w);
+    };
     const root = live(work);
     if (!root.ok || root.row.parent_lease_id || stagingCatalogRefusal(catalog)) return refuse("work");
     if (asking !== undefined) {
+      const stopped = withdrawn("turn", asking);
+      if (stopped) return stopped;
       const turn = live(asking);
       if (!turn.ok || turn.row.campaign_id !== work || !leaseFits(turn.row, parseStamp(turn.row.authority_epoch), catalog).ok) return refuse("turn");
     }
@@ -1256,6 +1307,8 @@ export function stagingAuthority(sink, args) {
     const checked = new Set();
     for (const source of sources) {
       if (!source?.lease_id || safeLeaseId(source.lease_id) !== source.lease_id) return refuse("source");
+      const stopped = withdrawn("source", source.lease_id);
+      if (stopped) return stopped;
       const { ok, row } = live(source.lease_id);
       const stamp = parseStamp(row?.authority_epoch);
       if (!row || row.campaign_id !== work || !stamp?.label || stamp.label !== source.row || !leaseFits(row, stamp, catalog).ok) return refuse("source");
@@ -1443,6 +1496,7 @@ export function carryChildren(sink, { from_lease_id, to_lease_id, tools = [], en
   if (!from || !to) return none("unknown_lease");
   const status = authorityStatus(sink, { lease_id: from.lease_id, tools, env });
   if (status.ok) return none("still_granted");
+  if (status.reason === "row_withdrawn") return none("row_withdrawn");
   if (to.state !== LEASE_STATE.ACTIVE || to.campaign_id !== from.campaign_id || to.parent_lease_id !== from.parent_lease_id) {
     return none("not_a_readmission");
   }
@@ -1469,6 +1523,10 @@ export function carryChildren(sink, { from_lease_id, to_lease_id, tools = [], en
       }
       if (stamp?.kind !== STAMP_KIND.child) {
         drop("unstamped");
+        continue;
+      }
+      if (store.withdrawnChain?.(child.lease_id)) {
+        drop("row_withdrawn");
         continue;
       }
       const fit = leaseFits(child, stamp, catalog);
@@ -1707,11 +1765,15 @@ export function commitCatalogChildren(sink, {
       ...(replacesForAuthority(sink, d.succeeds, parent_lease_id, { env }) ? { succeeds: d.succeeds } : {}),
     });
     if (!mint?.ok) {
+      if (mint?.withdrawal) {
+        sink.emit?.(rowRefusedEvent("mint", mint.withdrawal, { lease_id: null, parent_lease_id, kind: STAMP_KIND.child, approval_id: d.approval_id ?? null }));
+      }
       return {
         ...d,
         mint: false,
         lease_id: null,
         reason: mint?.code || "mint_failed",
+        ...(mint?.withdrawal ? { withdrawal: mint.withdrawal } : {}),
       };
     }
     return { ...d, lease_id, parent: parent_lease_id };

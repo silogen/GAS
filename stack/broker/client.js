@@ -522,3 +522,19 @@ export function brokerApprovalRecorderFromEnv(env = process.env, { production = 
   const ask = brokerChecker({ socketPath, uid });
   return (record) => ask({ op: "approval.record", ...record });
 }
+
+/** The same socket for an approver's row withdrawals (broker/row_withdrawal.js):
+ *  op withdraw | restore | list. Null where brokerApprovalRecorderFromEnv is. */
+export function brokerRowsFromEnv(env = process.env, { production = false } = {}) {
+  const socketPath = String(env.APPROVER_BROKER_SOCKET || "").trim();
+  if (!socketPath) {
+    if (production) throw new Error("APPROVER_BROKER_SOCKET unset");
+    return null;
+  }
+  const rawUid = String(env.GAS_BROKER_UID || "").trim();
+  const uid = rawUid === "" ? null : Number(rawUid);
+  if (uid !== null && !Number.isInteger(uid)) throw new Error(`GAS_BROKER_UID ${rawUid} is not a uid`);
+  if (production && uid === null) throw new Error("GAS_BROKER_UID unset");
+  const ask = brokerChecker({ socketPath, uid });
+  return (op, msg = {}) => ask({ ...msg, op: `row.${op}` });
+}
