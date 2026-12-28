@@ -45,6 +45,11 @@
 // One bad catalog row refuses to start (not skip → unknown_slot).
 // Same-uid is not a boundary.
 // SQLite 3.35.0+ (RETURNING).
+// With a broker (GAS_BROKER_PROXY_SOCKET), an apply runs only when the
+// broker, asked immediately before the statement, confirms an sql grant for
+// exactly this slot, resource, from and body whose publish and writer leases
+// are live. The ticket names the slot; it does not authorise the apply. The
+// broker's check_id goes into the intent and the receipt. No answer is a no.
 
 import http from "node:http";
 import { createHash, randomBytes } from "node:crypto";
@@ -93,6 +98,12 @@ const SLOT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const RESOURCE = /^[A-Za-z0-9._-]+$/;
 const GRANT_ID = /^[a-f0-9]{8,64}$/;
 const FROM_VERSION = /^\d{1,15}$/;
+
+/** The effect an sql grant names: canonical JSON of { slot, resource, body }. */
+export function sqlEffectId({ slot, resource, body }) {
+  const payload = JSON.stringify({ slot: String(slot), resource: String(resource), body: String(body) });
+  return `sha256:${createHash("sha256").update(payload).digest("hex")}`;
+}
 const DEST_TABLE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_BODY = 12 * 1024 * 1024;
 
@@ -1042,7 +1053,8 @@ function receiptMatchesResource(rec, resource) {
   return rec && rec.resource === resource;
 }
 
-function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_id, ttlMs }) {
+function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_id, ttlMs, check_id = null }) {
+  const checked = check_id ? { check_id } : {};
   const destRoot = slotRow.dest_root;
   if (slotRow.op === "insert" && String(from) !== SQL_EMPTY) {
     return { ok: false, reason: "unmatched", status: null, source: "applier" };
@@ -1081,6 +1093,7 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
     db: slotRow.db,
     catalog_id,
     last_lease_id: lease_id,
+    ...checked,
   };
   let locked;
   try {
@@ -1203,6 +1216,7 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
       catalog_id,
       last_lease_id: lease_id,
       status: APPLY_STATUS.applied,
+      ...checked,
     });
   } else {
     appendLeaf(destRoot, {
@@ -1216,6 +1230,7 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
       catalog_id,
       last_lease_id: lease_id,
       status: out.reason,
+      ...checked,
     });
   }
   reapLock(destRoot);
@@ -1280,6 +1295,19 @@ function runResolve(slotRow, { resource, from, grant_id, catalog_id }) {
   } catch (e) {
     return { ok: false, reason: e?.reason || "io", source: "applier" };
   }
+}
+
+/** Without a broker, yes. With one, its answer; no answer is a no. */
+async function brokerAllows(ctx, check) {
+  if (!ctx.broker) return { ok: true, reason: null, check_id: null };
+  let answer;
+  try {
+    answer = await ctx.broker({ op: "sql.check", ...check });
+  } catch {
+    return { ok: false, reason: "broker_unavailable" };
+  }
+  if (!answer?.ok) return { ok: false, reason: answer?.error || "broker_refused" };
+  return { ok: true, reason: null, check_id: answer.check_id ?? null };
 }
 
 async function handle(req, res, ctx) {
@@ -1391,6 +1419,18 @@ async function handle(req, res, ctx) {
       sendJson(res, 401, { ok: false, reason: "unknown_ticket" });
       return;
     }
+    const check = await brokerAllows(ctx, {
+      grant_id,
+      slot: redeemed.slot,
+      resource,
+      from,
+      effect_id: sqlEffectId({ slot: redeemed.slot, resource, body }),
+    });
+    if (!check.ok) {
+      sendJson(res, 403, { ok: false, reason: check.reason, status: null, source: "applier" });
+      return;
+    }
+    // Nothing awaits between the broker's answer and the statement.
     const out = runApply(slotRow, {
       resource,
       body,
@@ -1399,6 +1439,7 @@ async function handle(req, res, ctx) {
       lease_id: `lse_${randomBytes(16).toString("hex")}`,
       catalog_id: ctx.catalog_id,
       ttlMs: ctx.ttlMs,
+      check_id: check.check_id,
     });
     const status =
       out.status === APPLY_STATUS.applied || out.status === APPLY_STATUS.stale ? out.status : null;
@@ -1424,7 +1465,7 @@ async function handle(req, res, ctx) {
   sendJson(res, 404, { ok: false, reason: "not_found" });
 }
 
-export async function startSqlApplier({ catalog, ttlMs = SQL_TICKET_TTL_MS, env = process.env } = {}) {
+export async function startSqlApplier({ catalog, ttlMs = SQL_TICKET_TTL_MS, env = process.env, broker = null } = {}) {
   if (!loadSqlNative()) return Promise.reject(new Error("no_sqlite"));
   /* One bad sql row throws here. Do not skip it into unknown_slot at apply. */
   const slots = sqlSlotsFromCatalog(catalog, env);
@@ -1443,7 +1484,7 @@ export async function startSqlApplier({ catalog, ttlMs = SQL_TICKET_TTL_MS, env 
   writeRegistryFile(slots, registryPath);
   const catalog_id = catalogIdOf(registryPath);
   const tickets = new SqlTickets({ ttlMs });
-  const ctx = { slots, registryPath, catalog_id, tickets, ttlMs };
+  const ctx = { slots, registryPath, catalog_id, tickets, ttlMs, broker };
   const path = ticketSockPath(dir);
   if (process.platform !== "win32") {
     try {

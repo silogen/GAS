@@ -31,7 +31,9 @@
 // push ticket by a live, unspent grant. The hop holds a ticket to its purpose:
 // a fetch ticket reaches only upload-pack; a push ticket reaches only
 // receive-pack, and its one ref update must be the grant's repo, ref, old tip
-// and new commit.
+// and new commit. The ticket routes a hop but does not authorise it alone:
+// before each send upstream the hop asks the broker again, so a lease revoked
+// after the ticket was issued stops the fetch or the push. No answer is a no.
 //
 // Per-person sign-in to outside MCP servers (shared/person_signin.js) adds a
 // sign-in socket, where the kernel names the person signing in, and
@@ -352,7 +354,18 @@ function mintRefuse(reason) {
   };
 }
 
-/** Ticketed 401 remints once, then refuse. Anonymous 401 does not remint. */
+function hopRefuse(reason) {
+  const text = `${String(reason || "broker_refused")}\n`;
+  return {
+    status: 403,
+    headers: { "content-type": "text/plain", "content-length": Buffer.byteLength(text) },
+    body: Buffer.from(text),
+  };
+}
+
+/** Ticketed 401 remints once, then refuse. Anonymous 401 does not remint.
+ *  `beforeSend`, when given, is asked before every send upstream; a no
+ *  refuses the hop and nothing is sent. */
 export async function hopWithRemint({
   vault,
   handle,
@@ -362,6 +375,7 @@ export async function hopWithRemint({
   body,
   authorizationHeader,
   streamTo,
+  beforeSend = null,
 } = {}) {
   let authorization = swapAuthHeader(authorizationHeader, vault);
   if (authorizationHeader && !authorization) {
@@ -370,6 +384,10 @@ export async function hopWithRemint({
   const upstream = requestUpstream || gitHttpsUpstream;
   let reminted = false;
   for (;;) {
+    if (beforeSend) {
+      const asked = await beforeSend();
+      if (!asked?.ok) return hopRefuse(asked?.reason);
+    }
     const headers = hopSafeHeaders(spec.headers, { host: spec.hostname, authorization });
     const out = await upstream({ ...spec, headers, body, method: spec.method, streamTo });
     if (out?.streamed) return out;
@@ -659,8 +677,41 @@ function refuseHop(res, status, reason) {
   res.end(`${reason}\n`);
 }
 
+function sameScope(a, b) {
+  const keys = new Set([...Object.keys(a || {}), ...Object.keys(b || {})]);
+  for (const k of keys) {
+    if ((a?.[k] ?? null) !== (b?.[k] ?? null)) return false;
+  }
+  return true;
+}
+
+/**
+ * The broker's answer, asked again at the hop: is what this ticket was issued
+ * for still backed by live leases? The ticket was checked when it was issued;
+ * a lease revoked since then must stop the hop, so the ticket alone does not
+ * authorise it. No answer is a no.
+ */
+export async function askBrokerAtHop(broker, scope) {
+  let answer;
+  try {
+    answer = await broker({
+      op: "ticket.check",
+      stage: "effect",
+      purpose: scope.purpose,
+      command_id: scope.command_id,
+      campaign_id: scope.campaign_id ?? null,
+    });
+  } catch {
+    return { ok: false, reason: "broker_unavailable" };
+  }
+  if (!answer?.ok) return { ok: false, reason: answer?.error || "broker_refused" };
+  if (!sameScope(answer.scope, scope)) return { ok: false, reason: "ticket_scope" };
+  return { ok: true, reason: null, check_id: answer.check_id ?? null };
+}
+
 /** A purpose-bound ticket's hop: buffered, so a push body is checked before
- *  anything reaches github.com. A ticket without a scope is refused here. */
+ *  anything reaches github.com. A ticket without a scope is refused here.
+ *  With a broker, it is asked again before each send. */
 async function scopedHop(req, res, vault, hop, spec, scope) {
   if (!scope || !scopeAllowsRequest(scope, { method: req.method, path: spec.path })) {
     req.resume();
@@ -687,6 +738,7 @@ async function scopedHop(req, res, vault, hop, spec, scope) {
     body,
     authorizationHeader: req.headers.authorization,
     streamTo: hop.requestUpstream ? null : res,
+    beforeSend: hop.broker ? () => askBrokerAtHop(hop.broker, scope) : null,
   });
   if (out?.streamed) return;
   writeHop(res, out);
@@ -988,8 +1040,9 @@ function signinSockPath() {
 }
 
 function gitHopServer(vault, { minter, handle, requestUpstream, broker, pipeUpstreamFn }) {
-  // With a broker every ticket carries a scope, and the hop requires one.
-  const hop = { minter, handle, requestUpstream, requireScope: Boolean(broker) };
+  // With a broker every ticket carries a scope, the hop requires one, and
+  // the broker is asked again before each send.
+  const hop = { minter, handle, requestUpstream, broker, requireScope: Boolean(broker) };
   return http.createServer((req, res) => {
     if (req.method === "CONNECT") {
       res.writeHead(405);

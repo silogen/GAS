@@ -21,6 +21,12 @@
 // durably-recorded authority (occupancy of confirmed/). Send does not
 // redeem a live ticket. Confirm/cancel listen on a second unix socket
 // the gateway never receives. Apply-socket /confirm is operator_only.
+// With a broker (GAS_BROKER_PROXY_SOCKET), a confirmed hold is sent only
+// when the broker, asked immediately before the hold moves to attempting,
+// says its grant's publish and writer leases are live. A refusal the
+// broker recorded cancels the hold for good (journal "refused"); a person's
+// confirm does not stand for a lease that has stopped. No answer leaves
+// the hold confirmed, mtime touched, for a later drain.
 //
 // Six directories, rename the only transition. Send path:
 //   held → confirmed → attempting → receipted
@@ -178,6 +184,12 @@ function pinConfirmPeerUid(raw) {
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 0) return null;
   return n;
+}
+
+/** The effect a mail grant names: canonical JSON of { slot, subject, body }. */
+export function mailEffectId({ slot, subject, body }) {
+  const canonical = JSON.stringify({ slot: String(slot), subject: String(subject), body: String(body) });
+  return `sha256:${createHash("sha256").update(canonical).digest("hex")}`;
 }
 
 /** Pin of the held bytes, including the grant's valid_until ceiling. */
@@ -938,9 +950,57 @@ function eligibleConfirmed(ctx, grant_id) {
   }
 }
 
+// Refusals that say nothing about the grant's leases: the hold waits.
+const BROKER_TRANSIENT = new Set(["store_unavailable"]);
+
+/**
+ * Without a broker, yes. With one, its answer for this confirmed hold. A
+ * refusal the broker recorded cancels the hold; any other no (unreachable,
+ * timed out, not recorded) leaves it confirmed and touched, so the drain
+ * waits before it asks again. Either way nothing is sent.
+ */
+async function sendAllowed(ctx, src, grant_id) {
+  if (!ctx.broker) return { ok: true, check_id: null, effect_id: null };
+  const row = loadHold(src).row;
+  // An unreadable hold is quarantined after the move, and never sent.
+  if (!row) return { ok: true, check_id: null, effect_id: null };
+  const effect_id = mailEffectId(row);
+  let answer;
+  try {
+    answer = await ctx.broker({ op: "mail.check", grant_id, slot: row.slot, effect_id });
+  } catch {
+    answer = { ok: false, error: "broker_unavailable" };
+  }
+  if (answer?.ok) {
+    appendJournal(ctx.holdRoot, { kind: "send_checked", grant_id, digest: row.digest, check_id: answer.check_id ?? null });
+    return { ok: true, check_id: answer.check_id ?? null, effect_id };
+  }
+  const reason = answer?.error || "broker_refused";
+  if (answer?.check_id && !BROKER_TRANSIENT.has(reason)) {
+    try {
+      exclusiveRename(src, join(ctx.dirs[MAIL_STATES.canceled], grant_id));
+    } catch (e) {
+      return { ok: false, out: { ok: false, reason: e?.reason || "busy", grant_id } };
+    }
+    fsyncDir(ctx.dirs[MAIL_STATES.canceled]);
+    appendJournal(ctx.holdRoot, { kind: "refused", grant_id, digest: row.digest, reason, check_id: answer.check_id });
+    return { ok: false, out: { ok: false, reason, status: MAIL_STATES.canceled, grant_id } };
+  }
+  const now = new Date();
+  try {
+    utimesSync(src, now, now);
+  } catch {
+    /* occupancy is the authority; mtime is the drain clock */
+  }
+  appendJournal(ctx.holdRoot, { kind: "not_sent", grant_id, digest: row.digest, reason });
+  return { ok: false, out: { ok: false, reason, status: MAIL_STATES.confirmed, grant_id } };
+}
+
 async function sendOne(ctx, grant_id) {
   const src = join(ctx.dirs[MAIL_STATES.confirmed], grant_id);
   const attempting = join(ctx.dirs[MAIL_STATES.attempting], grant_id);
+  const allowed = await sendAllowed(ctx, src, grant_id);
+  if (!allowed.ok) return allowed.out;
   try {
     exclusiveRename(src, attempting);
   } catch (e) {
@@ -980,6 +1040,16 @@ async function sendOne(ctx, grant_id) {
       reason: "digest_mismatch",
     });
     return { ok: false, reason: "digest_mismatch", status: MAIL_STATES.quarantined, grant_id };
+  }
+  if (allowed.effect_id && mailEffectId(row) !== allowed.effect_id) {
+    try {
+      exclusiveRename(attempting, join(ctx.dirs[MAIL_STATES.quarantined], grant_id));
+    } catch {
+      /* */
+    }
+    fsyncDir(ctx.dirs[MAIL_STATES.quarantined]);
+    appendJournal(ctx.holdRoot, { kind: "quarantined", grant_id, digest: row.digest, reason: "changed_since_check" });
+    return { ok: false, reason: "changed_since_check", status: MAIL_STATES.quarantined, grant_id };
   }
   const smtp = ctx.smtp;
   const out = await sendSmtpMessage({
@@ -1322,6 +1392,7 @@ export async function startMailApplier({
   fakeSmtp,
   autoDrain = false,
   confirmPeerUid: confirmPeerUidOpt,
+  broker = null,
 } = {}) {
   const slots = mailSlotsFromCatalog(catalog);
   if (slots.size === 0) return Promise.reject(new Error("no_mail_slot"));
@@ -1412,6 +1483,7 @@ export async function startMailApplier({
     smtp: smtpConn,
     confirmPeerUid,
     peercredBin: null,
+    broker,
   };
   let serving = false;
   const onRequest = (channel) => (req, res) => {

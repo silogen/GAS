@@ -355,7 +355,7 @@ export function checkTicket(sink, msg = {}, { now = Date.now() / 1000 } = {}) {
     const handle = sink.receiptHandle(cid);
     if (!handle) return refuse("unknown_receipt");
     const run = liveLease(sink, handle.lease_id);
-    if (!run.ok) return refuse(run.reason);
+    if (!run.ok) return { ...refuse(run.reason), lease_id: handle.lease_id };
     if (!egressHasAudience(run.row.egress, "github")) return refuse("no_github_egress");
     const campaign = run.row.campaign_id || run.row.lease_id;
     if (campaign_id != null && campaign_id !== campaign) return refuse("wrong_campaign");
@@ -363,11 +363,13 @@ export function checkTicket(sink, msg = {}, { now = Date.now() / 1000 } = {}) {
     const frozen = sink.campaignPublishExport(campaign, repo);
     if (!frozen?.ok) return refuse(frozen?.reason || "no_export");
     if (frozen.writer_lease_id === handle.lease_id) return refuse("writer_is_publisher");
+    const named = { lease_id: handle.lease_id, writer_lease_id: frozen.writer_lease_id };
     const writer = liveLease(sink, frozen.writer_lease_id);
-    if (!writer.ok) return refuse(`writer_${writer.reason}`);
+    if (!writer.ok) return { ...refuse(`writer_${writer.reason}`), ...named };
     return {
       ok: true,
       reason: null,
+      ...named,
       leases: [handle.lease_id, frozen.writer_lease_id],
       scope: { purpose: "fetch", command_id: cid, campaign_id: campaign },
     };
@@ -378,14 +380,10 @@ export function checkTicket(sink, msg = {}, { now = Date.now() / 1000 } = {}) {
     if ((grant.effect_type || EFFECT_TYPE.gitPush) !== EFFECT_TYPE.gitPush) return refuse("not_a_push_grant");
     if (grant.consumed_at) return refuse("grant_spent");
     if (grantExpired(grant, now)) return refuse("grant_expired");
-    const publisher = liveLease(sink, grant.publish_lease_id);
-    if (!publisher.ok) return refuse(publisher.reason);
-    const writer = liveLease(sink, grant.writer_lease_id);
-    if (!writer.ok) return refuse(`writer_${writer.reason}`);
+    const live = grantLeasesLive(sink, grant);
+    if (!live.ok) return live;
     return {
-      ok: true,
-      reason: null,
-      leases: [grant.publish_lease_id, grant.writer_lease_id],
+      ...live,
       scope: {
         purpose: "push",
         command_id: cid,
@@ -477,9 +475,50 @@ export function checkFileGrant(
     if (grant.consumed_at) return refuse("grant_spent");
     if (grantExpired(grant, now)) return refuse("grant_expired");
   }
+  return grantLeasesLive(sink, grant);
+}
+
+/** A grant's publish and writer leases, each with every ancestor, ACTIVE. */
+function grantLeasesLive(sink, grant) {
+  const named = { lease_id: grant.publish_lease_id ?? null, writer_lease_id: grant.writer_lease_id ?? null };
   const publisher = liveLease(sink, grant.publish_lease_id);
-  if (!publisher.ok) return refuse(publisher.reason);
+  if (!publisher.ok) return { ...refuse(publisher.reason), ...named };
   const writer = liveLease(sink, grant.writer_lease_id);
-  if (!writer.ok) return refuse(`writer_${writer.reason}`);
-  return { ok: true, reason: null, leases: [grant.publish_lease_id, grant.writer_lease_id] };
+  if (!writer.ok) return { ...refuse(`writer_${writer.reason}`), ...named };
+  return { ok: true, reason: null, ...named, leases: [grant.publish_lease_id, grant.writer_lease_id] };
+}
+
+function grantEffectId(grant) {
+  return String(grant.effect_id || grant.manifest?.[0]?.hash || "");
+}
+
+/**
+ * The SQL hop's question immediately before it runs a grant's statement: an
+ * sql.update grant for exactly this slot, resource, from and effect,
+ * unspent and unexpired, with its publish and writer leases ACTIVE.
+ */
+export function checkSqlGrant(sink, { grant_id, slot, resource, from, effect_id } = {}, { now = Date.now() / 1000 } = {}) {
+  const grant = typeof grant_id === "string" && grant_id ? sink.publishGrantById(grant_id) : null;
+  if (!grant) return refuse("unknown_grant");
+  if (grant.effect_type !== EFFECT_TYPE.sqlUpdate) return refuse("not_a_sql_grant");
+  if (grant.dest?.slot !== slot || grant.dest?.resource !== resource) return refuse("grant_mismatch");
+  if (grant.precondition !== from || !effect_id || grantEffectId(grant) !== effect_id) return refuse("grant_mismatch");
+  if (grant.consumed_at) return refuse("grant_spent");
+  if (grantExpired(grant, now)) return refuse("grant_expired");
+  return grantLeasesLive(sink, grant);
+}
+
+/**
+ * The mail hop's question immediately before it hands a confirmed hold to
+ * SMTP: a mail.send grant for exactly this slot and message, with its
+ * publish and writer leases ACTIVE. The grant was spent when the hold was
+ * reserved, and a person confirmed the hold since; neither stands for a
+ * lease that has stopped.
+ */
+export function checkMailGrant(sink, { grant_id, slot, effect_id } = {}) {
+  const grant = typeof grant_id === "string" && grant_id ? sink.publishGrantById(grant_id) : null;
+  if (!grant) return refuse("unknown_grant");
+  if (grant.effect_type !== EFFECT_TYPE.mailSend) return refuse("not_a_mail_grant");
+  if (grant.dest?.slot !== slot || !effect_id || grantEffectId(grant) !== effect_id) return refuse("grant_mismatch");
+  return grantLeasesLive(sink, grant);
 }

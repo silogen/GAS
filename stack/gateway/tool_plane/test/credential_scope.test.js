@@ -171,6 +171,102 @@ test("with a broker, tickets are issued per purpose and the hop holds each to it
   }
 });
 
+test("with a broker, every send upstream is asked again; a revoke after the ticket stops it", async () => {
+  const asked = [];
+  let live = true;
+  const broker = async (msg) => {
+    asked.push(msg);
+    if (!live) return { ok: false, error: "lease_not_active", check_id: "chk_no" };
+    return { ok: true, check_id: `chk_${asked.length}`, scope: msg.purpose === "push" ? PUSH : FETCH };
+  };
+  const upstream = [];
+  let firstAnswer = 200;
+  const proxy = await startCredentialProxy({
+    secret: "ghs_installation",
+    broker,
+    minter: { mint: async () => ({ ok: true, token: "ghs_reminted" }) },
+    requestUpstream: async (spec) => {
+      upstream.push(spec);
+      const status = upstream.length === 1 ? firstAnswer : 200;
+      return { status, headers: {}, body: Buffer.from("ok") };
+    },
+  });
+  const push = (ticket) =>
+    hop(proxy, ticket, { method: "POST", path: "/amd/foo.git/git-receive-pack", body: pushBody([[ZERO, NEW, "refs/heads/main"]]) });
+  try {
+    const fetch = await issueTicketHttp(proxy.ticketSock, GITHUB_CREDENTIAL_HANDLE, FETCH);
+    const pushTicket = await issueTicketHttp(proxy.ticketSock, GITHUB_CREDENTIAL_HANDLE, { purpose: "push", command_id: PUSH.command_id });
+    assert.equal(fetch.ok && pushTicket.ok, true);
+    assert.deepEqual(
+      asked.map((m) => m.stage),
+      [undefined, undefined],
+      "issuing asks at the issue stage",
+    );
+
+    // Revoked between issue and send: neither ticket reaches upstream.
+    live = false;
+    const refusedPush = await push(pushTicket.ticket);
+    assert.equal(refusedPush.status, 403);
+    assert.match(refusedPush.body, /lease_not_active/);
+    const refusedFetch = await hop(proxy, fetch.ticket, { path: "/amd/foo.git/info/refs?service=git-upload-pack" });
+    assert.equal(refusedFetch.status, 403);
+    assert.equal(upstream.length, 0);
+    assert.deepEqual(asked.at(-2), { op: "ticket.check", stage: "effect", purpose: "push", command_id: PUSH.command_id, campaign_id: null });
+    assert.deepEqual(asked.at(-1), { op: "ticket.check", stage: "effect", purpose: "fetch", command_id: FETCH.command_id, campaign_id: "C1" });
+
+    // Live again; the remint retry is asked again before it goes out.
+    live = true;
+    firstAnswer = 401;
+    const before = asked.length;
+    const sent = await push(pushTicket.ticket);
+    assert.equal(sent.status, 200);
+    assert.equal(upstream.length, 2);
+    assert.equal(asked.length - before, 2, "one check per send, the retry included");
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("with a broker that does not answer, or answers another scope, the hop sends nothing", async () => {
+  let answer;
+  const upstream = [];
+  let issuing = true;
+  const proxy = await startCredentialProxy({
+    secret: "ghs_installation",
+    broker: async (msg) => (issuing ? { ok: true, scope: FETCH } : answer(msg)),
+    requestUpstream: async (spec) => {
+      upstream.push(spec);
+      return { status: 200, headers: {}, body: Buffer.alloc(0) };
+    },
+  });
+  try {
+    const fetch = await issueTicketHttp(proxy.ticketSock, GITHUB_CREDENTIAL_HANDLE, FETCH);
+    assert.equal(fetch.ok, true);
+    issuing = false;
+    const cases = [
+      [
+        "broker_unavailable",
+        async () => {
+          throw new Error("socket gone");
+        },
+      ],
+      ["broker_timeout", async () => ({ ok: false, error: "broker_timeout" })],
+      ["broker_refused", async () => null],
+      ["decision_not_recorded", async () => ({ ok: false, error: "decision_not_recorded" })],
+      ["ticket_scope", async () => ({ ok: true, check_id: "chk_1", scope: { ...FETCH, command_id: "run:s:n:2" } })],
+    ];
+    for (const [reason, fn] of cases) {
+      answer = fn;
+      const out = await hop(proxy, fetch.ticket, { path: "/amd/foo.git/info/refs?service=git-upload-pack" });
+      assert.equal(out.status, 403, reason);
+      assert.match(out.body, new RegExp(reason), reason);
+    }
+    assert.equal(upstream.length, 0);
+  } finally {
+    await proxy.close();
+  }
+});
+
 test("without a broker, tickets stay unscoped as before", async () => {
   const upstream = [];
   const proxy = await startCredentialProxy({

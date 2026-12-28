@@ -9,6 +9,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { brokerChecker } from "../../../broker/client.js";
 import { assertCatalog, heldDirContains, holdDestDir, normalizeEgress, proposerView, slotOnLease } from "../../../shared/catalog.js";
 import { APPLY_STATUS, EFFECT_TYPE, PRECONDITION_SOURCE, canonicalDest } from "../../../shared/effect_grant.js";
 import { applySql, canonicalSql, executeSqlGrant, freezeSql, sqlPrecondition } from "../../../shared/effect_sql.js";
@@ -21,6 +22,7 @@ import {
   sqlApplierApply,
   sqlApplierResolve,
   destIsAuditDb,
+  sqlEffectId,
   sqlSlotsFromCatalog,
   startSqlApplier,
 } from "../../../shared/sql_applier.js";
@@ -1500,5 +1502,116 @@ test("sql hop: lock staging hardlink is repaired; lock db identity is recovered"
       await repaired.close();
     }
   }
+  await rm(dir, { recursive: true, force: true });
+});
+
+function journalLeaves(destRoot, grant_id) {
+  const log = readFileSync(join(destRoot, ".gas-sql-journal", "log"), "utf8");
+  return log
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => JSON.parse(l))
+    .filter((l) => l.grant_id === grant_id);
+}
+
+test("with a broker, an sql apply runs only on a yes asked right before the statement", { skip: !haveSqlite }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-sql-broker-"));
+  const destA = join(dir, "a");
+  const destB = join(dir, "b");
+  mkdirSync(destA);
+  mkdirSync(destB);
+  provisionSqlDest(destA);
+  provisionSqlDest(destB);
+  const asked = [];
+  let live = true;
+  const broker = async (msg) => {
+    asked.push(msg);
+    return live ? { ok: true, check_id: `chk_${asked.length}` } : { ok: false, error: "lease_not_active", check_id: "chk_no" };
+  };
+  const applier = await startSqlApplier({ catalog: catalogFor(destA, destB), broker });
+  try {
+    const ticketSock = applier.ticketSock;
+    const seedGrant = "a1".repeat(32);
+    const seeded = await applySql({ dest: { resource: "orders", slot: "seed-order" }, body: "s", precondition: "0", ticketSock, grant_id: seedGrant });
+    assert.equal(seeded.status, APPLY_STATUS.applied);
+    assert.deepEqual(asked, [
+      {
+        op: "sql.check",
+        grant_id: seedGrant,
+        slot: "seed-order",
+        resource: "orders",
+        from: "0",
+        effect_id: freezeSql({ dest: { resource: "orders", slot: "seed-order" }, body: "s" }).hash,
+      },
+    ]);
+    assert.equal(asked[0].effect_id, sqlEffectId({ slot: "seed-order", resource: "orders", body: "s" }));
+    assert.deepEqual(
+      journalLeaves(destA, seedGrant).map((l) => [l.kind, l.check_id]),
+      [
+        ["intent", "chk_1"],
+        ["receipt", "chk_1"],
+      ],
+      "the broker's decision is in the intent written before the statement",
+    );
+
+    // The ticket is issued while the lease is live; the lease stops before the apply.
+    const tkt = await issueSqlTicket(ticketSock, "approve-order");
+    assert.equal(tkt.ok, true);
+    live = false;
+    const grant = "b1".repeat(32);
+    const refused = await sqlApplierApply(ticketSock, { ticket: tkt.ticket, resource: "orders", slot: "approve-order", from: "1", grant_id: grant, body: "one" });
+    assert.deepEqual([refused.ok, refused.reason], [false, "lease_not_active"]);
+    assert.equal(asked.length, 2, "asked at the apply, after the ticket was issued");
+    assert.deepEqual(journalLeaves(destA, grant), [], "no intent: nothing was attempted");
+    const db = new (loadSqlNative())(join(destA, "effects.sqlite"));
+    assert.deepEqual({ ...db.prepare("SELECT body, version FROM gas_effect WHERE resource = ?").get("orders") }, { body: "s", version: 1 });
+    db.close();
+
+    live = true;
+    const again = await sqlApplierApply(ticketSock, { ticket: tkt.ticket, resource: "orders", slot: "approve-order", from: "1", grant_id: grant, body: "one" });
+    assert.equal(again.status, APPLY_STATUS.applied, "the ticket only routes; the broker's yes is what applies");
+  } finally {
+    await applier.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("with a broker that does not answer, no sql apply runs", { skip: !haveSqlite || process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-sql-nobroker-"));
+  const destA = join(dir, "a");
+  const destB = join(dir, "b");
+  mkdirSync(destA);
+  mkdirSync(destB);
+  provisionSqlDest(destA);
+  provisionSqlDest(destB);
+  const brokers = [
+    ["broker_unavailable", brokerChecker({ socketPath: join(dir, "no-broker.sock") })],
+    [
+      "broker_unavailable",
+      async () => {
+        throw new Error("socket gone");
+      },
+    ],
+    ["broker_refused", async () => ({ ok: false })],
+    ["broker_refused", async () => null],
+  ];
+  for (const [reason, broker] of brokers) {
+    const applier = await startSqlApplier({ catalog: catalogFor(destA, destB), broker });
+    try {
+      const out = await applySql({
+        dest: { resource: "orders", slot: "seed-order" },
+        body: "s",
+        precondition: "0",
+        ticketSock: applier.ticketSock,
+        grant_id: "c1".repeat(32),
+      });
+      assert.deepEqual([out.ok, out.reason], [false, reason]);
+    } finally {
+      await applier.close();
+    }
+  }
+  const db = new (loadSqlNative())(join(destA, "effects.sqlite"));
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM gas_effect").get().n, 0);
+  db.close();
   await rm(dir, { recursive: true, force: true });
 });

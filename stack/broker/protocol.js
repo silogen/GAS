@@ -51,7 +51,7 @@ export const GATEWAY_OPS = new Set([
 
 export const HELPER_OPS = new Set(["health", "receipt.redeem", "harness.redeem", "service.redeem"]);
 
-export const PROXY_OPS = new Set(["health", "ticket.check", "file.check", "person.check"]);
+export const PROXY_OPS = new Set(["health", "ticket.check", "file.check", "sql.check", "mail.check", "person.check"]);
 
 export const APPROVER_OPS = new Set(["health", "approval.record"]);
 

@@ -29,6 +29,7 @@ import {
   mailApplierApply,
   mailApplierCancel,
   mailApplierConfirm,
+  mailEffectId,
   mailSlotOnLease,
   mailSlotsFromCatalog,
   rescanAttempting,
@@ -1153,6 +1154,114 @@ test("a hold root too deep for a unix socket path is hold_root_path_too_long", {
     );
   } finally {
     await fake.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+function mailJournal(holdRoot, grant_id) {
+  return readFileSync(join(holdRoot, "log"), "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => JSON.parse(l))
+    .filter((l) => l.grant_id === grant_id);
+}
+
+test("with a broker, a confirmed hold is sent only on a yes asked right before SMTP", async () => {
+  const dir = await mailHoldDir("fx-mail-broker-");
+  const smtp = await startFakeSmtp();
+  const catalog = catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]);
+  const asked = [];
+  let answer = (n) => ({ ok: true, check_id: `chk_${n}` });
+  const broker = async (msg) => {
+    asked.push(msg);
+    return answer(asked.length);
+  };
+  const holdRoot = join(dir, "root");
+  const applier = await startMailApplier({ catalog, smtp: { host: smtp.host, port: smtp.port }, holdMs: 0, holdRoot, autoDrain: false, broker });
+  const holdAndConfirm = async (grant_id, body) => {
+    const held = await applyMail({ dest: { slot: "ops-notice" }, subject: "pub", body, grant_id, ticketSock: applier.ticketSock });
+    assert.equal(held.status, MAIL_STATES.held, held.reason);
+    const confirmed = await mailApplierConfirm(applier.confirmSock, { grant_id, digest: held.digest });
+    assert.equal(confirmed.status, MAIL_STATES.confirmed);
+  };
+  try {
+    await holdAndConfirm(GRANT_A, "live");
+    assert.deepEqual(asked, [], "neither the hold nor the confirm asks: the send does");
+    const [sent] = await applier.drain();
+    assert.equal(sent.status, MAIL_STATES.receipted);
+    assert.equal(smtp.messages.length, 1);
+    assert.deepEqual(asked[0], {
+      op: "mail.check",
+      grant_id: GRANT_A,
+      slot: "ops-notice",
+      effect_id: freezeMail({ dest: { slot: "ops-notice" }, subject: "pub", body: "live" }).hash,
+    });
+    assert.equal(asked[0].effect_id, mailEffectId({ slot: "ops-notice", subject: "pub", body: "live" }));
+    const kinds = mailJournal(holdRoot, GRANT_A).map((l) => l.kind);
+    assert.ok(kinds.indexOf("send_checked") >= 0 && kinds.indexOf("send_checked") < kinds.indexOf("terminator_armed"), kinds.join(","));
+    assert.equal(mailJournal(holdRoot, GRANT_A).find((l) => l.kind === "send_checked").check_id, "chk_1");
+
+    // A person confirmed; the lease stopped before the drain.
+    await holdAndConfirm(GRANT_B, "revoked");
+    answer = () => ({ ok: false, error: "lease_not_active", check_id: "chk_refused" });
+    const [refused] = await applier.drain();
+    assert.deepEqual([refused.ok, refused.reason, refused.status], [false, "lease_not_active", MAIL_STATES.canceled]);
+    assert.equal(smtp.messages.length, 1, "nothing handed to SMTP");
+    assert.equal(existsSync(join(applier.dirs.canceled, GRANT_B)), true);
+    assert.equal(existsSync(join(applier.dirs.confirmed, GRANT_B)), false);
+    const last = mailJournal(holdRoot, GRANT_B).at(-1);
+    assert.deepEqual([last.kind, last.reason, last.check_id], ["refused", "lease_not_active", "chk_refused"]);
+    assert.deepEqual(await applier.drain(), [], "a refused hold is not tried again");
+  } finally {
+    await applier.close();
+    await smtp.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("with a broker that gives no recorded answer, a confirmed hold waits and is not sent", async () => {
+  const dir = await mailHoldDir("fx-mail-nobroker-");
+  const smtp = await startFakeSmtp();
+  const catalog = catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]);
+  const answers = [
+    [
+      "broker_unavailable",
+      async () => {
+        throw new Error("socket gone");
+      },
+    ],
+    ["broker_timeout", async () => ({ ok: false, error: "broker_timeout" })],
+    ["decision_not_recorded", async () => ({ ok: false, error: "decision_not_recorded" })],
+    ["store_unavailable", async () => ({ ok: false, error: "store_unavailable", check_id: "chk_x" })],
+  ];
+  let current = null;
+  const holdRoot = join(dir, "root");
+  const applier = await startMailApplier({
+    catalog,
+    smtp: { host: smtp.host, port: smtp.port },
+    holdMs: 0,
+    holdRoot,
+    autoDrain: false,
+    broker: (msg) => current(msg),
+  });
+  try {
+    const held = await applyMail({ dest: { slot: "ops-notice" }, subject: "pub", body: "wait", grant_id: GRANT_A, ticketSock: applier.ticketSock });
+    await mailApplierConfirm(applier.confirmSock, { grant_id: GRANT_A, digest: held.digest });
+    for (const [reason, broker] of answers) {
+      current = broker;
+      const [out] = await applier.drain();
+      assert.deepEqual([out.ok, out.reason, out.status], [false, reason, MAIL_STATES.confirmed], reason);
+      assert.equal(existsSync(join(applier.dirs.confirmed, GRANT_A)), true, reason);
+      assert.equal(mailJournal(holdRoot, GRANT_A).at(-1).kind, "not_sent");
+    }
+    assert.equal(smtp.messages.length, 0);
+    current = async () => ({ ok: true, check_id: "chk_back" });
+    const [sent] = await applier.drain();
+    assert.equal(sent.status, MAIL_STATES.receipted, "it is sent once the broker answers yes");
+    assert.equal(smtp.messages.length, 1);
+  } finally {
+    await applier.close();
+    await smtp.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
