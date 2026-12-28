@@ -305,6 +305,22 @@ test("a revoked root holds the turn (parent_not_active cascade)", async () => {
   });
 });
 
+test("a revoked root holds a subagent minted under its still-ACTIVE turn, and that subagent's own turn", async () => {
+  await withRoot(({ sink, identity, root }) => {
+    const turn = commitTurnChild(sink, { identity, envelope: "ExecuteLocal", approval: "allow" }).lease;
+    const subagent = commitTurnChild(sink, { identity, envelope: "ExecuteLocal", parent_lease_id: turn.lease_id, subagent: true }).lease;
+    sink.applyLeaseCommand({ command_id: "rev", op: LEASE_OP.revoke, lease_id: root });
+    assert.equal(sink.leases().get(turn.lease_id).state, LEASE_STATE.ACTIVE, "the revoke marks only the root");
+
+    const late = commitTurnChild(sink, { identity, envelope: "ExecuteLocal", parent_lease_id: turn.lease_id, subagent: true });
+    assert.equal(late.minted, false);
+    assert.equal(late.reason, "parent_not_active");
+    const subTurn = commitTurnChild(sink, { identity, envelope: "ExecuteLocal", parent_lease_id: subagent.lease_id });
+    assert.equal(subTurn.minted, false);
+    assert.equal(subTurn.reason, "parent_not_active");
+  });
+});
+
 test("tool calls after binding the child carry the child lease_id + envelope on the event", async () => {
   await withRoot(async ({ sink, fallback, identity, root }) => {
     const res = commitTurnChild(sink, {

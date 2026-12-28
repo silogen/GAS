@@ -105,6 +105,8 @@ const LEASE_COLUMNS =
   "principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, authority_version, subagent_depth, plan_digest, authority_epoch, succeeds";
 
 const OPS = new Set(Object.values(LEASE_OP));
+/** As broker/checks.js liveLease: a longer chain is refused, not walked. */
+const MAX_LINEAGE_DEPTH = 32;
 
 function nowEpoch() {
   return Date.now() / 1000;
@@ -907,6 +909,34 @@ export class LeaseAuthority {
     return out.sort((a, b) => (b.last_active ?? 0) - (a.last_active ?? 0));
   }
 
+  /**
+   * The leases above `parent`, each refused as `parent` is: a revoke, expiry
+   * or end anywhere above stops what is minted or renewed under it, not only
+   * one directly above. `completing` lets a COMPLETING lease through, as renew
+   * does for the parent. Null when every one is live.
+   */
+  #refuseAbove(parent, { completing = false } = {}) {
+    const seen = new Set([parent.lease_id]);
+    let at = parent;
+    while (at.parent_lease_id) {
+      if (seen.has(at.parent_lease_id) || seen.size > MAX_LINEAGE_DEPTH) {
+        return fail(LEASE_CODE.not_found, { error: "parent chain broken" });
+      }
+      const read = this.#read(at.parent_lease_id);
+      if (read.err) return read.err;
+      at = this.#expireIfDue(read.row);
+      if (!at) return fail(LEASE_CODE.not_found, { error: "parent chain broken" });
+      seen.add(at.lease_id);
+      if (completing && at.state === LEASE_STATE.COMPLETING) continue;
+      const refused = this.#refuseNonActive(at);
+      if (refused) {
+        const code = refused.code === LEASE_CODE.not_active || refused.code === LEASE_CODE.lease_completing ? LEASE_CODE.parent_not_active : refused.code;
+        return fail(code, { lease: at, error: code });
+      }
+    }
+    return null;
+  }
+
   #refuseNonActive(row) {
     if (!row) return fail(LEASE_CODE.not_found);
     if (row.state === LEASE_STATE.EXPIRED) {
@@ -1299,6 +1329,8 @@ export class LeaseAuthority {
           { lease: parent },
         );
       }
+      const aboveRefused = this.#refuseAbove(parent);
+      if (aboveRefused) return aboveRefused;
       let walkErr = null;
       const root_id = walkRootId((id) => {
         const { row, err: e } = this.#read(id);
@@ -1402,6 +1434,8 @@ export class LeaseAuthority {
           };
         }
       }
+      const aboveRefused = this.#refuseAbove(parent, { completing: true });
+      if (aboveRefused) return { row, err: aboveRefused };
     }
     return { row, err: null };
   }

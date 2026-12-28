@@ -267,6 +267,48 @@ test("renew CAS fails on stale expected_epoch", async () => {
   });
 });
 
+test("revoke(L1): a lease two levels down neither renews nor mints, though its parent is still ACTIVE", async () => {
+  await withStore((store) => {
+    mint(store, "L1");
+    mint(store, "L2", "L1");
+    mint(store, "L3", "L2");
+    mint(store, "X1");
+    mint(store, "X2", "X1");
+    assert.equal(store.apply({ command_id: "revoke-L1", op: LEASE_OP.revoke, lease_id: "L1" }).ok, true);
+    assert.equal(store.get("L2").state, LEASE_STATE.ACTIVE, "a revoke marks only the lease it names");
+
+    const sub = mint(store, "L3b", "L2", "mint-L3b");
+    assert.equal(sub.ok, false);
+    assert.equal(sub.code, LEASE_CODE.parent_not_active);
+    assert.equal(sub.lease.lease_id, "L1", "the refusal names the revoked lease");
+    assert.equal(store.get("L3b"), null);
+
+    const deep = mint(store, "L4", "L3", "mint-L4");
+    assert.equal(deep.code, LEASE_CODE.parent_not_active, "three levels down too");
+
+    const renew = store.apply({ command_id: "renew-L3", op: LEASE_OP.renew, lease_id: "L3", expected_epoch: 1 });
+    assert.equal(renew.ok, false);
+    assert.equal(renew.code, LEASE_CODE.parent_not_active);
+
+    assert.equal(mint(store, "X3", "X2", "mint-X3").ok, true, "another tree is untouched");
+  });
+});
+
+test("a COMPLETING lease two levels up refuses new leases under it, and lets those below renew", async () => {
+  await withStore((store) => {
+    mint(store, "L1");
+    mint(store, "L2", "L1");
+    mint(store, "L3", "L2");
+    const busy = store.apply({ command_id: "complete-L1", op: LEASE_OP.complete, lease_id: "L1" });
+    assert.equal(busy.lease.state, LEASE_STATE.COMPLETING);
+
+    const sub = mint(store, "L3b", "L2", "mint-L3b");
+    assert.equal(sub.code, LEASE_CODE.parent_not_active);
+    const renew = store.apply({ command_id: "renew-L3", op: LEASE_OP.renew, lease_id: "L3", expected_epoch: 1 });
+    assert.equal(renew.ok, true);
+  });
+});
+
 test("revoke(L2): L2 DRAINING, L3 renew fails, L4 sibling renews, epoch unchanged", async () => {
   await withStore((store) => {
     mint(store, "L1");
