@@ -30,6 +30,7 @@ accepts a checkpoint only if every log extends what it already holds.
 | Restore an older copy of the ledger | start-up check against the witness | production refuses to start; with an override, `fork` |
 | Sign with a key IT did not enroll (cleared TPM, new key) | the witness | `unknown_key` |
 | Stop checkpointing | the witness | `silence` after `WITNESS_MAX_SILENCE_S`, unless the last checkpoint was a stop or suspend |
+| Start the ledger's writer on code, AXIS policy or lease limits IT did not pin, or a catalog no authority manifest signed, or change one of them while it runs (with an AK pinned; [Attested checkpoints](#attested-checkpoints)) | the witness, from the TPM quote | the first checkpoint after the start or change: `measurement_unpinned` / `catalog_unsigned` |
 
 A revoke does not wait for the interval: the writer checkpoints right after
 it commits (`reason: "revoke"`), and the cosignature on that checkpoint is the
@@ -126,6 +127,127 @@ so the enrollment holds) and moves its auth file into `/etc/gas`, owned by the
 broker's account; `--promote` moves the ledger itself to the broker without
 changing its id, and so does an install over one whose gateway still held it.
 
+## Attested checkpoints
+
+A cosignature says the witness saw this checkpoint and that it extends what
+came before. With an attestation key (AK) pinned for the ledger it says more:
+that the software which sent the checkpoint had, at its start, the code,
+policies and catalog IT pinned, as the desk's TPM reports them.
+
+**What is measured.** At every start, before its first checkpoint, the broker
+(`broker/attestation.js`) extends PCR 15 with four measurements, in order,
+and records them in the ledger (`broker.attestation.measured`):
+
+| Component | Digest |
+|---|---|
+| `code` | SHA-256 of the `sha256sum` listing, paths byte-sorted, of every file the broker and gateway load under `stack/` (`approver broker gateway isolation_sandbox/client mcp_launcher scripts shared package.json package-lock.json`), as the release lists its files in `SHA256SUMS`. `scripts/attestation_pins.mjs` prints it for a tree. |
+| `catalog` | the catalog file in force, sent with the authority manifest that signs it |
+| `axis_policy` | the three envelope policies and `axis-capabilities.yaml`, as one digest over their digests |
+| `lease_limits` | `lease-limits.yaml` |
+
+Each extension is `SHA-256(canonical {v, gen, component, digest})`, and the
+broker keeps them, in order, in `attest-events.jsonl` next to the ledger so a
+verifier can replay PCR 15. `gen` counts the broker's starts since the TPM
+last reset the PCR (a reboot). All four are taken again before every quote. A
+change, such as a catalog or policy edited while the broker runs (which takes
+effect without a restart) or changed code, is extended into the PCR and
+recorded before that quote is made.
+
+**Why PCR 15.** PCRs 0-7 belong to the firmware and boot chain. 16 and 23 can
+be reset by software, and 17-22 belong to late-launch (DRTM). Among 8-15,
+which reset only at boot, Linux uses 8-14 for the boot loader, kernel
+command line, unified kernel images and shim. systemd uses 15 only in
+unified-kernel-image setups that measure a machine identity, which Halo does
+not use. If something else has extended PCR 15, the broker's log does not
+replay to it, and the broker refuses to start in production rather than share
+the register.
+
+**Each checkpoint.** The broker asks the witness for a nonce
+(`POST /v1/ledgers/:id/challenge`) and has the TPM quote PCR 15 with the AK,
+over qualifying data `SHA-256("gas-attest/1\n" || nonce || body_hash)`. It
+sends the quote, its signature and the event log with the checkpoint. The
+witness cosigns only if the quote verifies under the pinned AK, the nonce is
+one it issued in the last 120 s and never saw before, the qualifying data
+names this checkpoint, the event log replays to the quoted PCR value, and
+every measurement since the PCR was last reset is pinned (for a catalog:
+signed by a manifest under the anchors IT pinned). Otherwise it refuses, with
+the alarm named below, and records the alarm. The desk records
+`axis.ledger.witness_refused` and sends nothing more until it restarts. The
+cosignature carries the verdict: `attestation: { status: "attested", trust,
+ak_key_id, pcr, pcr_value, reset_count, generation, measurements,
+catalog_manifest }`, or `{ status: "unattested", reason }` for a ledger with
+no AK pinned.
+
+**Enrolling** (after `enroll`), in this order, since the witness judges every
+checkpoint against the pins the moment an AK is pinned and `enroll-ak`
+refuses before them:
+
+```bash
+# desk: the AK, made under the TPM's endorsement key (EK)
+sudo bash platforms/halo/install_attestation_key.sh gas-broker   # /etc/gas/attest-ak.pub, attest-ek.pub, attest-ek.crt if the TPM has one
+
+# witness host: what the desk may run, from a trusted copy of the release
+node scripts/attestation_pins.mjs --stack <release>/stack > pins.json
+node witness/witness-admin.mjs pin --ledger <id> --pins pins.json --anchors authority-anchors.json --by <you>
+
+# witness host: the AK; a credential only the TPM holding both the AK and that EK can open
+node witness/witness-admin.mjs enroll-ak --ledger <id> --ak-pub attest-ak.pub --ek-pub attest-ek.pub \
+  [--ek-cert attest-ek.crt --ek-ca <TPM maker's CA certificate>...] --by <you> --out attest-ak.credential
+# desk
+sudo bash platforms/halo/install_attestation_key.sh --activate attest-ak.credential   # prints the secret
+# witness host
+node witness/witness-admin.mjs confirm-ak --ledger <id> --secret <printed secret> --by <you>
+```
+
+With an EK certificate that chains to the CA certificates IT gives, the AK is
+recorded as **ek-certified**: a TPM that maker made holds it. Without one it
+is **owner-pinned**, which is weaker. The credential still shows the AK sits in
+the same TPM as the EK IT was given, but nothing outside IT's own handling
+vouches that this EK is a real TPM's. `enroll-ak --owner-pinned` (no EK at all)
+pins the AK as given. On a new release, `pin` its digests (without `--replace`
+to accept both versions while desks upgrade). A new catalog needs no pin,
+only a manifest signed under the pinned anchors.
+
+`GAS_PROFILE=production` refuses to start without `GAS_ATTEST=tpm` and the
+AK's public part (`GAS_ATTEST_AK_PUB_FILE`), and refuses when the AK is not in
+the TPM or PCR 15 cannot be extended. A dev run may go without
+(`GAS_ATTEST=off`, or a failure it records as `broker.attestation.unattested`).
+Every checkpoint then goes to the witness marked unattested with the reason,
+and a witness with an AK pinned refuses it (`unattested`).
+
+**What it does not give.** This is measured at load, by the broker's own start
+code:
+
+- It says what the files were when the broker started and at each quote. It
+  does not detect a compromise of the running process, the kernel or root,
+  and code already loaded is not re-read from memory.
+- The measurer is part of what it measures. Code changed together with the
+  measuring code can report the pinned digests. What the quote adds is that
+  the TPM, not the desk, vouches for what the start reported; it is not a
+  measured boot of the OS.
+- Installed dependencies (`node_modules`) and Node itself are not measured,
+  only `package-lock.json`.
+- A refused start stays in PCR 15 until the next reboot, so every later
+  checkpoint since that reboot is refused too. That is deliberate: a witness
+  cannot tell a reverted change from a hidden one.
+- An attestation vouches for the software that quoted and sent a checkpoint.
+  A checkpoint refused while unattested and resent after an attested restart
+  covers rows the earlier run wrote. `ledger_checkpoint.mjs verify` reports
+  which checkpoints were attested and to what.
+- It does not establish freeze §7 class 3 (a writer that records false
+  history from now on) or assumption (iv), an independent signer; both remain
+  non-goals (THREAT_MODEL.md).
+
+**Tests.** `broker/attestation_swtpm.test.js` runs the whole flow on a
+software TPM (swtpm, with an EK certificate): the install script, EK-certified
+enrollment, attested cosignatures, a catalog no manifest signed, and the
+verifier. CI installs swtpm and requires it. On a real TPM, on a desk that
+`tests/developer_journeys/env/install-desk.sh services` installed,
+`scripts/halo_attested_checkpoints_e2e.sh run --desk <desk.env>` covers
+production, a real turn, attested cosigning, a changed gateway file and a
+restart, the refusal and the verifier's verdicts. It leaves the desk
+refusing until it reboots; `after-reboot` then checks that it recovers.
+
 ## Alarms
 
 | Alarm | Means | Do |
@@ -139,15 +261,29 @@ changing its id, and so does an install over one whose gateway still held it.
 | `bad_signature` / `malformed` | Not a valid checkpoint | Someone other than the desk is talking to the witness |
 | `not_enrolled` | A ledger IT has not enrolled | Enroll it, or ignore a test ledger |
 | `silence` | No checkpoint for `WITNESS_MAX_SILENCE_S`, last one not stop/suspend | The ledger's writer killed, box off the network, or checkpointing stopped |
+| `measurement_unpinned` | A start (or a code change) measured a digest IT did not pin; the detail names which | A release IT has not pinned yet (`pin` it), or changed files on the desk: collect the ledger and `attest-events.jsonl` |
+| `catalog_unsigned` | The catalog measured is not one a manifest under the pinned anchors signs | An edited or unsigned catalog; the desk stays refused until it reboots |
+| `measurement_incomplete` | A start measured fewer than the four components | A writer that is not this broker, or a failed start |
+| `pcr_mismatch` | The event log does not replay to the quoted PCR | Something else extended PCR 15, or the log was edited |
+| `quote_binding` | The quote names another nonce or another checkpoint | A quote reused from elsewhere |
+| `nonce_unknown` / `nonce_expired` / `nonce_reused` | The nonce was not issued here, is older than 120 s, or was used | A replayed quote. The witness keeps nonces in memory, so a restart between challenge and submit gives `nonce_unknown` once; the desk retries with a new nonce after 60 s |
+| `quote_signature` | The quote does not verify under the pinned AK | A different TPM or key |
+| `ak_unpinned` | An attested checkpoint for a ledger with no AK confirmed | Finish enrollment (`confirm-ak`); the desk retries |
+| `unattested` | An unattested checkpoint for a ledger with an AK pinned | The writer runs with `GAS_ATTEST=off` or could not reach its AK; the reason is in the detail |
 
 ## Protocol
 
-`POST /v1/checkpoints` body: `{ checkpoint, signature, proofs: { from_seq, logs: { authority, events, device_samples } } }`.
+`POST /v1/checkpoints` body: `{ checkpoint, signature, proofs: { from_seq, logs: { authority, events, device_samples } }, attestation }`.
+`attestation` is `{ status: "quoted", ak_key_id, nonce, quote, signature, pcr, events }`
+(quote: TPMS_ATTEST, signature: TPMT_SIGNATURE, both base64, as `tpm2_quote`
+writes them; events: the PCR's event log) or `{ status: "unattested", reason }`.
+The nonce comes from `POST /v1/ledgers/:id/challenge` → `{ ok, nonce, expires_at }`.
 `checkpoint` is the canonical JSON of TELEMETRY_CONTRACT.md §17; `signature`
 is ECDSA P-256 / SHA-256, DER, base64, over those exact bytes; each proof is a
 list of hex SHA-256 from the sizes of checkpoint `from_seq`. Answers: `200
 { ok, witnessed }`, where `witnessed` is the Ed25519 cosignature over
-`{kind, ledger_id, seq, body_hash, witnessed_at, witness_key_id}`;
+`{kind, ledger_id, seq, body_hash, witnessed_at, witness_key_id, attestation}`
+(the verdict above);
 `409 { error: "stale_base", latest }` (resend from `latest`); otherwise
 `4xx { ok: false, alarm, detail }`. `GET /v1/ledgers/:id/latest` returns the last
 accepted record. `POST /v1/ledgers/:id/self-report` takes a signed report.

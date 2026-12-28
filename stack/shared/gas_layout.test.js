@@ -397,6 +397,9 @@ test("the broker refuses the gateway's account, and a ledger or key another acco
   some(brokerProblems((f) => { f["/var/lib/gas-broker"] = dir(GAS, 0o700); }), /ledger: \/var\/lib\/gas-broker is owned by uid 990/);
   some(brokerProblems((f) => { f["/var/lib/gas-broker/audit.db"] = file(BROKER, 0o640); }), /audit\.db is open to group or others/);
   some(brokerProblems((f) => { f["/etc/gas/ledger-key.auth"] = file(GAS, 0o600); }), /LEDGER_TPM_AUTH_FILE: .* owned by uid 990/);
+  const attested = { ...BROKER_ENV, GAS_ATTEST_AK_PUB_FILE: "/etc/gas/attest-ak.pub" };
+  assert.deepEqual(brokerProblems((f) => { f["/etc/gas/attest-ak.pub"] = file(); }, { env: attested }), []);
+  some(brokerProblems((f) => { f["/etc/gas/attest-ak.pub"] = file(DESK, 0o644); }, { env: attested }), /GAS_ATTEST_AK_PUB_FILE: .*uid 1000/);
 });
 
 test("each broker socket is open to its one client; a group two services share is refused", () => {

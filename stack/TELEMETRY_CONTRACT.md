@@ -3960,6 +3960,34 @@ extends what it already holds. Alarms: `not_enrolled`, `unknown_key`,
 `revoked_key`, `bad_signature`, `malformed`, `fork`, `prev_mismatch`,
 `rollback`, `inconsistent`, `self_reported`, `silence`.
 
+**Attested checkpoints** (`broker/attestation.js`, `witness/attestation.js`,
+`shared/tpm_attest.js`; operations in `stack/witness/README.md`). At start,
+before its first checkpoint, the broker extends four measurements into one
+TPM PCR (`GAS_ATTEST_PCR`, 15): `code`, `catalog` (with the authority
+manifest that signs it), `axis_policy` and `lease_limits`. Each extension is
+`SHA-256(canonical JSON {v, gen, component, digest})`, and each is also
+written to `<ledger dir>/attest-events.jsonl`. Each start is a new `gen`.
+Before each quote all four are taken again, and any change is extended
+first. For each checkpoint, the witness issues a nonce
+(`POST /v1/ledgers/<id>/challenge`) and the broker submits a quote by its
+attestation key over that PCR. The quote's qualifying data is
+`SHA-256("gas-attest/1\n" ‖ nonce ‖ body_hash)`. The event log goes with it.
+Once IT pins an AK for a ledger, the witness cosigns only a checkpoint whose
+quote verifies and whose replayed log matches the PCR, and whose every
+measurement IT pinned (a catalog: signed under a pinned catalog key). The
+cosigned statement then carries `attestation`: `{status: "attested", trust
+("ek-certified" | "owner-pinned"), ak_key_id, pcr, pcr_value, generation,
+measurements, catalog_manifest}`. A checkpoint the witness cosigned for a
+ledger without a pinned AK carries `{status: "unattested", reason}`. Further
+alarms: `unattested`, `ak_unpinned`, `quote_signature`, `quote_binding`,
+`pcr_mismatch`, `measurement_incomplete`, `measurement_unpinned`,
+`catalog_unsigned`, `nonce_unknown`, `nonce_expired`, `nonce_reused`.
+`ledger_checkpoint.mjs verify` reports a verdict per witnessed checkpoint:
+`attested`, `witnessed_not_attested`, `not_witnessed` or
+`cosignature_invalid`. With `--require-attested` it fails on
+`witnessed_not_attested`. The measuring is done by the broker as it starts;
+what this does not give is in the witness README.
+
 **Events** (all `axis.ledger.*`, no row content):
 
 | Event | When |
@@ -3968,7 +3996,9 @@ extends what it already holds. Alarms: `not_enrolled`, `unknown_key`,
 | `axis.ledger.integrity` | Start found problems: `problems[]` (row counts vs tree, checkpoint chain, rollback, fork, a witness holding nothing for a ledger it acknowledged; in production also a witness that could not vouch for the ledger) |
 | `axis.ledger.rollback_override` | Started despite those, with `LEDGER_ROLLBACK_OVERRIDE`: `reason`, `problems[]` |
 | `axis.ledger.audit_failed` | The rolling audit found a row that differs from what was checkpointed: `log`, `leaf`, `row_key`, `problem` (also self-reported to the witness; held and resent while the witness is unreachable) |
-| `axis.ledger.witness_refused` | The witness refused a checkpoint (a 4xx): `seq`, `alarm`, `detail`. Submission stops until restart. No answer, or a 5xx from it or a proxy, is not a refusal: the same checkpoint is sent again, by the timed ticks after 30 s doubling to at most 300 s, and by the next revoke at once |
+| `axis.ledger.witness_refused` | The witness refused a checkpoint (a 4xx): `seq`, `alarm`, `detail`. Submission stops until restart, except for `not_enrolled`, `unknown_key` and `ak_unpinned` (waiting for IT) and `nonce_unknown` and `nonce_expired` (a witness restart); those are retried every 60 s. No answer, or a 5xx from it or a proxy, is not a refusal: the same checkpoint is sent again, by the timed ticks after 30 s doubling to at most 300 s, and by the next revoke at once |
+| `broker.attestation.measured` | The broker extended measurements into the attestation PCR: `gen`, `pcr`, `pcr_value`, `ak_key_id`, `components` (component → `sha256:` digest; at start all four), and `remeasured: true` on one taken before a quote, which names only the components that changed since. The catalog's signed manifest is in the event log (`attest-events.jsonl`), not here |
+| `broker.attestation.unattested` | Outside production, the broker runs without attestation: `reason` (`GAS_ATTEST` unset or `off`, no AK, the TPM unreachable). Every checkpoint it then submits is unattested; production refuses to start instead |
 | `axis.ledger.witness_unreachable` | Start could not ask the witness for its latest checkpoint: `error`. Production then refuses to start unless `LEDGER_ROLLBACK_OVERRIDE` names a reason |
 | `axis.ledger.witness_untrusted` | A witness answer was not cosigned by `LEDGER_WITNESS_PUBKEY_FILE`: `seq`. At start, production then refuses as above |
 | `axis.ledger.revoke_unwitnessed` | A revoke's checkpoint was not acknowledged by the witness, or could not be made (the TPM did not sign; `seq` is then null): `seq`, `authority_size`, `error`. The revoke holds regardless; the checkpoint is sent, or made, with the next ones |

@@ -10,8 +10,8 @@
 #
 #   sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh \
 #     --desk-user <user> [--desk-user <user>]... --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
-#     --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
-#     [--tpm-handle 0x81010021] [--microvm <dir>] [--helper <sandbox-helper>] \
+#     --attest-key <dir> --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
+#     [--tpm-handle 0x81010021] [--attest-handle 0x81010022] [--microvm <dir>] [--helper <sandbox-helper>] \
 #     [--defenseclaw <halo-toolchain dir> | --no-defenseclaw] [--approver <user>]... \
 #     [--self-approve off|ExecuteLocal|WriteCapable|catalog] \
 #     [--port 13400] [--defenseclaw-port 18970] [--promote <old AUDIT_DB>] [--env KEY=VALUE]... \
@@ -184,7 +184,9 @@
 #                       (0600, systemd reads them), desk-users (0644: one account
 #                       per line, read on every session start),
 #                       sandbox-helper.json, ledger-key.auth (gas-broker, 0600; the copy
-#                       in --ledger-key is removed), mcp-token (root, 0600: the gateway
+#                       in --ledger-key is removed), attest-ak.pub, attest-ek.pub and,
+#                       when the TPM has one, attest-ek.crt (0644, from --attest-key:
+#                       public parts only), mcp-token (root, 0600: the gateway
 #                       reads it as a credential; it opens nothing once a session starts),
 #                       defenseclaw.token (gas, 0600), github-app.pem (gas-cred, 0600;
 #                       the --github-app-key file is removed), credential-proxy.env,
@@ -236,7 +238,10 @@
 # them to the witness. The gateway reaches the ledger only through it.
 #
 # The ledger key is the one install_ledger_key.sh made, so its key id and the
-# witness enrollment stay. --promote moves an existing single-user ledger in
+# witness enrollment stay. The attestation key is the one
+# install_attestation_key.sh made: at each start the broker measures this
+# stack, the catalog and the policies into PCR 15, and quotes it with every
+# checkpoint it sends, so the witness cosigns only what IT pinned (witness/README.md). --promote moves an existing single-user ledger in
 # (promote_ledger.sh, freeze §8.6); stop its gateway with Ctrl-C first. A
 # ledger an earlier install gave the gateway moves to the broker the same way.
 set -euo pipefail
@@ -263,6 +268,7 @@ uninstall(){
   echo "kept: $ETC (with the App key and the authority manifest), $BROKER (the ledger), $VAR, $AUDIT, $POLICY, $SANDBOX, the accounts, and gas-approver if installed"
 }
 
+ATTEST_KEY="" ATTEST_HANDLE=""
 DESK_USER="" GIVEN_DESK_USERS=() ADD_DESK_USERS=() LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC_TOOLS="" NO_DC="" PROMOTE=""
 TPM_HANDLE="" GW_PORT="" DC_API_PORT="" PROFILE=""
 APP_ID="" APP_INSTALL="" APP_KEY="" CATALOG="" CRED_PORT="" SERVERS_FILE=""
@@ -280,6 +286,8 @@ while [ $# -gt 0 ]; do
     --add-desk-user) ADD_DESK_USERS+=("$2"); shift 2 ;;
     --ledger-key) LEDGER_KEY="$2"; shift 2 ;;
     --tpm-handle) TPM_HANDLE="$2"; shift 2 ;;
+    --attest-key) ATTEST_KEY="$2"; shift 2 ;;
+    --attest-handle) ATTEST_HANDLE="$2"; shift 2 ;;
     --witness-url) WITNESS_URL="$2"; shift 2 ;;
     --witness-pubkey) WITNESS_PUB="$2"; shift 2 ;;
     --microvm) MICROVM="$2"; shift 2 ;;
@@ -392,7 +400,7 @@ case "$WANT_MODE:$MODE" in
 esac
 if [ "${#ADD_DESK_USERS[@]}" -gt 0 ]; then
   # shellcheck disable=SC2031 # installer_keys sets these only in its own subshell
-  if [ -n "$WANT_MODE" ] || [ "${#GIVEN_DESK_USERS[@]}" -gt 0 ] || [ -n "${LEDGER_KEY}${WITNESS_URL}${WITNESS_PUB}${MICROVM}${HELPER}${DC_TOOLS}${NO_DC}${PROMOTE}${TPM_HANDLE}${GW_PORT}${DC_API_PORT}${PROFILE}${APP_ID}${APP_INSTALL}${APP_KEY}${CATALOG}${CRED_PORT}${SERVERS_FILE}${HARNESS}" ] \
+  if [ -n "$WANT_MODE" ] || [ "${#GIVEN_DESK_USERS[@]}" -gt 0 ] || [ -n "${LEDGER_KEY}${ATTEST_KEY}${ATTEST_HANDLE}${WITNESS_URL}${WITNESS_PUB}${MICROVM}${HELPER}${DC_TOOLS}${NO_DC}${PROMOTE}${TPM_HANDLE}${GW_PORT}${DC_API_PORT}${PROFILE}${APP_ID}${APP_INSTALL}${APP_KEY}${CATALOG}${CRED_PORT}${SERVERS_FILE}${HARNESS}" ] \
     || [ "${#APPROVERS[@]}" -gt 0 ] || [ "${#EXTRA_ENV[@]}" -gt 0 ] || [ "${#UNSET[@]}" -gt 0 ]; then
     die "--add-desk-user only adds a desk user to the installed gateway (it may be repeated, with --dry-run). It is not an install or an upgrade"
   fi
@@ -402,7 +410,7 @@ fi
 # The plan says where each value came from: a flag, the install, or the default.
 declare -A FROM=()
 given(){ local v; for v in "$@"; do [ -z "${!v}" ] || FROM[$v]=flag; done; }
-given LEDGER_KEY WITNESS_URL WITNESS_PUB TPM_HANDLE GW_PORT DC_API_PORT PROFILE NO_DC HARNESS DESK_SECRETS SELF_APPROVE
+given LEDGER_KEY ATTEST_KEY ATTEST_HANDLE WITNESS_URL WITNESS_PUB TPM_HANDLE GW_PORT DC_API_PORT PROFILE NO_DC HARNESS DESK_SECRETS SELF_APPROVE
 [ "${#APPROVERS[@]}" -eq 0 ] || FROM[APPROVERS]=flag
 installed(){ # VAR VALUE: VALUE for a flag the upgrade was not given
   [ -z "${!1}" ] && [ -n "$2" ] || return 0
@@ -417,6 +425,8 @@ keep_profile(){ # PATH: the installed gateway.env, for an upgrade without --prof
 }
 if [ "$MODE" = upgrade ]; then
   [ ! -s "$ETC/ledger-key.auth" ] || installed LEDGER_KEY "$ETC"
+  [ ! -s "$ETC/attest-ak.pub" ] || installed ATTEST_KEY "$ETC"
+  installed ATTEST_HANDLE "$(env_last "$OLD_BROKER" GAS_ATTEST_AK_HANDLE)"
   installed WITNESS_URL "$(env_last "$OLD_BROKER" LEDGER_WITNESS_URL)"
   [ ! -s "$ETC/witness-key.pub.pem" ] || installed WITNESS_PUB "$ETC/witness-key.pub.pem"
   installed TPM_HANDLE "$(env_last "$OLD_BROKER" LEDGER_TPM_HANDLE)"
@@ -459,7 +469,7 @@ pick_self_approve(){ # --self-approve or the installed one, else catalog on a fr
   [ -z "$SELF_APPROVE" ] || return 0
   if [ "$MODE" = fresh ] && [ "$PROFILE" = dev ] && [ "${#APPROVERS[@]}" -gt 0 ]; then SELF_APPROVE=catalog; else SELF_APPROVE=off; fi
 }
-: "${TPM_HANDLE:=0x81010021}" "${GW_PORT:=13400}" "${DC_API_PORT:=18970}" "${NO_DC:=0}" "${DESK_SECRETS:=off}"
+: "${TPM_HANDLE:=0x81010021}" "${ATTEST_HANDLE:=0x81010022}" "${GW_PORT:=13400}" "${DC_API_PORT:=18970}" "${NO_DC:=0}" "${DESK_SECRETS:=off}"
 case "$DESK_SECRETS" in on) DESK=1 ;; off) DESK=0 ;; *) die "--desk-secrets is on or off" ;; esac
 
 # --- the settings: what gateway.env kept, then this run's --env ---
@@ -509,6 +519,7 @@ while IFS= read -r kv; do
     case "$k" in
       GAS_EXPERIMENTAL_AXIS_MODE) DROPPED+=("$k (experiment only)") ;;
       GAS_PROFILE) DROPPED+=("$k (only --profile sets it)") ;;
+      GAS_ATTEST|GAS_ATTEST_*) DROPPED+=("$k (only --attest-key and --attest-handle set it)") ;;
       *) DROPPED+=("$k (only --harness sets it)") ;;
     esac
     continue
@@ -604,6 +615,11 @@ command -v cc >/dev/null || die "no C compiler (cc): it builds gas-peercred, whi
 [ -n "$LEDGER_KEY" ] || die "--ledger-key <dir with ledger-key.auth and ledger-key.pub.pem> is required"
 for f in ledger-key.auth ledger-key.pub.pem; do
   [ -s "$LEDGER_KEY/$f" ] || die "no $LEDGER_KEY/$f (install_ledger_key.sh)"
+done
+# The broker runs production, which refuses to start without it (broker/attestation.js).
+[ -n "$ATTEST_KEY" ] || die "--attest-key <dir with attest-ak.pub and attest-ek.pub> is required (sudo bash $HALO_DIR/install_attestation_key.sh gas-broker)"
+for f in attest-ak.pub attest-ek.pub; do
+  [ -s "$ATTEST_KEY/$f" ] || die "no $ATTEST_KEY/$f (install_attestation_key.sh)"
 done
 [ -n "$WITNESS_URL" ] || die "--witness-url is required"
 [ -s "$WITNESS_PUB" ] || die "--witness-pubkey <the witness's public key file> is required"
@@ -883,6 +899,7 @@ for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     GAS_EXPERIMENTAL_AXIS_MODE) die "--env cannot set GAS_EXPERIMENTAL_AXIS_MODE on an installed desk" ;;
     GAS_PROFILE) chooser="--profile production|dev" ;;
     GAS_AUTHORITY_*) chooser="--authority-manifest and --authority-anchors" ;;
+    GAS_ATTEST|GAS_ATTEST_*) chooser="--attest-key and --attest-handle" ;;
     *) chooser="--harness vm|host and --harness-argv" ;;
   esac
   reserved_env "$kv" &&     die "--env cannot set ${kv%%=*}; use $chooser"
@@ -971,6 +988,7 @@ else
 fi
 plan "desk users" "${DESK_USERS[*]} $(src DESK_USER)"
 plan "ledger key" "$LEDGER_KEY $(src LEDGER_KEY), TPM handle $TPM_HANDLE $(src TPM_HANDLE)"
+plan "attestation key" "$ATTEST_KEY $(src ATTEST_KEY), TPM handle $ATTEST_HANDLE $(src ATTEST_HANDLE), measured into PCR 15"
 plan "witness" "$WITNESS_URL $(src WITNESS_URL), key $WITNESS_PUB $(src WITNESS_PUB)"
 plan "profile" "$PROFILE $(src PROFILE)"
 if [ -n "$SELECTOR_UID" ]; then
@@ -1206,6 +1224,13 @@ else
   fi
 fi
 [ "$(realpath "$WITNESS_PUB")" = "$ETC/witness-key.pub.pem" ] || install -m 0644 "$WITNESS_PUB" "$ETC/witness-key.pub.pem"
+if [ "$(realpath "$ATTEST_KEY")" != "$ETC" ]; then
+  for f in attest-ak.pub attest-ek.pub attest-ek.crt; do
+    if [ -s "$ATTEST_KEY/$f" ]; then install -o root -g root -m 0644 "$ATTEST_KEY/$f" "$ETC/$f"; else rm -f "$ETC/$f"; fi
+  done
+fi
+chown root:root "$ETC/attest-ak.pub" "$ETC/attest-ek.pub"
+chmod 0644 "$ETC/attest-ak.pub" "$ETC/attest-ek.pub"
 # Root's alone, in folders only root can change: production refuses anchors
 # anyone else could have written (shared/authority_manifest.js).
 install -d -o root -g root -m 0755 "$ETC/authority" "$ETC/trust"

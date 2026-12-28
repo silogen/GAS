@@ -38,7 +38,10 @@
 // As the ledger's only writer it also runs the ledger's checks
 // (shared/ledger_checkpoint.js startLedgerChecks): STATE against the
 // authority log at start, and the signed checkpoints and their witness
-// (LEDGER_* in this process's env). It serves once those checks pass.
+// (LEDGER_* in this process's env). Before its first checkpoint it measures
+// the code, catalog and policies it runs under into a TPM PCR, and quotes
+// them with each checkpoint (broker/attestation.js, GAS_ATTEST_*). It serves
+// once those checks pass.
 
 import net from "node:net";
 import { randomBytes } from "node:crypto";
@@ -72,6 +75,7 @@ import {
   redeemService,
 } from "./checks.js";
 import { approvalRecordFromWire, checkTurnApproval, childApproved } from "./approvals.js";
+import { measureStart } from "./attestation.js";
 import { identityFromWire, identityPatch } from "./identity_wire.js";
 import { APPROVER_OPS, BROKER_EVENTS, GATEWAY_OPS, HELPER_OPS, PROXY_OPS, readLines, send } from "./protocol.js";
 
@@ -184,6 +188,7 @@ export async function startBroker({
   env = process.env,
   receiptTtlS = DEFAULT_RECEIPT_TTL_S,
   log = () => {},
+  tpmTools = null,
 } = {}) {
   if (!dbPath) throw new Error("broker: no ledger path");
   if (!gatewaySocket) throw new Error("broker: no gateway socket");
@@ -203,6 +208,7 @@ export async function startBroker({
       log: (m) => log(`ledger: ${m}`),
       emit: (event, fields) => sink.emit({ event, time: Date.now() / 1000, ...fields }),
       production,
+      begin: false,
     });
     // In production a rollback, fork or rewrite found at start is fatal.
     await ledger.ready.catch((e) => {
@@ -222,6 +228,8 @@ export async function startBroker({
     sink.policyVersions = policyTracker(env, { since: sink.latestEvent("axis.policy.changed")?.versions ?? {} });
     sink.rulesAgreement = production ? "refuse" : "record";
     writers.sweepAuthority(sink, env);
+    await measureStart({ sink, env, dbPath, checkpointer: ledger?.checkpointer, production, log, tools: tpmTools });
+    await ledger?.checkpointer?.begin();
   } catch (e) {
     await ledger?.checkpointer?.halt();
     await sink.close();

@@ -45,9 +45,18 @@ jobs:
 
       - run: npm ci
         working-directory: stack
+      # A software TPM for broker/attestation_swtpm.test.js: attested
+      # checkpoints with the real tpm2-tools. GAS_REQUIRE_SWTPM makes its
+      # absence a failure rather than a skip.
+      - name: Install swtpm and tpm2-tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends swtpm swtpm-tools tpm2-tools libtss2-tcti-swtpm0t64 xxd >/dev/null
       - name: Gateway tests
         run: npm test
         working-directory: stack
+        env:
+          GAS_REQUIRE_SWTPM: "1"
 
       # The session-sandbox client has no dependencies of its own.
       - name: Session-sandbox client tests

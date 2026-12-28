@@ -17,7 +17,7 @@ import { approvalRecordFromWire, checkTurnApproval } from "./approvals.js";
 import { RemoteLedger, brokerApprovalRecorderFromEnv, verifyBrokerSocket } from "./client.js";
 import { identityToWire } from "./identity_wire.js";
 import { startBroker as startBrokerHere } from "./server.js";
-import { startBrokerProcess } from "./test_support.js";
+import { fakeTpm, startBrokerProcess } from "./test_support.js";
 import { writeSoftwareKey } from "../shared/ledger_signer.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
 import {
@@ -1035,22 +1035,24 @@ test("in production the broker refuses to start without TPM-signed checkpoints a
   assert.equal(existsSync(join(dir, "audit.db")), false, "refused before the ledger is opened");
 });
 
-test("in production the broker opens no socket while the witness cannot vouch for its ledger", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "broker-witness-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+/** A production broker on a fake TPM whose witness is a closed port. */
+async function productionBroker(dir) {
   const { publicKeyPem } = writeSoftwareKey(join(dir, "desk.key"));
   writeFileSync(join(dir, "ledger-key.pub.pem"), publicKeyPem);
   writeFileSync(join(dir, "ledger-key.auth"), "unused: nothing is signed before the witness answers");
   writeFileSync(join(dir, "witness-key.pub.pem"), publicKeyPem);
+  const tpm = fakeTpm();
+  writeFileSync(join(dir, "attest-ak.pub"), tpm.akPublic);
   const closed = net.createServer();
   await new Promise((r) => closed.listen(0, "127.0.0.1", r));
   const { port } = closed.address();
   await new Promise((r) => closed.close(r));
   const sockets = { gatewaySocket: join(dir, "gateway.sock"), helperSocket: join(dir, "helper.sock"), proxySocket: join(dir, "proxy.sock") };
-  await assert.rejects(
+  const start = (extraEnv = {}) =>
     startBrokerHere({
       dbPath: join(dir, "audit.db"),
       ...sockets,
+      tpmTools: tpm,
       env: {
         GAS_PROFILE: "production",
         LEDGER_SIGNER: "tpm",
@@ -1058,11 +1060,66 @@ test("in production the broker opens no socket while the witness cannot vouch fo
         LEDGER_TPM_PUBKEY_FILE: join(dir, "ledger-key.pub.pem"),
         LEDGER_WITNESS_URL: `http://127.0.0.1:${port}`,
         LEDGER_WITNESS_PUBKEY_FILE: join(dir, "witness-key.pub.pem"),
+        GAS_ATTEST: "tpm",
+        GAS_ATTEST_AK_PUB_FILE: join(dir, "attest-ak.pub"),
+        ...extraEnv,
       },
-    }),
-    /broker: ledger integrity: witness unreachable/,
-  );
+    });
+  return { tpm, sockets, start };
+}
+
+test("in production the broker opens no socket while the witness cannot vouch for its ledger", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "broker-witness-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { tpm, sockets, start } = await productionBroker(dir);
+  await assert.rejects(start(), /broker: ledger integrity: witness unreachable/);
   for (const path of Object.values(sockets)) assert.equal(existsSync(path), false, path);
+  assert.equal(await tpm.pcrRead(15), "00".repeat(32), "nothing is measured for a ledger that failed its check");
+});
+
+test("in production the broker refuses to start without an attestation key, before it opens the ledger", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "broker-attest-prod-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { sockets, start } = await productionBroker(dir);
+  await assert.rejects(start({ GAS_ATTEST: "off" }), /production refused: .*GAS_ATTEST must be tpm; got off/);
+  await assert.rejects(start({ GAS_ATTEST_AK_PUB_FILE: join(dir, "missing.pub") }), /production refused: .*GAS_ATTEST_AK_PUB_FILE missing/);
+  for (const path of Object.values(sockets)) assert.equal(existsSync(path), false, path);
+  assert.equal(existsSync(join(dir, "audit.db")), false, "refused before the ledger is opened");
+});
+
+test("the broker measures itself into the TPM before its first checkpoint, and says so when it cannot", { skip: process.platform === "win32" }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "broker-attest-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const keyFile = join(dir, "desk.key");
+  writeSoftwareKey(keyFile);
+  const tpm = fakeTpm();
+  writeFileSync(join(dir, "attest-ak.pub"), tpm.akPublic);
+  const env = { LEDGER_SIGNER: "software", LEDGER_SIGNING_KEY_FILE: keyFile, GAS_ATTEST: "tpm", GAS_ATTEST_AK_PUB_FILE: join(dir, "attest-ak.pub") };
+  const once = async () => {
+    const broker = await startBrokerHere({ dbPath: join(dir, "audit.db"), gatewaySocket: join(dir, "gateway.sock"), env, tpmTools: tpm });
+    const health = broker.checkpointer.health();
+    await broker.close();
+    return health;
+  };
+  assert.equal((await once()).attested, true);
+  tpm.missing = true;
+  assert.equal((await once()).attested, false);
+  tpm.missing = false;
+  assert.equal((await once()).attested, true);
+  const db = new Database(join(dir, "audit.db"), { readonly: true });
+  const rows = db
+    .prepare("SELECT event, data FROM events WHERE event LIKE 'broker.attestation.%' ORDER BY rowid")
+    .all()
+    .map((r) => ({ event: r.event, ...JSON.parse(r.data) }));
+  db.close();
+  assert.deepEqual(rows.map((r) => [r.event, r.gen ?? null]), [
+    ["broker.attestation.measured", 1],
+    ["broker.attestation.unattested", null],
+    ["broker.attestation.measured", 2],
+  ]);
+  assert.match(rows[1].reason, /attestation failed: .*not loaded/);
+  assert.equal(rows[2].pcr_value, await tpm.pcrRead(15), "the second start extends the same PCR, replayed from its event log");
+  assert.deepEqual(Object.keys(rows[0].components), ["code", "catalog", "axis_policy", "lease_limits"]);
 });
 
 test("the broker checkpoints the ledger it writes, from start to stop", { skip: process.platform === "win32" }, async (t) => {

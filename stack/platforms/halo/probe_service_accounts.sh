@@ -100,6 +100,8 @@ ledger_dir="$(stat -c '%U %a' /var/lib/gas-broker 2>/dev/null)"
 [ "$ledger_dir" = "gas-broker 700" ] && ok "the ledger's directory is gas-broker's alone (0700)" || bad "the ledger's directory is ${ledger_dir:-missing}"
 key="$(stat -c '%U %a' /etc/gas/ledger-key.auth 2>/dev/null)"
 [ "$key" = "gas-broker 600" ] && ok "the ledger key's auth file is gas-broker's alone (0600)" || bad "the ledger key's auth file is ${key:-missing}"
+ak="$(stat -c '%U %a' /etc/gas/attest-ak.pub 2>/dev/null)"
+[ "$ak" = "root 644" ] && ok "the attestation key's public part is root's (0644)" || bad "the attestation key's public part is ${ak:-missing} (install_attestation_key.sh, --attest-key)"
 for pair in gateway:gas-broker-gateway helper:gas-broker-helper proxy:gas-broker-proxy approver:gas-broker-approver; do
   s="${pair%%:*}" g="${pair#*:}"
   got="$(stat -c '%U %G %a' "/run/gas-broker/$s.sock" 2>/dev/null)"

@@ -315,6 +315,7 @@ function configPaths(env) {
   if (String(env.AXIS_CATALOG || "").trim()) add("AXIS_CATALOG pin", catalogPin(env.AXIS_CATALOG));
   add("LEDGER_TPM_PUBKEY_FILE", env.LEDGER_TPM_PUBKEY_FILE);
   add("LEDGER_WITNESS_PUBKEY_FILE", env.LEDGER_WITNESS_PUBKEY_FILE);
+  add("GAS_ATTEST_AK_PUB_FILE", env.GAS_ATTEST_AK_PUB_FILE);
   return out;
 }
 

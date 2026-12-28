@@ -430,7 +430,7 @@ from the repository's root, with all six:
 
 ```bash
 sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh \
-  --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+  --desk-user "$USER" --ledger-key <dir> --attest-key <dir> --witness-url <url> --witness-pubkey <file> \
   --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
   --env AXIS_SELECTOR_MODEL=<the selector model> \
   --github-app-id <id> --github-app-installation <id> --github-app-key <pem> \

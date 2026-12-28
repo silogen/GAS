@@ -166,6 +166,10 @@ function ledgerReasons(env) {
   }
   if (!/^https?:\/\/.+/.test(String(env.LEDGER_WITNESS_URL || "").trim())) reasons.push("LEDGER_WITNESS_URL unset");
   if (!existsSync(String(env.LEDGER_WITNESS_PUBKEY_FILE || ""))) reasons.push("LEDGER_WITNESS_PUBKEY_FILE missing");
+  // What the witness cosigns is attested: measured into a PCR and quoted with each checkpoint (broker/attestation.js).
+  const attest = String(env.GAS_ATTEST || "").trim();
+  if (attest !== "tpm") reasons.push(`GAS_ATTEST must be tpm; got ${attest || "unset"}`);
+  else if (!existsSync(String(env.GAS_ATTEST_AK_PUB_FILE || ""))) reasons.push("GAS_ATTEST_AK_PUB_FILE missing (install_attestation_key.sh)");
   return reasons;
 }
 

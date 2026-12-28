@@ -11,6 +11,12 @@
 //   ledger_checkpoint.mjs status      local checkpoints, what the witness acknowledged, STATE vs log
 //   ledger_checkpoint.mjs verify      recompute every log from its rows and compare with the last
 //                                     local checkpoint and the witness's latest; exit 1 on any difference
+//                                     [--require-attested]: and on any checkpoint witnessed but not attested
+//
+// verify also reports, for every local checkpoint, what the witness's
+// cosignature says: attested (to which AK, start and measurements),
+// witnessed but not attested (and why), or not witnessed. A cosignature that
+// does not verify under LEDGER_WITNESS_PUBKEY_FILE is a difference.
 //
 // --db, BROKER_AUDIT_DB or AUDIT_DB is the ledger; LEDGER_WITNESS_URL (or --witness) the witness.
 //
@@ -25,12 +31,12 @@ import { parseArgs } from "node:util";
 import Database from "better-sqlite3";
 
 import { AuthorityFold } from "../shared/authority_log.js";
-import { WitnessClient, auditLedger, checkpointHash, cosignatureOk, ensureLedgerId } from "../shared/ledger_checkpoint.js";
+import { WitnessClient, attestationReport, auditLedger, checkpointHash, cosignatureOk, ensureLedgerId } from "../shared/ledger_checkpoint.js";
 import { signerFromEnv, verifySignature } from "../shared/ledger_signer.js";
 
 const { values: opts, positionals } = parseArgs({
   allowPositionals: true,
-  options: { db: { type: "string" }, witness: { type: "string" } },
+  options: { db: { type: "string" }, witness: { type: "string" }, "require-attested": { type: "boolean" } },
 });
 const dbPath = opts.db || process.env.BROKER_AUDIT_DB || process.env.AUDIT_DB || "./audit.db";
 const witnessUrl = opts.witness || process.env.LEDGER_WITNESS_URL || "";
@@ -159,6 +165,16 @@ async function main() {
           out.witness = w;
           if (w.error) problems.push(`witness: ${w.error}`);
         }
+        const pinnedKey = process.env.LEDGER_WITNESS_PUBKEY_FILE ? readFileSync(process.env.LEDGER_WITNESS_PUBKEY_FILE, "utf8") : null;
+        out.attestation = attestationReport(db.prepare("SELECT seq, body_hash, witness FROM ledger_checkpoints ORDER BY seq").all(), {
+          ledgerId,
+          witnessPublicKeyPem: pinnedKey,
+        });
+        for (const run of out.attestation.runs) {
+          const span = run.from === run.to ? `checkpoint ${run.from}` : `checkpoints ${run.from}-${run.to}`;
+          if (run.verdict === "cosignature_invalid") problems.push(`${span}: the kept cosignature does not verify under the pinned witness key`);
+          if (run.verdict === "witnessed_not_attested" && opts["require-attested"]) problems.push(`${span}: witnessed but not attested (${run.reason})`);
+        }
         out.ok = problems.length === 0;
         out.problems = problems;
         say(out);
@@ -168,7 +184,7 @@ async function main() {
       return problems.length ? 1 : 0;
     }
     default:
-      process.stderr.write("usage: ledger_checkpoint.mjs id|pubkey|selftest|status|verify [--db AUDIT_DB] [--witness URL]\n");
+      process.stderr.write("usage: ledger_checkpoint.mjs id|pubkey|selftest|status|verify [--db AUDIT_DB] [--witness URL] [--require-attested]\n");
       return 64;
   }
 }

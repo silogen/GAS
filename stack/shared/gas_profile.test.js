@@ -169,6 +169,8 @@ const LEDGER = {
   LEDGER_TPM_PUBKEY_FILE: fileURLToPath(import.meta.url),
   LEDGER_WITNESS_URL: "https://witness.example:13470",
   LEDGER_WITNESS_PUBKEY_FILE: fileURLToPath(import.meta.url),
+  GAS_ATTEST: "tpm",
+  GAS_ATTEST_AK_PUB_FILE: fileURLToPath(import.meta.url),
 };
 
 test("the broker needs TPM-signed checkpoints and a witness in production; the gateway, which never opens the ledger, does not", () => {
@@ -185,6 +187,11 @@ test("the broker needs TPM-signed checkpoints and a witness in production; the g
   assert.ok(off.reasons.includes("LEDGER_CHECKPOINTS=off"));
   const unpinned = brokerProductionGuard({ ...base, ...LEDGER, LEDGER_WITNESS_PUBKEY_FILE: "" });
   assert.deepEqual(unpinned.reasons, ["LEDGER_WITNESS_PUBKEY_FILE missing"]);
+  assert.ok(none.reasons.includes("GAS_ATTEST must be tpm; got unset"));
+  assert.deepEqual(brokerProductionGuard({ ...base, ...LEDGER, GAS_ATTEST: "off" }).reasons, ["GAS_ATTEST must be tpm; got off"]);
+  assert.deepEqual(brokerProductionGuard({ ...base, ...LEDGER, GAS_ATTEST_AK_PUB_FILE: "/nonexistent/ak.pub" }).reasons, [
+    "GAS_ATTEST_AK_PUB_FILE missing (install_attestation_key.sh)",
+  ]);
   assert.equal(brokerProductionGuard({ ...base, ...LEDGER }).ok, true);
   const user = brokerProductionGuard({ ...base, ...LEDGER, GAS_LAYOUT: "user" });
   assert.ok(user.reasons.includes("GAS_LAYOUT=user (production runs the installed services)"));
