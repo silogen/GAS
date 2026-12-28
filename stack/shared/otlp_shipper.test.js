@@ -776,6 +776,69 @@ test("a turn nothing closed ends where the session's next turn begins, or where 
   }
 });
 
+test("the turn's root names its agent, the harness of its session; a subagent's turns are in the delegating turn's trace, under the delegate call that started it", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  const SUB = "sess-sub";
+  const subIdentity = { ...identity, session: SUB };
+  const [P, Q] = ["1", "2"].map((d) => d.repeat(32));
+  const [RP, RQ] = ["3", "4"].map((d) => d.repeat(16));
+  const DELEGATE = "5".repeat(16);
+  const harness = { client: "claude-code", client_version: "2.1.121", release: { status: "pinned", harness: "claude-code", version: "2.1.121" } };
+  const chat = (who, trace, root, time, s, asked = []) => ({ event: "llm.request", time, identity: who, trace_id: trace, span_id: s, parent_span_id: root, harness,
+    attributes: { "gen_ai.provider.name": "anthropic" }, request: { seq: 0, model: "m" }, decision: "allow", result: { status: 200, tool_use_ids: asked } });
+  const rows = [
+    { event: "llm.turn_classified", time: 100, identity, trace_id: P, span_id: "a".repeat(16), parent_span_id: RP, turn: 0, envelope: "ExecuteLocal" },
+    chat(identity, P, RP, 101, "b".repeat(16), ["toolu_d1"]),
+    { event: "axis.subagent.start", time: 102, identity, trace_id: P, span_id: DELEGATE, parent_span_id: "b".repeat(16), lease_id: "L1",
+      subagent: { session: SUB, lease_id: "L2", parent_lease_id: "L1", tool_use_id: "toolu_d1", depth: 1, root_session: S } },
+    { event: "axis.session_start", time: 102.1, identity: subIdentity, trace_id: "6".repeat(32), span_id: "7".repeat(16), parent_span_id: null,
+      links: [{ trace_id: P, span_id: DELEGATE, attributes: { "gas.link.type": "delegated_by" } }] },
+    { event: "llm.turn_classified", time: 102.2, identity: subIdentity, trace_id: Q, span_id: "8".repeat(16), parent_span_id: RQ, turn: 0, envelope: "ExecuteLocal" },
+    chat(subIdentity, Q, RQ, 102.5, "9".repeat(16), ["toolu_s1"]),
+    { event: "axis.toolcall", time: 103, identity: subIdentity, trace_id: Q, span_id: "c".repeat(16), parent_span_id: "9".repeat(16), lease_id: "L2",
+      attributes: { "tool.name": "run" }, command: { seq: 0, argv_redacted: ["pytest"] }, decision: "allow", outcome: "ok",
+      harness: { tool_use_id: "toolu_s1" }, result: { exit: 0, duration_ms: 200 } },
+    chat(subIdentity, Q, RQ, 104, "d".repeat(16)),
+    chat(identity, P, RP, 105, "e".repeat(16)),
+  ].map((e) => ({ event_id: eid(), ...e }));
+  try {
+    commit(dbPath, rows);
+    await shipOtlp({ dbPath, otlp, spans: "all" });
+    const spans = rx.spans();
+    const roots = spans.filter((s) => s.attributes["gen_ai.operation.name"] === "invoke_agent");
+    const [parent, sub] = [RP, RQ].map((id) => roots.find((s) => s.spanId === id));
+    assert.deepEqual([parent.name, parent.attributes["gen_ai.agent.name"], parent.attributes["gen_ai.agent.id"], parent.attributes["gen_ai.agent.version"]],
+      ["invoke_agent claude-code", "claude-code", S, "2.1.121"], "named for the harness its model calls came from");
+    assert.deepEqual([parent.traceId, parent.parentSpanId], [P, null]);
+    assert.deepEqual([sub.name, sub.attributes["gen_ai.agent.name"], sub.attributes["gen_ai.agent.id"], sub.attributes["gas.session"]],
+      ["invoke_agent claude-code subagent", "claude-code subagent", SUB, SUB]);
+    assert.deepEqual([sub.traceId, sub.parentSpanId], [P, DELEGATE], "the subagent's turn under the delegate call, in the delegating turn's trace");
+    assert.deepEqual([sub.attributes["gas.trace.written"], sub.attributes["gas.agent.parent_session"], sub.attributes["gas.agent.depth"]], [Q, S, 1]);
+    const delegate = spans.find((s) => s.spanId === DELEGATE);
+    assert.deepEqual([delegate.name, delegate.traceId, delegate.parentSpanId], ["execute_tool delegate", P, RP]);
+    assert.equal(delegate.attributes["gen_ai.agent.name"], "claude-code", "the delegate call is the parent's");
+
+    const subs = spans.filter((s) => s.attributes["gas.session"] === SUB);
+    assert.ok(subs.length >= 5, subs.map((s) => s.name).join(", "));
+    assert.deepEqual([...new Set(subs.map((s) => s.traceId))], [P], "every span of the subagent is in the one trace");
+    assert.deepEqual([...new Set(subs.map((s) => s.attributes["gen_ai.conversation.id"]))], [S], "in the delegating session's conversation");
+    assert.deepEqual([...new Set(subs.map((s) => s.resource["splunk_ao.session.id"]))], [S]);
+    assert.deepEqual(spans.filter((s) => s.traceId === P && s.parentSpanId === null).map((s) => s.spanId), [RP], "the trace has one span with no parent");
+    const start = subs.find((s) => s.name === "axis.session_start");
+    assert.equal(start.parentSpanId, DELEGATE, "its session's own rows under the call too");
+    assert.deepEqual(start.links.map((l) => [l.traceId, l.spanId]), [[P, DELEGATE]]);
+    const ran = subs.find((s) => s.name === "execute_tool run");
+    assert.deepEqual([ran.parentSpanId, ran.attributes["gen_ai.agent.name"], ran.links.map((l) => l.traceId)], [RQ, "claude-code subagent", [P]],
+      "a subagent's call under its own turn, its caused_by link moved with it");
+    const chats = new Set(spans.filter((s) => s.name.startsWith("chat")).map((s) => s.spanId));
+    assert.ok(!spans.some((s) => chats.has(s.parentSpanId)), "no span is under a model call");
+    assert.equal(spans.find((s) => s.name === "axis.session_start" && s.attributes["gas.session"] === SUB).attributes["gen_ai.agent.name"], undefined,
+      "a workflow span gets no agent name, which would make it an agent");
+  } finally {
+    await cleanup();
+  }
+});
+
 test("ship_otlp.mjs exits 0 when caught up, 1 while rows wait, 2 on a setting it cannot use; the key is read from a file", async () => {
   const { dir, rx, dbPath, cleanup } = await fixture();
   const keyFile = join(dir, "ao.key");

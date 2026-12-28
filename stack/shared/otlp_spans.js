@@ -35,6 +35,10 @@
 //   any other row        a workflow span named after its event, at its time,
 //                        its input and output naming the row
 //
+// The shipper then names each span's agent (asAgent): the turn's root is
+// `invoke_agent <harness>`, and a subagent's spans go under the delegate call
+// that started it, in that call's trace.
+//
 // Splunk Agent Observability names the span types it takes (agent, LLM, tool,
 // retriever, workflow) and what each must hold. `genai` spans are the first
 // three and the control spans; the other rows (results, turn ends, sessions)
@@ -861,6 +865,57 @@ function promptCheckSpans(row, ctx) {
   const shape = engineShape({ name: c.producer ?? "defenseclaw", ...c }, "prompt", why ? "unavailable" : "reconstructed", why, checkedPrompt(e));
   shape.attributes["gas.policy.class"] = c.class ?? null;
   return [childOf(base, "prompt", base.span.parentSpanId ?? base.span.spanId, start, end, shape)];
+}
+
+// The spans an agent's name and id go on. A span with no operation of these
+// and an agent name is typed an agent by Splunk Agent Observability, so
+// workflow and control spans do not get them.
+const AGENT_OPERATIONS = new Set(["invoke_agent", "chat", "execute_tool"]);
+
+/**
+ * A span as the agent whose session it is. The turn's root is
+ * `invoke_agent <name>`, and it, its model calls and its tool calls carry
+ * gen_ai.agent.name and gen_ai.agent.id (the session), which Splunk Agent
+ * Observability lists agents by. A subagent's spans go into the trace of the
+ * turn that delegated it, whatever has no parent there under the
+ * `execute_tool delegate` span that started it, so one trace holds the agent
+ * and what it delegated: the receiver nests by parent, and does not draw the
+ * `delegated_by` link. They keep their session in `gas.session` and the trace
+ * the ledger gave them in `gas.trace.written`, and are in the delegating
+ * session's conversation.
+ *
+ * @param {{ genai: boolean, resource: object, span: object }} converted
+ * @param {{ agentOf?: (session: string) => { name: string|null, id: string, version: string|null,
+ *           depth: number, parentSession: string|null, conversation: string,
+ *           under: { traceId: string, spanId: string }|null }|null,
+ *           traceOf?: (traceId: string) => string }} ctx
+ *   `agentOf`: the agent of a session, null when not known; `under`, for a
+ *   subagent, the span that started it, in the trace it is sent in;
+ *   `traceOf`: the trace a ledger trace's spans are sent in
+ */
+export function asAgent(converted, { agentOf = () => null, traceOf = (t) => t } = {}) {
+  const session = converted.span.attributes["gas.session"];
+  const agent = typeof session === "string" && session ? agentOf(session) : null;
+  if (!agent) return converted;
+  const op = converted.span.attributes["gen_ai.operation.name"];
+  const span = { ...converted.span, attributes: { ...converted.span.attributes } };
+  if (AGENT_OPERATIONS.has(op)) {
+    span.attributes["gen_ai.agent.name"] = agent.name ?? null;
+    span.attributes["gen_ai.agent.id"] = agent.id;
+  }
+  if (op === "invoke_agent") {
+    if (agent.name) span.name = `invoke_agent ${agent.name}`;
+    span.attributes["gen_ai.agent.version"] = agent.version ?? null;
+  }
+  if (!agent.under) return { ...converted, span };
+  span.attributes["gas.trace.written"] ??= span.traceId;
+  span.attributes["gas.agent.parent_session"] = agent.parentSession;
+  span.attributes["gas.agent.depth"] = agent.depth;
+  span.attributes["gen_ai.conversation.id"] = agent.conversation;
+  span.traceId = agent.under.traceId;
+  span.parentSpanId ??= agent.under.spanId;
+  span.links = span.links.map((l) => ({ ...l, traceId: traceOf(l.traceId) }));
+  return { ...converted, resource: { ...converted.resource, "splunk_ao.session.id": agent.conversation }, span };
 }
 
 /** Spans grouped by resource, as encodeExportTraceRequest takes them. */

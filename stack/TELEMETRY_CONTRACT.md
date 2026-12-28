@@ -3448,6 +3448,26 @@ ledger, which stays the record.
   row's `parent_span_id`, where it is not that root, is kept as the span's
   first link, with `gas.link.type` `caused_by`. A trace with neither row (a
   session's own trace) keeps the parents as written.
+- **The agent, and what it delegated.** Splunk Agent Observability lists
+  agents by `gen_ai.agent.name` on `invoke_agent`, and asks for the span to
+  be named `invoke_agent <gen_ai.agent.name>`. The name is the harness of the
+  session's model calls (`harness.release.harness` of its first
+  `llm.request`, else `harness.client`), e.g. `claude-code`, and
+  `gen_ai.agent.id` is the session; the turn's root, its `chat` and its
+  `execute_tool` spans carry both, and the root `gen_ai.agent.version`. Other
+  spans do not: a span with no GenAI operation and an agent name is typed an
+  agent. A session whose harness is not named yet keeps `invoke_agent`. A
+  subagent (a session an `axis.subagent.start` row names in
+  `subagent.session`) is `<name> subagent`, and its spans are sent in the
+  trace of the turn that delegated it: the receiver nests spans by parent
+  and does not draw a link, so a `delegated_by` link alone would leave it a
+  trace of its own. What has no parent there (its turns' roots, its
+  session's rows) goes under the `execute_tool delegate` span that started
+  it, so the trace keeps one span with no parent. Its spans keep
+  `gas.session`, the trace the ledger gave them in `gas.trace.written`, and
+  name `gas.agent.parent_session` and `gas.agent.depth`; their links follow
+  their traces, and `gen_ai.conversation.id` and `splunk_ao.session.id` are
+  the delegating session's, so the whole work is one session.
 - **The calls a model call asked for.** `gen_ai.output.messages` of a model
   call names the calls in its `result.tool_use_ids`:
   `{"role":"assistant","content":"[withheld by GAS: …]","tool_calls":[{"id":"toolu_01","type":"function","function":{"name":"run","arguments":"[withheld by GAS: the arguments]"}}]}`,

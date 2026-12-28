@@ -32,7 +32,7 @@ import Database from "better-sqlite3";
 
 import { layersKey, readWatermark, writeWatermark } from "./ledger_shipper.js";
 import { decodeExportTraceResponse, encodeExportTraceRequest } from "./otlp_proto.js";
-import { answerOf, closesTurnKind, decisionSpansOfRow, groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf, turnRootOfRow } from "./otlp_spans.js";
+import { answerOf, asAgent, closesTurnKind, decisionSpansOfRow, groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf, turnRootOfRow } from "./otlp_spans.js";
 import { layerOf } from "./trace_layers.js";
 
 export function otlpWatermarkPath(dbPath) {
@@ -235,6 +235,57 @@ export async function shipOtlp({
       const row = callRow.get(...TOOL_EVENTS, toolUseId);
       return row ? (toolCallOf(JSON.parse(row.data))?.[0] ?? null) : null;
     });
+    const harnessOfSession = db.prepare(
+      `SELECT coalesce(json_extract(data, '$.harness.release.harness'), json_extract(data, '$.harness.client')) AS name,
+              coalesce(json_extract(data, '$.harness.release.version'), json_extract(data, '$.harness.client_version')) AS version
+        FROM events
+        WHERE json_extract(data, '$.event') = 'llm.request' AND json_extract(data, '$.identity.session') = ?
+          AND coalesce(json_extract(data, '$.harness.release.harness'), json_extract(data, '$.harness.client')) IS NOT NULL
+        ORDER BY id LIMIT 1`,
+    );
+    const startOfSubagent = db.prepare(
+      `SELECT data FROM events
+        WHERE json_extract(data, '$.event') = 'axis.subagent.start' AND json_extract(data, '$.subagent.session') = ?
+        ORDER BY id LIMIT 1`,
+    );
+    const sessionOfTrace = db.prepare(
+      `SELECT json_extract(data, '$.identity.session') AS session FROM events
+        WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.identity.session') IS NOT NULL
+        ORDER BY id LIMIT 1`,
+    );
+    // Remembered once its harness is named: before its first model call a
+    // session's name is not known yet, and is looked up again.
+    const agents = new Map();
+    const agentOf = (session, seen = new Set()) => {
+      if (agents.has(session)) return agents.get(session);
+      if (seen.has(session)) return null;
+      seen.add(session);
+      const harness = harnessOfSession.get(session);
+      const row = startOfSubagent.get(session);
+      const start = row ? JSON.parse(row.data) : null;
+      const parentSession = start?.identity?.session ?? null;
+      const parent = parentSession ? agentOf(parentSession, seen) : null;
+      const base = harness?.name ?? parent?.base ?? null;
+      const under = start && /^[0-9a-f]{32}$/.test(start.trace_id ?? "") && /^[0-9a-f]{16}$/.test(start.span_id ?? "")
+        ? { traceId: parent?.under?.traceId ?? start.trace_id, spanId: start.span_id }
+        : null;
+      const agent = {
+        base,
+        name: base && under ? `${base} subagent` : base,
+        id: session,
+        version: harness?.version ?? null,
+        depth: Number.isInteger(start?.subagent?.depth) ? start.subagent.depth : under ? (parent?.depth ?? 0) + 1 : 0,
+        parentSession: under ? parentSession : null,
+        conversation: under ? (parent?.conversation ?? start.subagent?.root_session ?? parentSession) : session,
+        under,
+      };
+      if (harness?.name) agents.set(session, agent);
+      return agent;
+    };
+    const traceOf = cached((traceId) => {
+      const session = sessionOfTrace.get(traceId)?.session;
+      return (session ? agentOf(session)?.under?.traceId : null) ?? traceId;
+    });
     const totals = { spans: 0, untraced: 0, withheld: 0, others: 0, rejected: 0 };
     const result = (error) => {
       const { withheld, others, ...rest } = totals;
@@ -256,7 +307,7 @@ export async function shipOtlp({
         const root = turnRootOfRow(r, { turnOpener, closesTurn, turnAnswer, openTurnBefore });
         if (root) converted.push(root);
       }
-      const outgoing = spanSet === "all" ? converted : converted.filter((c) => c.genai);
+      const outgoing = (spanSet === "all" ? converted : converted.filter((c) => c.genai)).map((c) => asAgent(c, { agentOf, traceOf }));
       if (outgoing.length) {
         const body = encodeExportTraceRequest(groupByResource(outgoing));
         const sent = await post({ url: otlp.url, headers: otlp.headers, body, fetchImpl, maxRetries, retryBaseMs, requestTimeoutMs });
