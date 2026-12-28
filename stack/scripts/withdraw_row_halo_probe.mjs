@@ -18,14 +18,22 @@
 // The verdict is read from the ledger alone (verifyLedger): the withdrawal,
 // who made it and why, and for each session each refusal naming it.
 //
-//   node scripts/withdraw_row_halo_probe.mjs [--keep]
+// A push ticket is asked of the credential proxy (its ticket socket, with the
+// broker's proxy socket as its checker), as the gateway asks it. With
+// HELPER_BIN and MICROVM_ARTIFACTS, each receipt is redeemed by a
+// sandbox-helper running the session's command in a Firecracker microVM;
+// without them, by asking the broker's helper socket as the helper would.
 //
-// AXIS_POLICY_DIR (default platforms/halo) and AXIS_CATALOG (default the
-// shipped catalog) go to the broker. --keep leaves the directory with the
-// ledger, the broker's and approver's logs and the approver's decisions.
+//   [HELPER_BIN=<release/sandbox-helper> MICROVM_ARTIFACTS=<dir>] node scripts/withdraw_row_halo_probe.mjs [--keep]
+//
+// AXIS_POLICY_DIR (default platforms/halo), AXIS_CATALOG (default the shipped
+// catalog), GAS_AUTHORITY_MANIFEST and GAS_AUTHORITY_ANCHORS go to the broker;
+// LEDGER_SIGNER, LEDGER_TPM_* and LEDGER_WITNESS_* too, for a ledger the
+// witness has enrolled (LEDGER_DB names it). --keep leaves the directory with
+// the ledger, the daemons' logs and the approver's decisions.
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
@@ -33,7 +41,7 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 
-import { RemoteLedger } from "../broker/client.js";
+import { RemoteLedger, brokerCheckerFromEnv } from "../broker/client.js";
 import { entitledPolicyDigests } from "../broker/checks.js";
 import { requestOnce } from "../broker/protocol.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
@@ -46,8 +54,12 @@ import {
   freezePublishExport,
   stagingAuthority,
 } from "../gateway/tool_plane/broker.js";
+import { createSessionSandbox } from "../isolation_sandbox/client/isolation_sandbox.js";
 import { defaultCatalogPath, loadCatalogFile } from "../shared/catalog.js";
-import { ENVELOPE } from "../shared/envelope_policy.js";
+import { issueTicketHttp, startCredentialProxy } from "../shared/credential_proxy.js";
+import { GITHUB_CREDENTIAL_HANDLE } from "../shared/effect_grant.js";
+import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
+import { digestFile } from "../shared/policy_digest.js";
 
 const here = (p) => fileURLToPath(new URL(p, import.meta.url));
 const BROKERD = here("../broker/brokerd.mjs");
@@ -64,15 +76,19 @@ const check = (ok, what, detail) => {
   return ok;
 };
 
-function startDaemon(name, script, env, ready, logPath) {
-  const child = spawn(process.execPath, [script], { env, stdio: ["ignore", "ignore", "pipe"] });
+const PASSED_ENV = /^(GAS_AUTHORITY_(MANIFEST|ANCHORS)|LEDGER_(SIGNER|TPM_[A-Z_]+|WITNESS_[A-Z_]+|SNAPSHOT_DIR))$/;
+const passedEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => PASSED_ENV.test(k)));
+
+function startDaemon(name, script, env, ready, logPath, args = []) {
+  const [cmd, argv] = script.endsWith(".mjs") ? [process.execPath, [script, ...args]] : [script, args];
+  const child = spawn(cmd, argv, { env, stdio: ["ignore", "ignore", "pipe"] });
   let log = "";
   child.stderr.on("data", (c) => {
     log += c;
     writeFileSync(logPath, log);
   });
   return new Promise((resolve, reject) => {
-    const deadline = Date.now() + 30_000;
+    const deadline = Date.now() + 120_000;
     const tick = setInterval(() => {
       if (ready.every((p) => existsSync(p))) {
         clearInterval(tick);
@@ -197,15 +213,84 @@ async function session(sink, sockets, user, catalog, policyEnv) {
   return { user, identity, root, writer, publisher, pub, policy, receipts: { now, later }, approver: decision.approver };
 }
 
-const redeem = (sockets, s, receipt) =>
-  requestOnce(sockets.helper, {
-    op: "receipt.redeem",
-    command_id: receipt.command_id,
-    session: s.identity.session,
-    lease_id: s.publisher.lease_id,
-    policy_sha256: s.policy,
-  });
-const push = (sockets, s) => requestOnce(sockets.proxy, { op: "ticket.check", purpose: "push", command_id: s.pub.command_id });
+/** {ok, error}: the helper's exec of the receipt's run, or without a helper, the broker's answer to its redeem. */
+async function redeem(sockets, s, receipt) {
+  if (!s.sandbox) {
+    return requestOnce(sockets.helper, {
+      op: "receipt.redeem",
+      command_id: receipt.command_id,
+      session: s.identity.session,
+      lease_id: s.publisher.lease_id,
+      policy_sha256: s.policy,
+    });
+  }
+  try {
+    const out = await s.sandbox.exec({
+      command: "echo withdraw-probe-ran",
+      leaseId: s.publisher.lease_id,
+      cwd: s.publisher.lease_id,
+      policy: s.policyText,
+      receipt: receipt.command_id,
+      timeoutMs: 20_000,
+    });
+    return out.code === 0 && /withdraw-probe-ran/.test(out.stdout) ? { ok: true } : { ok: false, error: `exit ${out.code}: ${out.stderr}` };
+  } catch (e) {
+    return { ok: false, error: e.message, kind: e.kind };
+  }
+}
+
+/** {ok, error}: the credential proxy's answer to a push ticket, on its ticket socket. */
+async function push(proxy, s) {
+  const out = await issueTicketHttp(proxy.ticketSock, proxy.handle, { purpose: "push", command_id: s.pub.command_id });
+  return { ok: out.ok, error: out.reason };
+}
+
+function kvmUsable() {
+  try {
+    accessSync("/dev/kvm", constants.R_OK | constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A sandbox-helper on Firecracker whose broker is ours, or null without HELPER_BIN. */
+async function startHelper(dir, sockets) {
+  const bin = String(process.env.HELPER_BIN || "").trim();
+  if (!bin) return null;
+  const artifacts = String(process.env.MICROVM_ARTIFACTS || "").trim();
+  if (!existsSync(bin) || !kvmUsable() || !["firecracker", "vmlinux", "rootfs.ext4"].every((f) => existsSync(join(artifacts, f)))) {
+    throw new Error("HELPER_BIN needs a built sandbox-helper, read/write /dev/kvm and MICROVM_ARTIFACTS with firecracker, vmlinux, rootfs.ext4");
+  }
+  const socket = join(dir, "helper.sock");
+  const state = join(dir, "state");
+  mkdirSync(state);
+  const config = join(dir, "helper.json");
+  writeFileSync(
+    config,
+    JSON.stringify({
+      control_socket: socket,
+      state_dir: join(dir, "helper-state"),
+      export_root: join(dir, "export"),
+      workspace_roots: [state],
+      require_enforcement: true,
+      broker: { socket: sockets.helper, uid: process.getuid() },
+      backend: {
+        kind: "firecracker",
+        firecracker_bin: join(artifacts, "firecracker"),
+        kernel: join(artifacts, "vmlinux"),
+        rootfs: join(artifacts, "rootfs.ext4"),
+        snapshot_template: true,
+        jail: { bwrap: process.env.BWRAP || "/usr/bin/bwrap" },
+      },
+    }),
+  );
+  const child = await startDaemon("sandbox-helper", bin, { PATH: process.env.PATH, HOME: process.env.HOME, RUST_LOG: "warn" }, [socket], join(dir, "helper.log"), [
+    "--config",
+    config,
+  ]);
+  return { child, socket, state };
+}
 const release = (sink, s) =>
   stagingAuthority(sink, {
     work: s.root,
@@ -281,9 +366,11 @@ async function main() {
   };
   const catalogPath = process.env.AXIS_CATALOG || defaultCatalogPath();
   const policyEnv = { AXIS_POLICY_DIR: process.env.AXIS_POLICY_DIR || here("../platforms/halo") };
-  const dbPath = join(dir, "audit.db");
+  const dbPath = String(process.env.LEDGER_DB || "").trim() || join(dir, "audit.db");
   const daemons = [];
   let sink;
+  let proxy = null;
+  const sandboxes = [];
   try {
     console.log(`probe directory ${dir}`);
     daemons.push(
@@ -300,6 +387,7 @@ async function main() {
           BROKER_APPROVER_SOCKET: sockets.approver,
           AXIS_CATALOG: catalogPath,
           ...policyEnv,
+          ...passedEnv(),
         },
         [sockets.gateway, sockets.helper, sockets.proxy, sockets.approver],
         join(dir, "brokerd.log"),
@@ -321,6 +409,21 @@ async function main() {
         join(dir, "approverd.log"),
       ),
     );
+    proxy = await startCredentialProxy({
+      secret: `ghs_withdrawprobe_${randomUUID().replace(/-/g, "")}`,
+      handle: GITHUB_CREDENTIAL_HANDLE,
+      ticketSockPath: join(dir, "proxy-ticket.sock"),
+      broker: brokerCheckerFromEnv({ GAS_BROKER_PROXY_SOCKET: sockets.proxy }),
+      requestUpstream: async () => ({ status: 401, headers: {}, body: Buffer.alloc(0) }),
+      pipeUpstream: (req, res) => {
+        req.resume();
+        res.writeHead(401);
+        res.end();
+      },
+    });
+    const helper = await startHelper(dir, sockets);
+    if (helper) daemons.push(helper.child);
+    console.log(`  push tickets from the credential proxy; receipts redeemed by ${helper ? "sandbox-helper (Firecracker)" : "the broker's helper socket"}`);
     sink = new RemoteLedger({ socketPath: sockets.gateway, timeoutMs: 5000 });
     const catalog = loadCatalogFile(catalogPath);
     const me = userInfo().username;
@@ -329,10 +432,29 @@ async function main() {
     const sessions = [];
     for (const user of ["alice", "bob"]) sessions.push(await session(sink, sockets, user, catalog, policyEnv));
     for (const s of sessions) check(s.approver === me, `${s.user}: approved by ${me} as the kernel named them`, s.approver);
+    if (helper) {
+      for (const s of sessions) {
+        const path = policyPathForEnvelope(s.publisher.envelope, policyEnv);
+        if (digestFile(path) !== s.policy) throw new Error(`${s.user}: ${path} is not the policy the Publish lease is entitled to`);
+        s.policyText = readFileSync(path, "utf8");
+        const workspace = join(helper.state, s.user);
+        mkdirSync(join(workspace, s.publisher.lease_id), { recursive: true });
+        s.sandbox = await createSessionSandbox({
+          socketPath: helper.socket,
+          sessionId: s.identity.session,
+          env: {},
+          workspaceSource: workspace,
+          timeoutMs: 120_000,
+        });
+        sandboxes.push(s.sandbox);
+        const info = s.sandbox.bindInfo();
+        check(info.backend === "firecracker" && info.enforcing === true && info.receipts === true, `${s.user}: a Firecracker sandbox, AXIS enforcing, redeeming receipts`, JSON.stringify(info));
+      }
+    }
 
     console.log("while the row is granted");
     for (const s of sessions) {
-      const p = await push(sockets, s);
+      const p = await push(proxy, s);
       check(p.ok === true, `${s.user}: push ticket`, p.error);
       const r = await redeem(sockets, s, s.receipts.now);
       check(r.ok === true, `${s.user}: receipt redeem`, r.error);
@@ -352,10 +474,10 @@ async function main() {
 
     console.log("after the withdrawal, every session's next push, redeem and release");
     for (const s of sessions) {
-      const p = await push(sockets, s);
-      check(p.ok === false && p.error === "row_withdrawn" && p.withdrawal?.withdrawal_id === withdrawal_id, `${s.user}: push refused, row_withdrawn`, JSON.stringify(p));
+      const p = await push(proxy, s);
+      check(p.ok === false && p.error === "row_withdrawn", `${s.user}: push ticket refused by the proxy, row_withdrawn`, JSON.stringify(p));
       const r = await redeem(sockets, s, s.receipts.later);
-      check(r.ok === false && r.error === "row_withdrawn", `${s.user}: redeem refused, row_withdrawn`, JSON.stringify(r));
+      check(r.ok === false && /row_withdrawn/.test(r.error ?? ""), `${s.user}: redeem refused${s.sandbox ? " by the helper" : ""}, row_withdrawn`, JSON.stringify(r));
       const rel = release(sink, s);
       check(rel.ok === false && rel.withdrawal?.withdrawal_id === withdrawal_id, `${s.user}: release refused, naming the withdrawal`, JSON.stringify(rel));
       const a = admit(sink, s.identity, s.publisher, 4);
@@ -387,6 +509,9 @@ async function main() {
     check(minted.envelope !== ENVELOPE.WriteCapable, "and naming that approval mints no Publish lease", JSON.stringify(minted).slice(0, 300));
     s.refusedApproval = newApproval;
 
+    for (const sb of sandboxes.splice(0)) await sb.close().catch(() => {});
+    await proxy.close();
+    proxy = null;
     sink.close?.();
     sink = null;
     for (const d of daemons) d.kill("SIGTERM");
@@ -397,6 +522,8 @@ async function main() {
     const found = verifyLedger(dbPath, sessions, { approver: me });
     check(found === withdrawal_id, "the ledger's withdrawal is the one gas-approve printed", `${found} vs ${withdrawal_id}`);
   } finally {
+    for (const sb of sandboxes) await sb.close().catch(() => {});
+    await proxy?.close().catch(() => {});
     sink?.close?.();
     for (const d of daemons) d.kill("SIGTERM");
     if (keep || fails) console.log(`kept ${dir}`);
