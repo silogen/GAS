@@ -226,6 +226,7 @@ export class LedgerCheckpointer {
   #stmts;
   #timer = null;
   #chain = Promise.resolve();
+  #revokeTick = null;
   #halted = false;
   #witnessed = null;
   #refused = null;
@@ -284,6 +285,11 @@ export class LedgerCheckpointer {
       witnessed: db.prepare("UPDATE ledger_checkpoints SET witnessed_at = ?, witness = ? WHERE seq = ?"),
       witnessedUpTo: db.prepare(
         "UPDATE ledger_checkpoints SET witnessed_at = COALESCE(witnessed_at, ?) WHERE seq <= ?",
+      ),
+      covering: db.prepare(
+        `SELECT seq, body, body_hash, signature, witness FROM ledger_checkpoints
+         WHERE witness IS NOT NULL AND witness != 'null' AND json_extract(body, '$.logs.authority.size') >= ?
+         ORDER BY seq LIMIT 1`,
       ),
     };
     const seen = db
@@ -447,10 +453,61 @@ export class LedgerCheckpointer {
     return run;
   }
 
+  /**
+   * A revoke was committed: checkpoint now instead of at the next interval,
+   * so the witness holds it before anything else happens. Revokes committed
+   * before the queued checkpoint starts share it. Resolves with the witness
+   * receipt for that checkpoint (witnessFor), or null; when the witness did
+   * not acknowledge it, axis.ledger.revoke_unwitnessed, and the checkpoint is
+   * sent with the next ones.
+   */
+  revoked() {
+    if (this.#revokeTick) return this.#revokeTick;
+    const run = this.#chain.then(async () => {
+      this.#revokeTick = null;
+      const body = await this.#tickInner("revoke");
+      if (!body) return null;
+      const size = body.logs.authority.size;
+      const receipt = this.witnessFor(size);
+      if (!receipt && this.#witness) {
+        this.#emit("axis.ledger.revoke_unwitnessed", {
+          ledger_id: this.#ledgerId,
+          seq: body.seq,
+          authority_size: size,
+          error: this.#refused?.alarm ?? this.#lastError ?? null,
+        });
+      }
+      return receipt;
+    });
+    this.#chain = run.catch(() => {});
+    this.#revokeTick = run;
+    return run;
+  }
+
+  /**
+   * The first checkpoint the witness cosigned whose authority log reaches
+   * `authoritySeq`: {seq, body, body_hash, signature, witnessed}, or null.
+   * `witnessed` is the witness's {statement, signature}: that record was in
+   * its hands no later than `statement.witnessed_at` (cosignatureOk checks it).
+   */
+  witnessFor(authoritySeq) {
+    const row = this.#stmts.covering.get(Number(authoritySeq));
+    if (!row) return null;
+    return {
+      seq: row.seq,
+      body: JSON.parse(row.body),
+      body_hash: row.body_hash,
+      signature: row.signature,
+      witnessed: JSON.parse(row.witness),
+    };
+  }
+
   async #tickInner(reason) {
     if (this.#halted) return null;
     const logs = this.#db.transaction(() => this.#syncTiles()).immediate();
-    this.#auditStep(this.#auditRows);
+    // A revoke checkpoint runs on the ledger writer's thread before the witness
+    // sees it; the re-read is left to the timed ticks, which cover every row.
+    if (reason !== "revoke") this.#auditStep(this.#auditRows);
     const last = this.#lastCheckpoint();
     const timed = reason === "interval";
     if (!timed || this.#now() >= this.#retryAt) await this.#sendUnsentReports();

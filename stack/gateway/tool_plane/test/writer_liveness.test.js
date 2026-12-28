@@ -389,7 +389,10 @@ test("staging fence checks the verified source, minter, work, publisher and curr
     try {
       const committed = db.prepare("SELECT data FROM events WHERE event = 'axis.staging.fence'").all();
       assert.equal(committed.length, 1, "only the authorized publication has a fence");
-      assert.equal(JSON.parse(committed[0].data).digest, fence.digest);
+      const recorded = JSON.parse(committed[0].data);
+      assert.equal(recorded.digest, fence.digest);
+      const at = db.prepare("SELECT head FROM authority_log WHERE seq = ?").get(recorded.authority?.seq);
+      assert.equal(recorded.authority.head, at?.head, "the fence names the authority log position it was ordered at");
     } finally {
       db.close();
     }

@@ -129,6 +129,7 @@ export function redeemReceipt(
     if (!sink.redeemReceiptNested({ command_id: cid, policy_digest: digest, at: now })) {
       return refuse("receipt_spent");
     }
+    const authority = sink.leases()?.authorityTip?.() ?? null;
     sink.insertEvent({
       event: "axis.receipt.redeemed",
       time: now,
@@ -139,6 +140,7 @@ export function redeemReceipt(
       lease_epoch: handle.lease_epoch,
       policy_digest: digest,
       ...(bound ? { argv_sha256: bound } : {}),
+      ...(authority ? { authority } : {}),
     });
     return { ok: true, reason: null, lease_id: lid, envelope: live.row.envelope ?? null, policy_digest: digest };
   });

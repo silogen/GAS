@@ -19,7 +19,7 @@ import Database from "better-sqlite3";
 import { SqliteSink } from "./sqlite_sink.js";
 import { LEASE_OP } from "./lease_authority.js";
 import { SoftwareSigner, writeSoftwareKey } from "./ledger_signer.js";
-import { WitnessClient, auditLedger, checkpointBytes, startLedgerChecks } from "./ledger_checkpoint.js";
+import { WitnessClient, auditLedger, checkpointBytes, cosignatureOk, startLedgerChecks } from "./ledger_checkpoint.js";
 import { writeTombstone } from "./ledger_tombstone.js";
 import { WitnessStore } from "../witness/store.js";
 import { checkSilence, enroll } from "../witness/core.js";
@@ -147,6 +147,67 @@ test("checkpoints are witnessed, cosigned, and pending ones drain after IT enrol
   });
 });
 
+test("a revoke is checkpointed and witnessed at once, and its receipt covers the revoke record", async () => {
+  await withWorld(async (w) => {
+    const { sink, cp } = w.openDesk();
+    w.enrollDesk(cp.ledgerId);
+    sink.applyLeaseCommand({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R" });
+    await cp.start();
+    const before = cp.health().last_seq;
+
+    sink.applyLeaseCommand({ command_id: "revoke:R", op: LEASE_OP.revoke, lease_id: "R" });
+    const receipt = await cp.revoked();
+    const reader = new Database(w.dbPath, { readonly: true });
+    const revoke = reader.prepare("SELECT seq FROM authority_log WHERE type = 'revoke' AND lease_id = 'R'").get();
+    reader.close();
+    assert.equal(cp.health().last_seq, before + 1, "one checkpoint for the revoke, not one per call");
+    assert.equal(receipt.body.reason, "revoke");
+    assert.ok(receipt.body.logs.authority.size >= revoke.seq);
+    assert.equal(
+      cosignatureOk(w.witnessPub, receipt.witnessed, { ledger_id: cp.ledgerId, seq: receipt.seq, body_hash: receipt.body_hash }),
+      true,
+    );
+    assert.equal(typeof receipt.witnessed.statement.witnessed_at, "number");
+    assert.equal(w.store.latest(cp.ledgerId).seq, receipt.seq);
+    assert.deepEqual(cp.witnessFor(revoke.seq), receipt);
+
+    // A replayed revoke changes nothing and asks for no checkpoint.
+    sink.applyLeaseCommand({ command_id: "revoke:R", op: LEASE_OP.revoke, lease_id: "R" });
+    await cp.tick("interval");
+    assert.equal(cp.health().last_seq, before + 1);
+  });
+});
+
+test("a revoke while the witness is down still holds, is reported unwitnessed, and is witnessed when it is back", async () => {
+  await withWorld(async (w) => {
+    let down = false;
+    const fetchImpl = (...args) => (down ? Promise.reject(new TypeError("fetch failed")) : globalThis.fetch(...args));
+    const { sink, cp, events } = w.openDesk({ witness: new WitnessClient({ url: w.url, fetchImpl }) });
+    w.enrollDesk(cp.ledgerId);
+    sink.applyLeaseCommand({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R" });
+    await cp.start();
+
+    down = true;
+    const revoked = sink.applyLeaseCommand({ command_id: "revoke:R", op: LEASE_OP.revoke, lease_id: "R" });
+    assert.equal(revoked.ok, true);
+    assert.notEqual(sink.leases().get("R").state, "ACTIVE", "the revoke takes effect without the witness");
+    assert.equal(await cp.revoked(), null);
+    const unwitnessed = events.find((e) => e.name === "axis.ledger.revoke_unwitnessed");
+    assert.ok(unwitnessed);
+    const reader = new Database(w.dbPath, { readonly: true });
+    const revoke = reader.prepare("SELECT seq FROM authority_log WHERE type = 'revoke' AND lease_id = 'R'").get();
+    reader.close();
+    assert.ok(unwitnessed.authority_size >= revoke.seq);
+    assert.equal(cp.witnessFor(revoke.seq), null);
+
+    down = false;
+    await cp.tick("manual");
+    const receipt = cp.witnessFor(revoke.seq);
+    assert.ok(receipt, "delivered once the witness answers");
+    assert.equal(receipt.body.reason, "revoke");
+  });
+});
+
 test("idle ticks skip until the heartbeat is due", async () => {
   await withWorld(async (w) => {
     let t = 1_000_000;
@@ -196,6 +257,24 @@ test("a row edited in place without touching tiles is found by the audit and sel
     assert.ok(events.some((e) => e.name === "axis.ledger.audit_failed"));
     await new Promise((r) => setTimeout(r, 50));
     assert.ok(w.store.alarms({ ledgerId: cp.ledgerId }).some((a) => a.alarm === "self_reported"));
+  });
+});
+
+test("a revoke checkpoint leaves the row re-read to the next timed tick", async () => {
+  await withWorld(async (w) => {
+    const { sink, cp } = w.openDesk();
+    w.enrollDesk(cp.ledgerId);
+    work(sink, 5);
+    sink.applyLeaseCommand({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R" });
+    await cp.start();
+    const ledger = new Database(w.dbPath);
+    ledger.prepare("UPDATE events SET data = replace(data, 'w-1', 'w-Y') WHERE id = (SELECT MIN(id) + 1 FROM events)").run();
+    ledger.close();
+    sink.applyLeaseCommand({ command_id: "revoke:R", op: LEASE_OP.revoke, lease_id: "R" });
+    assert.equal((await cp.revoked()).body.reason, "revoke");
+    assert.deepEqual(cp.health().audit_problems, []);
+    await cp.tick("interval");
+    assert.ok(cp.health().audit_problems.some((p) => p.log === "events" && /checkpointed/.test(p.problem)));
   });
 });
 

@@ -17,6 +17,7 @@ import { SqliteEventSink } from "../sqlite_events.js";
 import { hashEventData } from "../../../shared/sqlite_sink.js";
 import { hashChainData } from "../../../shared/authority_chain.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
+import { VERDICT, proveRevocation } from "../../../shared/revocation_proof.js";
 import { execArgv, execDigest } from "../../../isolation_sandbox/client/isolation_sandbox.js";
 
 function identity(session, extra = {}) {
@@ -218,6 +219,62 @@ test("broker: no receipt when revoked; AXIS does not run", async () => {
       .get();
     assert.ok(revokeRow);
     db.close();
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("broker: intent and receipt name the authority log position the admit saw", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "broker-authority-"));
+  const dbPath = join(dir, "audit.db");
+  try {
+    const sink = new SqliteEventSink({ dbPath });
+    const auth = sink.leases();
+    auth.apply({ command_id: "mint:L-S", op: LEASE_OP.mint, lease_id: "L-S" });
+    const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
+    const run = (seq) =>
+      handleRun({
+        command: "echo ok",
+        identity: identity("sess-authority", { AXIS_LEASE_ID: "L-S" }),
+        seq,
+        sink,
+        fallback,
+        env: { AUDIT_REQUIRED: "1" },
+        exec: async () => okExec(),
+      });
+
+    const before = auth.authorityTip();
+    const first = await run(0);
+    assert.equal(first.ran, true);
+    assert.deepEqual(first.receipt.authority, before);
+    assert.match(before.head, /^[0-9a-f]{64}$/);
+
+    auth.apply({ command_id: "revoke-L-S", op: LEASE_OP.revoke, lease_id: "L-S" });
+    const second = await run(1);
+    assert.equal(second.ran, false);
+    assert.equal(second.event.admission.reason, "lease_revoked");
+
+    const db = new Database(dbPath, { readonly: true });
+    const revoke = db
+      .prepare("SELECT seq, head FROM authority_log WHERE type = 'revoke' AND lease_id = 'L-S' ORDER BY seq LIMIT 1")
+      .get();
+    const intents = db
+      .prepare("SELECT data FROM events WHERE event = 'axis.toolcall.intent' ORDER BY id")
+      .all()
+      .map((r) => JSON.parse(r.data));
+    const atRow = db.prepare("SELECT head FROM authority_log WHERE seq = ?").get(before.seq);
+    const proof = proveRevocation(db, { lease_id: "L-S" });
+    db.close();
+    assert.equal(intents.length, 1);
+    assert.deepEqual(intents[0].authority, before);
+    assert.equal(atRow.head, before.head);
+    assert.ok(revoke.seq > intents[0].authority.seq, "the admitted call was decided before the revoke");
+    // No witness here: the order holds, the proof is not yet witnessed.
+    assert.equal(proof.verdict, VERDICT.notWitnessed);
+    assert.equal(proof.effects.checked, 1);
+    assert.equal(proof.effects.unstamped, 0);
+    assert.deepEqual(proof.effects.violations, []);
     sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });

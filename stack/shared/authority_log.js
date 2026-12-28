@@ -230,6 +230,11 @@ export function bindAuthorityLog(db) {
     seq() {
       return last.get()?.seq ?? 0;
     },
+    /** The last record's seq and head; {seq: 0, head: GENESIS_PREV} when empty. */
+    tip() {
+      const row = last.get();
+      return { seq: row?.seq ?? 0, head: row?.head ?? GENESIS_PREV };
+    },
     append({ type, lease_id, parent_lease_id = null, epoch = null, state = null, spec_id = null, payload = {}, time }) {
       if (!L4_TYPES.has(type)) throw new Error(`authority_log: unknown type ${type}`);
       if (!lease_id) throw new Error("authority_log: lease_id required");
