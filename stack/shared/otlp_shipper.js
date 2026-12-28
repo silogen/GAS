@@ -243,6 +243,17 @@ export async function shipOtlp({
           AND coalesce(json_extract(data, '$.harness.release.harness'), json_extract(data, '$.harness.client')) IS NOT NULL
         ORDER BY id LIMIT 1`,
     );
+    const turnBegun = cached((traceId) => {
+      const t = Number(turnOpener(traceId)?.data?.time);
+      return Number.isFinite(t) ? t : null;
+    });
+    const endOfSubagent = db.prepare(
+      `SELECT json_extract(data, '$.time') AS time FROM events
+        WHERE json_extract(data, '$.event') = 'axis.subagent.end' AND json_extract(data, '$.subagent.session') = ?
+        ORDER BY id LIMIT 1`,
+    );
+    const subagentEnd = (session) => (typeof session === "string" && session ? endOfSubagent.get(session)?.time ?? null : null);
+    const spanCtx = { turnRoot, toolName, turnAt, turnBegun, subagentEnd };
     const startOfSubagent = db.prepare(
       `SELECT id, data FROM events
         WHERE json_extract(data, '$.event') = 'axis.subagent.start' AND json_extract(data, '$.subagent.session') = ?
@@ -268,7 +279,7 @@ export async function shipOtlp({
       const base = harness?.name ?? parent?.base ?? null;
       // The delegate span as sent: written in the session's trace, it goes
       // under the turn it happened in.
-      const delegate = start ? spanOfRow({ id: row.id, data: start }, { turnRoot, toolName, turnAt })?.span : null;
+      const delegate = start ? spanOfRow({ id: row.id, data: start }, spanCtx)?.span : null;
       const under = delegate && /^[0-9a-f]{32}$/.test(delegate.traceId ?? "") && /^[0-9a-f]{16}$/.test(delegate.spanId ?? "")
         ? { traceId: parent?.under?.traceId ?? delegate.traceId, spanId: delegate.spanId }
         : null;
@@ -304,8 +315,8 @@ export async function shipOtlp({
       const converted = [];
       let untraced = 0;
       for (const r of sending) {
-        const span = spanOfRow(r, { turnRoot, toolName, turnAt });
-        if (span) converted.push(span, ...decisionSpansOfRow(r, { turnRoot, toolName, turnAt }));
+        const span = spanOfRow(r, spanCtx);
+        if (span) converted.push(span, ...decisionSpansOfRow(r, spanCtx));
         else untraced += 1;
         const root = turnRootOfRow(r, { turnOpener, closesTurn, turnAnswer, openTurnBefore });
         if (root) converted.push(root);

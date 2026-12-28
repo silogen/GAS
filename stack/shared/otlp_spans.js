@@ -295,10 +295,13 @@ function turnRoot(e, { end, answer, closedBy, refused }) {
   const failed = refused ? error(refused) : null;
   const consult = e.consult && typeof e.consult === "object" ? e.consult : null;
   const prompt = engineOf("defenseclaw.prompt", consult);
+  // From where the classification, and the prompt's check beside it, began.
+  const classified = latency(e.classify_ms);
   return {
     spanId: e.parent_span_id,
     name: "invoke_agent",
     kind: SPAN_KIND.INTERNAL,
+    startAt: classified != null && classified >= 0 ? Number(e.time) - classified / 1000 : undefined,
     end,
     attributes: {
       "gen_ai.operation.name": "invoke_agent",
@@ -476,10 +479,14 @@ export function closesTurnKind(e) {
  * The span of one ledger row, or null when the row has no trace and span.
  *
  * @param {{ id: number, data: object }} row
- * @param {{ turnRoot?: (traceId: string) => string|null, toolName?: (toolUseId: string) => string|null }} ctx
+ * @param {{ turnRoot?: (traceId: string) => string|null, toolName?: (toolUseId: string) => string|null,
+ *           turnBegun?: (traceId: string) => number|null, subagentEnd?: (session: string) => number|null }} ctx
  *   `turnRoot`: the root span of a trace's turn, which every span of the turn
  *   is under (the parent as written when unknown); `toolName`: the tool a call
- *   id ran, named in a model call's output
+ *   id ran, named in a model call's output; `turnBegun`: when a trace's turn
+ *   was classified, before which none of its model calls went upstream;
+ *   `subagentEnd`: when a subagent's session ended, which its delegate call
+ *   lasts until
  * @returns {{ genai: boolean, resource: object, span: object }|null}
  *   `genai`: an agent, model-call, tool or control span, not a workflow span
  */
@@ -520,7 +527,7 @@ export function turnRootOfRow({ id, data: e }, { turnOpener = () => null, closes
   return toSpan(open, {}, { end: Number(e.time), answer, closedBy: id, refused })?.converted ?? null;
 }
 
-function toSpan({ id, data: e }, { turnRoot: rootOf = () => null, toolName = () => null, turnAt = () => null }, closing) {
+function toSpan({ id, data: e }, { turnRoot: rootOf = () => null, toolName = () => null, turnAt = () => null, turnBegun = () => null, subagentEnd = () => null }, closing) {
   const root = closing !== null;
   const authority = layerOf(e?.event) === "authority";
   const made = authority ? controlIds(e) : null;
@@ -549,9 +556,16 @@ function toSpan({ id, data: e }, { turnRoot: rootOf = () => null, toolName = () 
     : [];
   const session = e.identity?.session ?? null;
   const time = Number(e.time);
-  const start = Number.isFinite(shape.startAt) ? shape.startAt
+  const from = Number.isFinite(shape.startAt) ? shape.startAt
     : Number.isFinite(shape.duration) && shape.duration > 0 ? time - shape.duration / 1000 : time;
-  const end = Math.max(time, Number(shape.end) || time);
+  // A model call's duration counts from when the harness's request came in,
+  // before the prompt was checked and the turn classified; it went upstream
+  // after them.
+  const begun = e.event === "llm.request" && ownTrace ? Number(turnBegun(e.trace_id)) : NaN;
+  const start = Number.isFinite(begun) && begun > from && begun < time ? begun : from;
+  // A delegate call lasts until its subagent ends.
+  const ended = e.event === "axis.subagent.start" ? Number(subagentEnd(e.subagent?.session)) : NaN;
+  const end = Math.max(time, Number(shape.end) || time, Number.isFinite(ended) ? ended : time);
   return { under, converted: {
     genai: !shape.workflow,
     resource: { ...e.resource, ...(session ? { "splunk_ao.session.id": session } : {}) },

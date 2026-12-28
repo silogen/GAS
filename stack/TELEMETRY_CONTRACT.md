@@ -3390,11 +3390,15 @@ ledger, which stays the record.
 - **Each row a span, with its own ids.** A row's `trace_id`, `span_id` and
   `links` (§8.2) are the span's. `llm.request` is
   `chat <model>` (kind `CLIENT`), from `time − result.duration_ms` to `time`,
-  with its `gen_ai.*` attributes. `axis.toolcall` is
+  with its `gen_ai.*` attributes, but from no earlier than its turn's
+  `llm.turn_classified`: `duration_ms` counts from when the harness's request
+  came in, and the request went upstream only once the prompt was checked and
+  the turn classified. `axis.toolcall` is
   `execute_tool <tool.name>`, with `gen_ai.tool.call.id` (the harness's
   `tool_use_id`) and the redacted argv as `gen_ai.tool.call.arguments`.
   `axis.outside_call`, `axis.fetch`, `axis.search` and `axis.subagent.start` are
-  `execute_tool` too. Any other row is a workflow span named after its event,
+  `execute_tool` too; `execute_tool delegate` lasts until the subagent's
+  `axis.subagent.end`. Any other row is a workflow span named after its event,
   at its time, with `gen_ai.input.messages` `[GAS ledger row: <event>]` and
   `gen_ai.output.messages` `[the row as written is in gas.data]`.
 - **Two span sets, `SPLUNK_AO_SPANS`.** Agent Observability documents agent,
@@ -3411,7 +3415,9 @@ ledger, which stays the record.
   the row's `resource`, with `splunk_ao.session.id`.
 - **The turn's root.** Every row of a turn is under the turn's `root_span_id`,
   which no row holds, so the shipper makes that span, `invoke_agent`, from the
-  turn's `llm.turn_classified` (its id, start and prompt) and sends it with the
+  turn's `llm.turn_classified` (its id, start and prompt; it starts
+  `classify_ms` before that row, where the classification and the prompt's
+  check beside it began) and sends it with the
   row that closes the turn: the first `llm.request` of the trace that GAS
   refused, or that was allowed, answered 2xx and asked for no tool, else the
   turn's `axis.turn_end`. It ends at that row, with that call's answer (from

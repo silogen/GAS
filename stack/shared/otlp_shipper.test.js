@@ -846,6 +846,50 @@ test("the turn's root names its agent, the harness of its session; a subagent's 
   }
 });
 
+test("spans start in the order things happened: the turn from its classification, the prompt's check, then the model call; a delegate call lasts until its subagent ends", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  const P = "1".repeat(32);
+  const RP = "3".repeat(16);
+  const DELEGATE = "5".repeat(16);
+  const ns = (s) => BigInt(Math.round(s * 1e6)) * 1000n;
+  const consult = { producer: "defenseclaw", version: "1.0.12", class: "benign", verdict: "allow", severity: "NONE", rule_ids: [], latency_ms: 30 };
+  const rows = [
+    { event: "axis.session_start", time: 99, identity, trace_id: ST, span_id: "f".repeat(16), parent_span_id: null },
+    { event: "llm.turn_classified", time: 100, identity, trace_id: P, span_id: "a".repeat(16), parent_span_id: RP, turn: 0, envelope: "ExecuteLocal",
+      classify_ms: 40, consult },
+    { event: "llm.request", time: 102, identity, trace_id: P, span_id: "b".repeat(16), parent_span_id: RP, attributes: { "gen_ai.provider.name": "anthropic" },
+      request: { seq: 0, model: "m" }, decision: "allow", result: { status: 200, duration_ms: 2050, tool_use_ids: ["toolu_d1"] } },
+    { event: "axis.subagent.start", time: 102.5, identity, trace_id: ST, span_id: DELEGATE, parent_span_id: null, lease_id: "L1",
+      links: [{ trace_id: P, span_id: "b".repeat(16), attributes: { "gas.link.type": "asked_by" } }],
+      subagent: { session: "sess-sub", tool_use_id: "toolu_d1", depth: 1, root_session: S } },
+    { event: "axis.subagent.end", time: 108, identity, trace_id: ST, span_id: "6".repeat(16), parent_span_id: null,
+      subagent: { session: "sess-sub", tool_use_id: "toolu_d1", outcome: "answered", duration_ms: 5500 } },
+    { event: "llm.request", time: 109, identity, trace_id: P, span_id: "c".repeat(16), parent_span_id: RP, attributes: { "gen_ai.provider.name": "anthropic" },
+      request: { seq: 1, model: "m" }, decision: "allow", result: { status: 200, duration_ms: 900 } },
+  ].map((e) => ({ event_id: eid(), ...e }));
+  try {
+    commit(dbPath, rows);
+    await shipOtlp({ dbPath, otlp });
+    const spans = rx.spans().filter((s) => s.traceId === P);
+    const at = (pred) => spans.find(pred);
+    const root = at((s) => s.spanId === RP);
+    const check = at((s) => s.name === "apply_guardrail defenseclaw llm_input");
+    const [first, second] = ["b", "c"].map((d) => at((s) => s.spanId === d.repeat(16)));
+    const delegate = at((s) => s.spanId === DELEGATE);
+    assert.equal(root.start, ns(99.96), "the turn starts where its classification, and the prompt's check, began");
+    assert.deepEqual([check.parentSpanId, check.start, check.end], [RP, ns(99.96), ns(99.99)]);
+    assert.deepEqual([first.start, first.end], [ns(100), ns(102)], "the first model call went upstream once the turn was classified");
+    assert.deepEqual([second.start, second.end], [ns(108.1), ns(109)], "a later call keeps its own length");
+    assert.deepEqual([delegate.parentSpanId, delegate.start, delegate.end], [RP, ns(102.5), ns(108)], "the delegate call lasts until its subagent ends");
+    const byId = new Map(spans.map((s) => [s.spanId, s]));
+    for (const s of spans.filter((x) => byId.has(x.parentSpanId))) {
+      assert.ok(s.start >= byId.get(s.parentSpanId).start, `${s.name} starts inside ${byId.get(s.parentSpanId).name}`);
+    }
+  } finally {
+    await cleanup();
+  }
+});
+
 test("ship_otlp.mjs exits 0 when caught up, 1 while rows wait, 2 on a setting it cannot use; the key is read from a file", async () => {
   const { dir, rx, dbPath, cleanup } = await fixture();
   const keyFile = join(dir, "ao.key");
