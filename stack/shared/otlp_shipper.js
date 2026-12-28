@@ -27,12 +27,21 @@
 // answer): those are counted and reported, not resent, since the same spans
 // would be rejected again. A 2xx answer that is neither encoding is final,
 // as which spans were taken is not known.
+//
+// With `live` (splunk_ao_live.js), a turn is in Agent Observability while it
+// runs: the row its agent is named by, its `llm.turn_classified` or else its
+// first model call, opens its trace over REST and sends its root with the
+// prompt, before the page's spans; the row that closes it gives the root and
+// the trace their answer and closes the trace, then sends the root again with
+// the page for its end. A turn that closes in the page it opens in is sent as
+// without `live`. A subagent's turn is in its delegating turn's trace, which
+// it neither opens nor closes.
 
 import Database from "better-sqlite3";
 
 import { layersKey, readWatermark, writeWatermark } from "./ledger_shipper.js";
 import { decodeExportTraceResponse, encodeExportTraceRequest } from "./otlp_proto.js";
-import { answerOf, asAgent, closesTurnKind, decisionSpansOfRow, groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf, turnRootOfRow } from "./otlp_spans.js";
+import { answerOf, asAgent, closesTurnKind, decisionSpansOfRow, groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf, turnOpenOfRow, turnRootOfRow } from "./otlp_spans.js";
 import { layerOf } from "./trace_layers.js";
 
 export function otlpWatermarkPath(dbPath) {
@@ -111,16 +120,18 @@ async function post({ url, headers, body, fetchImpl, maxRetries, retryBaseMs, re
  *
  * @param {{ dbPath: string, otlp: { url: string, headers: object }, statePath?: string,
  *           pageSize?: number, layers?: Set<string>|null, spans?: string, fetchImpl?: Function,
- *           maxRetries?: number, retryBaseMs?: number, requestTimeoutMs?: number }} args
+ *           maxRetries?: number, retryBaseMs?: number, requestTimeoutMs?: number,
+ *           live?: { open: Function, close: Function }|null }} args
  * @returns {Promise<{ spans: number, untraced: number, withheld?: number, others?: number,
- *           rejected: number, watermark: number, error: string|null }>}
+ *           opened?: number, closed?: number, rejected: number, watermark: number, error: string|null }>}
  *   `untraced`: rows with no trace and span, so no span; `rejected`: spans the
  *   receiver accepted the page of but refused; `withheld`: rows of the layers
- *   left out; `others`: with the span set `genai`, the workflow spans left out
+ *   left out; `others`: with the span set `genai`, the workflow spans left out;
+ *   `opened` and `closed`: with `live`, the turns opened and closed over REST
  */
 export async function shipOtlp({
   dbPath, otlp, statePath = otlpWatermarkPath(dbPath), pageSize = 200, layers = null, spans = "genai",
-  fetchImpl = globalThis.fetch, maxRetries = 5, retryBaseMs = 250, requestTimeoutMs = 10_000,
+  fetchImpl = globalThis.fetch, maxRetries = 5, retryBaseMs = 250, requestTimeoutMs = 10_000, live = null,
 }) {
   const layerKey = layersKey(layers);
   const spanSet = parseSpanSet(spans);
@@ -294,7 +305,7 @@ export async function shipOtlp({
     // lookup a page, not one a span.
     const harnessName = `coalesce(json_extract(data, '$.harness.release.harness'), json_extract(data, '$.harness.client'))`;
     const harnessIn = (where) => db.prepare(
-      `SELECT ${harnessName} AS name,
+      `SELECT id, ${harnessName} AS name,
               coalesce(json_extract(data, '$.harness.release.version'), json_extract(data, '$.harness.client_version')) AS version
         FROM events
         WHERE ${where} AND event = 'llm.request' AND ${harnessName} IS NOT NULL
@@ -363,11 +374,31 @@ export async function shipOtlp({
       const session = sessionOfTrace.get(traceId)?.session;
       return (session ? agentOf(session)?.under?.traceId : null) ?? traceId;
     });
-    const totals = { spans: 0, untraced: 0, withheld: 0, others: 0, rejected: 0 };
+    const firstCallFrom = db.prepare(
+      `SELECT id FROM events
+        WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') = 'llm.request' AND id >= ?
+        ORDER BY id LIMIT 1`,
+    );
+    // The row a turn opens at: its classification when its agent is named by
+    // then, else its first model call from the one that named the session. A
+    // name is sent once: the receiver keeps the first it gets.
+    const opensAt = (traceId) => {
+      const open = turnOpener(traceId);
+      const session = open?.data?.identity?.session;
+      if (typeof session !== "string" || !session) return null;
+      const agent = agentOf(session);
+      if (!agent?.name) return null;
+      const campaign = campaigns.get(session);
+      const named = agent.under ? 0 : (campaign ? harnessInCampaign.get(campaign, session) : harnessInSession.get(session))?.id;
+      if (!Number.isInteger(named)) return null;
+      return named < open.id ? open.id : (firstCallFrom.get(traceId, named)?.id ?? null);
+    };
+    const totals = { spans: 0, untraced: 0, withheld: 0, others: 0, opened: 0, closed: 0, rejected: 0 };
     const result = (error) => {
-      const { withheld, others, ...rest } = totals;
+      const { withheld, others, opened, closed, ...rest } = totals;
       return {
-        ...rest, ...(layerKey === "all" ? {} : { withheld }), ...(spanSet === "all" ? {} : { others }), watermark, error,
+        ...rest, ...(layerKey === "all" ? {} : { withheld }), ...(spanSet === "all" ? {} : { others }),
+        ...(live ? { opened, closed } : {}), watermark, error,
       };
     };
     let rejectedWhy = null;
@@ -375,17 +406,24 @@ export async function shipOtlp({
       const rows = page.all(watermark, pageSize).map((r) => ({ id: r.id, data: JSON.parse(r.data) }));
       if (rows.length === 0) return result(rejectedWhy && `${totals.rejected} span(s) rejected: ${rejectedWhy}`);
       const sending = rows.filter((r) => keep(r.data));
+      const last = rows.at(-1).id;
       const converted = [];
       let untraced = 0;
       unnamed = new Map();
       for (const r of rows) learn(r.data);
       for (const r of sending) {
+        const e = r.data;
+        if (live && (e.event === "llm.turn_classified" || e.event === "llm.request") && opensAt(e.trace_id) === r.id
+          && firstCloser(e.trace_id, last) === null) {
+          const opening = turnOpenOfRow(turnOpener(e.trace_id));
+          if (opening) converted.push({ ...opening, liveOpen: true });
+        }
         const span = spanOfRow(r, spanCtx);
-        const delegated = r.data?.event === "axis.subagent.start";
+        const delegated = e.event === "axis.subagent.start";
         if (span) converted.push(...(delegated ? [] : [span]), ...decisionSpansOfRow(r, spanCtx));
         else untraced += 1;
         const root = turnRootOfRow(r, { turnOpener, closesTurn, turnAnswer, openTurnBefore });
-        if (root) converted.push(root);
+        if (root) converted.push(live ? { ...root, liveClose: true } : root);
       }
       for (const r of rows) {
         for (const start of delegatesEndedBy(r)) {
@@ -395,6 +433,29 @@ export async function shipOtlp({
         }
       }
       const outgoing = (spanSet === "all" ? converted : converted.filter((c) => c.genai)).map((c) => asAgent(c, { agentOf, traceOf }));
+      // A root at the top of its trace has no parent; a subagent's is under
+      // the delegate call that started it.
+      const top = (c) => !c.span.parentSpanId;
+      for (const c of outgoing.filter((o) => o.liveOpen && top(o))) {
+        let opened;
+        try {
+          opened = await live.open(c.span, c.span.attributes["gen_ai.conversation.id"]);
+        } catch (err) {
+          return result(err.message || String(err));
+        }
+        if (opened !== "complete") totals.opened += 1;
+      }
+      // Before the page: its root resend can complete the trace, and a
+      // complete trace takes no answer.
+      for (const c of outgoing.filter((o) => o.liveClose)) {
+        let closed;
+        try {
+          closed = await live.close(c.span, { closeTrace: top(c) });
+        } catch (err) {
+          return result(err.message || String(err));
+        }
+        if (closed !== "not open") totals.closed += 1;
+      }
       if (outgoing.length) {
         const body = encodeExportTraceRequest(groupByResource(outgoing));
         const sent = await post({ url: otlp.url, headers: otlp.headers, body, fetchImpl, maxRetries, retryBaseMs, requestTimeoutMs });

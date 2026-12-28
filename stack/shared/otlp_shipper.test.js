@@ -976,6 +976,110 @@ test("a session that makes no model call through GAS, as an MCP host, is named f
   }
 });
 
+test("live: a turn opens at the row its agent is named by, before the page's spans, with its prompt and no answer; it closes with its answer; a subagent's turn neither opens nor closes the trace; a delegate call is sent once its subagent ends", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  const SUB = "sess-sub";
+  const subIdentity = { ...identity, session: SUB };
+  const [P, Q, P2] = ["1", "2", "6"].map((d) => d.repeat(32));
+  const [RP, RQ, RP2] = ["3", "4", "7"].map((d) => d.repeat(16));
+  const DELEGATE = "5".repeat(16);
+  const harness = { client: "claude-code", release: { status: "pinned", harness: "claude-code", version: "2.1.121" } };
+  const chat = (who, trace, root, time, s, asked = []) => ({ event: "llm.request", time, identity: who, trace_id: trace, span_id: s, parent_span_id: root, harness,
+    attributes: { "gen_ai.provider.name": "anthropic" }, request: { seq: 0, model: "m" }, decision: "allow", result: { status: 200, tool_use_ids: asked } });
+  const rows = [
+    { event: "axis.session_start", time: 99, identity, trace_id: ST, span_id: "f".repeat(16), parent_span_id: null },
+    { event: "llm.turn_classified", time: 100, identity, trace_id: P, span_id: "a".repeat(16), parent_span_id: RP, turn: 0, envelope: "ExecuteLocal" },
+    chat(identity, P, RP, 101, "b".repeat(16), ["toolu_d1"]),
+    { event: "axis.subagent.start", time: 102, identity, trace_id: ST, span_id: DELEGATE, parent_span_id: null, lease_id: "L1",
+      links: [{ trace_id: P, span_id: "b".repeat(16), attributes: { "gas.link.type": "asked_by" } }],
+      subagent: { session: SUB, tool_use_id: "toolu_d1", depth: 1, root_session: S } },
+    { event: "llm.turn_classified", time: 102.2, identity: subIdentity, trace_id: Q, span_id: "8".repeat(16), parent_span_id: RQ, turn: 0, envelope: "ExecuteLocal" },
+    chat(subIdentity, Q, RQ, 104, "d".repeat(16)),
+    { event: "axis.subagent.end", time: 104.5, identity, trace_id: ST, span_id: "9".repeat(16), parent_span_id: null,
+      subagent: { session: SUB, tool_use_id: "toolu_d1", outcome: "answered" } },
+    chat(identity, P, RP, 105, "e".repeat(16)),
+    { event: "llm.turn_classified", time: 106, identity, trace_id: P2, span_id: "c".repeat(16), parent_span_id: RP2, turn: 1, envelope: "ReadOnly" },
+    chat(identity, P2, RP2, 107, "0123456789abcdef"),
+  ].map((e) => ({ event_id: eid(), ...e }));
+  const log = [];
+  const live = {
+    open: async (span, conversation) => { log.push(["open", span.traceId, span.spanId, conversation, span]); return "opened"; },
+    close: async (span, { closeTrace }) => { log.push(["close", span.traceId, span.spanId, closeTrace, span]); return "closed"; },
+  };
+  const fetchImpl = async (url, init) => {
+    log.push(["otlp", spansIn(Buffer.from(init.body)).map((s) => s.spanId)]);
+    return fetch(url, init);
+  };
+  try {
+    commit(dbPath, rows);
+    const r = await shipOtlp({ dbPath, otlp, live, fetchImpl, pageSize: 1 });
+    assert.equal(r.error, null);
+    assert.deepEqual([r.opened, r.closed], [2, 3]);
+    const opens = log.filter(([k]) => k === "open");
+    assert.deepEqual(opens.map(([, t, s, c]) => [t, s, c]), [[P, RP, S], [P2, RP2, S]], "the top turns open; the subagent's does not");
+    const firstOpen = log.findIndex(([k]) => k === "open");
+    assert.deepEqual(log[firstOpen + 1], ["otlp", [RP, "b".repeat(16)]],
+      "the session's first turn opens at the model call that names it, before that page's spans, its root in them");
+    const second = log.findIndex(([k, t]) => k === "open" && t === P2);
+    assert.deepEqual(log[second + 1], ["otlp", [RP2]], "a later turn opens at its classification, its agent named by then");
+    for (const [, , , , span] of opens) {
+      assert.equal(span.name, "invoke_agent claude-code", "opened with its agent's name");
+      assert.equal(span.parentSpanId, null);
+      assert.ok(span.attributes["gen_ai.input.messages"]);
+      assert.equal(span.attributes["gen_ai.output.messages"], undefined, "no answer yet: the receiver keeps the first it gets");
+    }
+    const sent = rx.spans();
+    const early = sent.find((s) => s.spanId === RQ && s.attributes["gen_ai.output.messages"] === undefined);
+    assert.ok(early, "the subagent's turn is sent as it opens too");
+    assert.deepEqual([early.traceId, early.parentSpanId, early.name], [P, DELEGATE, "invoke_agent claude-code subagent"]);
+
+    const closes = log.filter(([k]) => k === "close");
+    assert.deepEqual(closes.map(([, t, s, top]) => [t, s, top]), [[P, RQ, false], [P, RP, true], [P2, RP2, true]],
+      "a subagent's turn gives its root its answer and leaves the trace open; a top turn closes it");
+    for (const [, , , , span] of closes) assert.ok(span.attributes["gen_ai.output.messages"], "closed with its answer");
+    const closeP = log.findIndex(([k, , s]) => k === "close" && s === RP);
+    assert.ok(log[closeP + 1][0] === "otlp" && log[closeP + 1][1].includes(RP),
+      "closed before the page that resends its root: the resend can complete the trace, and a complete trace takes no answer");
+
+    const delegates = sent.filter((s) => s.spanId === DELEGATE);
+    assert.equal(delegates.length, 1, "the delegate call is sent once its subagent ends");
+    assert.equal(delegates[0].end, BigInt(104.5e9), "lasting until then");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("live: a turn that closes in the page it opens in goes as without live; an open that fails leaves the page unsent", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  const harness = { client: "claude-code", release: { harness: "claude-code" } };
+  const rows = [
+    { event: "llm.turn_classified", time: 100, identity, trace_id: T, span_id: "a".repeat(16), parent_span_id: ROOT, turn: 0 },
+    { event: "llm.request", time: 101, identity, trace_id: T, span_id: "b".repeat(16), parent_span_id: ROOT, harness,
+      attributes: { "gen_ai.provider.name": "anthropic" }, request: { seq: 0, model: "m" }, decision: "allow", result: { status: 200, tool_use_ids: ["toolu_1"] } },
+    { event: "llm.request", time: 103, identity, trace_id: T, span_id: "c".repeat(16), parent_span_id: ROOT, harness,
+      attributes: { "gen_ai.provider.name": "anthropic" }, request: { seq: 1, model: "m" }, decision: "allow", result: { status: 200 } },
+  ].map((e) => ({ event_id: eid(), ...e }));
+  const calls = [];
+  try {
+    commit(dbPath, rows);
+    const whole = await shipOtlp({ dbPath, otlp, statePath: `${dbPath}.whole`, live: {
+      open: async () => calls.push("open"), close: async () => (calls.push("close"), "not open") } });
+    assert.deepEqual([whole.error, whole.opened, whole.closed, calls], [null, 0, 0, ["close"]], "no open; the close finds no open trace");
+    const roots = rx.spans().filter((s) => s.spanId === ROOT);
+    assert.equal(roots.length, 1);
+    assert.ok(roots[0].attributes["gen_ai.output.messages"]);
+
+    const before = rx.got.length;
+    const failed = await shipOtlp({ dbPath, otlp, statePath: `${dbPath}.failed`, pageSize: 1, live: {
+      open: async () => { throw new Error("Agent Observability API unreachable: down"); }, close: async () => "closed" } });
+    assert.match(failed.error, /unreachable/);
+    assert.equal(failed.watermark, 1, "the page that opens the turn, its first model call's, is not marked sent");
+    assert.equal(rx.got.length - before, 0, "its spans are not sent before its trace is open");
+  } finally {
+    await cleanup();
+  }
+});
+
 test("ship_otlp.mjs exits 0 when caught up, 1 while rows wait, 2 on a setting it cannot use; the key is read from a file", async () => {
   const { dir, rx, dbPath, cleanup } = await fixture();
   const keyFile = join(dir, "ao.key");
@@ -997,6 +1101,10 @@ test("ship_otlp.mjs exits 0 when caught up, 1 while rows wait, 2 on a setting it
     const badSet = await run({ SPLUNK_AO_SPANS: "everything" });
     assert.deepEqual([badSet.status, /SPLUNK_AO_SPANS: unknown span set everything/.test(badSet.stderr)], [2, true]);
     assert.equal((await run({ AUDIT_DB: join(dir, "missing.db") })).status, 2);
+    for (const extra of [{ SPLUNK_AO_LIVE_TURNS: "yes" }, { SPLUNK_AO_LIVE_TURNS: "1" }, { SPLUNK_AO_LIVE_TURNS: "1", SPLUNK_AO_VIA_COLLECTOR: "1" }]) {
+      const bad = await run(extra);
+      assert.deepEqual([bad.status, /SPLUNK_AO_LIVE_TURNS/.test(bad.stderr)], [2, true], JSON.stringify(extra));
+    }
     assert.equal(rx.got.length, 0);
 
     rx.answer(() => [403, "{}"]);

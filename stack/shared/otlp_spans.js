@@ -296,7 +296,7 @@ function tool(e, [toolName, callId]) {
   };
 }
 
-function turnRoot(e, { end, answer, closedBy, refused }) {
+function turnRoot(e, { end, answer, closedBy, refused, opening = false }) {
   const failed = refused ? error(refused) : null;
   const consult = e.consult && typeof e.consult === "object" ? e.consult : null;
   const prompt = engineOf("defenseclaw.prompt", consult);
@@ -312,7 +312,8 @@ function turnRoot(e, { end, answer, closedBy, refused }) {
       "gen_ai.operation.name": "invoke_agent",
       "gen_ai.provider.name": "gas",
       "gen_ai.input.messages": messages("user", said(e.content?.prompt) ?? withheld(`the prompt of turn ${e.turn ?? "?"}`)),
-      "gen_ai.output.messages": messages("assistant", said(answer) ?? withheld(`the answer of turn ${e.turn ?? "?"}`)),
+      // An open turn has no answer yet; the receiver keeps the first output it gets.
+      ...(opening ? {} : { "gen_ai.output.messages": messages("assistant", said(answer) ?? withheld(`the answer of turn ${e.turn ?? "?"}`)) }),
       "gas.turn.envelope": e.envelope ?? null,
       "gas.turn.category": e.category ?? null,
       "gas.turn.approval": e.approval ?? null,
@@ -530,6 +531,15 @@ export function turnRootOfRow({ id, data: e }, { turnOpener = () => null, closes
   const answer = refused ? { text: `[refused by GAS: ${refused}]` }
     : e.event === "llm.request" && answerOf(e) ? answerOf(e) : turnAnswer(e.trace_id);
   return toSpan(open, {}, { end: Number(e.time), answer, closedBy: id, refused })?.converted ?? null;
+}
+
+/**
+ * The turn's root span as its turn opens, from its `llm.turn_classified` row:
+ * its prompt and no answer, starting and ending where turnRootOfRow's starts.
+ */
+export function turnOpenOfRow(open) {
+  if (!SPAN.test(open?.data?.parent_span_id ?? "") || !TRACE.test(open?.data?.trace_id ?? "")) return null;
+  return toSpan(open, {}, { end: undefined, answer: null, closedBy: null, refused: null, opening: true })?.converted ?? null;
 }
 
 function toSpan({ id, data: e }, { turnRoot: rootOf = () => null, toolName = () => null, turnAt = () => null, turnBegun = () => null, subagentEnd = () => null }, closing) {
