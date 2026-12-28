@@ -3447,7 +3447,9 @@ ledger, which stays the record.
   `llm.turn_classified`, or of its first `llm.request` when it has none. A
   row's `parent_span_id`, where it is not that root, is kept as the span's
   first link, with `gas.link.type` `caused_by`. A trace with neither row (a
-  session's own trace) keeps the parents as written.
+  session's own trace) keeps the parents as written. The one exception is a
+  tool call GAS checked: its `execute_tool` goes under the check that
+  admitted it, which takes its place (below).
 - **The agent, and what it delegated.** Splunk Agent Observability lists
   agents by `gen_ai.agent.name` on `invoke_agent`, and asks for the span to
   be named `invoke_agent <gen_ai.agent.name>`. The name is the harness of the
@@ -3553,8 +3555,8 @@ ledger, which stays the record.
   `policy: PATH-SSH-KEY, AMD-CRED-PATH`), and
   `gen_ai.security.policy.id`, the policy digest. A check's input is what it
   judged: the command, or the turn's prompt (withheld without
-  `GAS_LEDGER_CONTENT`). A check with nothing under it, an engine's and an
-  admission from a single engine, is also a Splunk Agent Observability control
+  `GAS_LEDGER_CONTENT`). A check with nothing under it, an engine's, is also
+  a Splunk Agent Observability control
   span, with the attributes its SDK's `ControlSpan` writes:
   `galileo.span.kind` `control`, `gen_ai.operation.name` `control` (in place
   of `apply_guardrail`), and `agent_control.control_name` and
@@ -3569,21 +3571,27 @@ ledger, which stays the record.
   does not have, and Control Id matches nothing, as no GAS check is an Agent
   Control definition; find them by Name (`defenseclaw`, `amd-rules`), the
   Type column (`control`) or, in a trace, Type: Control. Splunk allows no span under a control span, so a
-  check with engines under it is `workflow`. Under a tool call's
-  `execute_tool`: `apply_guardrail gas tool_call`, the combined verdict
+  check with spans under it is `workflow`. A spans tree reads in the order
+  things happened, so a tool call GAS checked is decided first and run after:
+  `apply_guardrail gas tool_call`, the combined verdict
   (`gas.policy.decision`, `gas.policy.decided_by`, the engines whose verdict
   it took, and `gas.policy.approval_id` and `gas.policy.approver` for a run
-  approved after a hold), with `apply_guardrail defenseclaw tool_call` and
+  approved after a hold), is where the call's `execute_tool` would be, under
+  the turn's root, with `apply_guardrail defenseclaw tool_call` and
   `apply_guardrail amd-rules tool_call`
   under it, one per `admission.engine.engines[]` entry (an admission from a
-  single engine is that engine, with nothing under it); and `sandbox run` when
-  the command ran, whose `gas.policy.decision` says what AXIS did with its
-  policy: `enforced`, `degraded` (with `gas.axis.degraded` and
-  `gas.axis.degraded_lines`), `not_enforced` or `unknown`. Under the turn's
+  single engine has that one engine under it), and then the call's
+  `execute_tool` under it too, the run itself. There is no separate span for
+  the run in the sandbox: the `execute_tool` of a command that ran carries
+  what AXIS did with its policy as `gas.axis.decision`: `enforced`,
+  `degraded` (with `gas.axis.degraded` and `gas.axis.degraded_lines`),
+  `not_enforced` or `unknown`, with `gas.axis.mode`, `gas.run.exit` and
+  `gas.run.outcome`. A call refused or held is still an `execute_tool` under
+  its admission, with no length, at the row's time, and an error. Under the turn's
   root: `apply_guardrail defenseclaw llm_input`, when DefenseClaw checked the prompt
   (`llm.turn_classified` has a `consult`), with `gas.policy.class`. Each has
   `gas.span.type` `control`, `gas.policy.engine`, `gas.policy.stage`
-  (`prompt`, `command` or `run`), `gas.policy.decision`, and, for an engine,
+  (`prompt` or `command`), `gas.policy.decision`, and, for an engine,
   `gas.policy.reason`, `severity`, `rule_ids`, `reachable`, `policy_digest`,
   `version`, `evaluation_id` (which joins DefenseClaw's own record) and
   `latency_ns`, and `gas.policy.summary` as its output. Durations on spans
@@ -3599,11 +3607,12 @@ ledger, which stays the record.
   Where the numbers do not fit, an engine slower than the admission that
   waited for it, a check slower than the classification, a latency missing,
   or a run approved after a hold (whose verdicts date from before it), the
-  spans have no length, at the start of their parent's run, with
+  spans have no length, at the start of the run, with
   `gas.timing` `unavailable` and `gas.timing.why`; their latencies stay as
-  attributes. `execute_tool` starts with admission when its timing is
-  `reconstructed`, else with the run, and carries `gas.run.duration_ns`,
-  `gas.admission.duration_ns` and `gas.admission.timing`.
+  attributes. Admission keeps its own length, so the `execute_tool` under it
+  starts where it ends; `execute_tool` is the run alone, and carries
+  `gas.run.duration_ns`, `gas.admission.duration_ns` and
+  `gas.admission.timing`.
 - **Each row in its turn.** A trace is one turn, with one root. A tool call or
   authority row written with no parent outside a turn's trace (on the
   session's trace, such as a refused `axis.fetch`, or with ids made from its

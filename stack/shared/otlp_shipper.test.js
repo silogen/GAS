@@ -412,7 +412,7 @@ test("a tool call says who decided it and under which policy: GAS, the lease and
     "with DEFENSECLAW_CONSULT off the prompt is marked not checked");
 });
 
-test("each policy check is a control span: admission and its engines under execute_tool, which starts at admission; the run; DefenseClaw on the prompt under the turn", () => {
+test("each policy check is a control span: admission where the call would be, its engines and then execute_tool, the run, under it; DefenseClaw on the prompt under the turn", () => {
   const T = "a".repeat(32);
   const CALL = "c1c1c1c1c1c1c1c1";
   const TURN = "d".repeat(16);
@@ -431,15 +431,19 @@ test("each policy check is a control span: admission and its engines under execu
 
   const admitted = decisionSpansOfRow(call());
   const tool = spanOfRow(call()).span;
-  const [admission, dcSpan, amdSpan, run] = admitted;
+  const [admission, dcSpan, amdSpan] = admitted;
   assert.deepEqual(admitted.map(view), [
-    { name: "apply_guardrail gas tool_call", parent: CALL, start: ns(99.77), end: ns(99.8) },
+    { name: "apply_guardrail gas tool_call", parent: TURN, start: ns(99.77), end: ns(99.8) },
     { name: "apply_guardrail defenseclaw tool_call", parent: admission.span.spanId, start: ns(99.77), end: ns(99.795) },
     { name: "apply_guardrail amd-rules tool_call", parent: admission.span.spanId, start: ns(99.77), end: ns(99.775) },
-    { name: "sandbox run", parent: CALL, start: ns(99.8), end: ns(100) },
-  ], "the engines run side by side from admission's start; the run follows admission");
-  assert.deepEqual([tool.startNs, tool.endNs, tool.attributes["gas.run.duration_ns"], tool.attributes["gas.admission.duration_ns"]],
-    [ns(99.77), ns(100), 200e6, 30e6], "execute_tool covers admission and the run; their lengths are attributes, in nanoseconds as Splunk reads them");
+  ], "admission takes the call's place under the turn; the engines run side by side from its start");
+  assert.deepEqual(view({ span: tool }), { name: "execute_tool run", parent: admission.span.spanId, start: ns(99.8), end: ns(100) },
+    "the call runs once admitted, so execute_tool is under admission, from where it ends: the run, with no span of its own");
+  assert.deepEqual([tool.attributes["gas.run.duration_ns"], tool.attributes["gas.admission.duration_ns"]], [200e6, 30e6],
+    "both lengths are attributes, in nanoseconds as Splunk reads them");
+  assert.deepEqual(["gas.axis.decision", "gas.axis.policy_digest", "gas.sandbox.backend", "gas.run.exit", "gas.run.outcome"].map((k) => tool.attributes[k]),
+    ["enforced", `sha256:${"e22d2c0278ce".padEnd(64, "0")}`, "firecracker", 0, "ok"], "what AXIS did in the run is on execute_tool");
+  assert.ok(!admitted.some((c) => c.span.name === "sandbox run"));
   assert.ok(admitted.every((c) => c.genai && c.span.attributes["gas.span.type"] === "control" && c.span.traceId === T && c.span.status === null
     && c.span.attributes["gas.ledger.row"] === 7 && c.span.attributes["gen_ai.conversation.id"] === "s"));
   assert.deepEqual(admission.span.attributes["gas.policy.decided_by"], ["defenseclaw", "amd-rules"]);
@@ -450,17 +454,15 @@ test("each policy check is a control span: admission and its engines under execu
     .map((k) => dcSpan.span.attributes[k]), ["control", "defenseclaw", "pre", "tool_call", "observe", false], "an engine's check is a leaf, so a Splunk control span");
   assert.deepEqual([admission.span.attributes["gen_ai.operation.name"], admission.span.attributes["galileo.span.kind"]], ["apply_guardrail", undefined],
     "admission has its engines under it, so it is not one");
-  assert.deepEqual(admitted.map((c) => JSON.parse(c.span.attributes["gen_ai.input.messages"])[0].content), ["ls", "ls", "ls", "ls"],
+  assert.deepEqual(admitted.map((c) => JSON.parse(c.span.attributes["gen_ai.input.messages"])[0].content), ["ls", "ls", "ls"],
     "each check's input is the command it judged");
-  assert.deepEqual(admitted.map((c) => c.span.attributes["gas.policy.checked"]), ["ls", "ls", "ls", "ls"],
+  assert.deepEqual(admitted.map((c) => c.span.attributes["gas.policy.checked"]), ["ls", "ls", "ls"],
     "and so is gas.policy.checked, which Splunk shows for a control span, whose input it does not");
   assert.deepEqual(["gas.policy.engine", "gas.policy.stage", "gas.policy.decision", "gas.policy.version", "gas.policy.evaluation_id", "gas.policy.latency_ns", "gas.timing"]
     .map((k) => dcSpan.span.attributes[k]), ["defenseclaw", "command", "admit", "1.0.12", "ev-1", 25e6, "reconstructed"]);
   assert.equal(amdSpan.span.attributes["gas.policy.summary"], "AMD rules amd-deskside-default@1 admitted");
-  assert.deepEqual(["gas.policy.engine", "gas.policy.decision", "gas.policy.summary"].map((k) => run.span.attributes[k]),
-    ["axis", "enforced", "ran for 200 ms in firecracker, exit 0; AXIS enforced policy e22d2c0278ce"]);
   assert.deepEqual(decisionSpansOfRow(call()).map((c) => c.span.spanId), admitted.map((c) => c.span.spanId), "a resent row makes the same spans");
-  assert.equal(new Set(admitted.map((c) => c.span.spanId)).size, 4);
+  assert.equal(new Set([...admitted.map((c) => c.span.spanId), tool.spanId]).size, 4);
 
   const refusedRow = call({ decision: "block", outcome: "not_run", block_reason: "engine_refused", result: undefined,
     admission: { decision: "refuse", reason: "defenseclaw: block", engine: { name: "defenseclaw+amd-rules", verdict: "refuse", latency_ms: 40, engines: [
@@ -469,7 +471,7 @@ test("each policy check is a control span: admission and its engines under execu
   const refused = decisionSpansOfRow(refusedRow);
   assert.deepEqual(refused.map(view).map((v) => [v.name, v.start, v.end]), [
     ["apply_guardrail gas tool_call", ns(99.96), ns(100)], ["apply_guardrail defenseclaw tool_call", ns(99.96), ns(99.998)], ["apply_guardrail amd-rules tool_call", ns(99.96), ns(99.962)],
-  ], "nothing ran, so no run span, and admission ends at the row");
+  ], "nothing ran, so admission ends at the row");
   assert.deepEqual(refused.map((c) => [c.span.attributes["gas.policy.decision"], c.span.status]), [["refuse", null], ["refuse", null], ["refuse", null]],
     "a refusal is a decision, not an error");
   assert.equal(refused[1].span.attributes["gas.policy.summary"], "DefenseClaw 1.0.12 refused, severity CRITICAL, rules PATH-SSH-KEY");
@@ -477,8 +479,11 @@ test("each policy check is a control span: admission and its engines under execu
   assert.equal(refused[0].span.attributes["gen_ai.security.decision.reason"], "defenseclaw: block: PATH-SSH-KEY, AMD-CRED-PATH",
     "GAS's reason names the rules that matched");
   assert.deepEqual(refused.slice(1).map((c) => [c.span.attributes["agent_control.action"], c.span.attributes["agent_control.matched"]]), [["deny", true], ["deny", true]]);
-  assert.equal(spanOfRow(refusedRow).span.startNs, ns(99.96));
-  assert.equal(spanOfRow(refusedRow).span.status.code, STATUS_CODE.ERROR, "the blocked call is still an error");
+  const blocked = spanOfRow(refusedRow).span;
+  assert.deepEqual([blocked.parentSpanId, blocked.startNs, blocked.endNs], [refused[0].span.spanId, ns(100), ns(100)],
+    "a blocked call is still under its admission, with no length, as it did not run");
+  assert.equal(blocked.status.code, STATUS_CODE.ERROR, "the blocked call is still an error");
+  assert.equal(blocked.attributes["gas.axis.decision"], undefined, "and says nothing of a run");
 
   const down = decisionSpansOfRow(call({}, { engines: [dc, { name: "amd-rules", reachable: false, reason: "timeout", latency_ms: 30 }] }));
   assert.deepEqual([down[2].span.status.code, down[2].span.attributes["error.type"], down[1].span.status],
@@ -488,8 +493,7 @@ test("each policy check is a control span: admission and its engines under execu
 
   const unavailable = (row, why) => {
     const spans = decisionSpansOfRow(row);
-    const policy = spans.filter((c) => c.span.name !== "sandbox run");
-    assert.ok(policy.every((c) => c.span.startNs === ns(99.8) && c.span.endNs === ns(99.8)
+    assert.ok(spans.every((c) => c.span.startNs === ns(99.8) && c.span.endNs === ns(99.8)
       && c.span.attributes["gas.timing"] === "unavailable" && c.span.attributes["gas.timing.why"] === why), `${why}: no length made up`);
     assert.equal(spanOfRow(row).span.startNs, ns(99.8), `${why}: execute_tool is the run alone`);
     return spans;
@@ -506,10 +510,11 @@ test("each policy check is a control span: admission and its engines under execu
   assert.deepEqual(decisionSpansOfRow(call({ admission: { decision: "admit" } })), [], "no engine, no policy spans");
   assert.deepEqual(decisionSpansOfRow(call({ admission: undefined })), []);
   const single = decisionSpansOfRow(call({}, { name: "amd-rules", engines: undefined }));
-  assert.deepEqual(single.map((c) => c.span.name), ["apply_guardrail gas tool_call", "sandbox run"], "one engine is the admission itself");
-  assert.deepEqual([single[0].span.attributes["gen_ai.operation.name"], single[0].span.attributes["agent_control.control_name"]], ["control", "gas"],
-    "which has nothing under it, so is a control span");
-  assert.equal(single[1].span.attributes["galileo.span.kind"], undefined, "the run is not a check");
+  assert.deepEqual(single.map(view).map((v) => [v.name, v.parent]), [["apply_guardrail gas tool_call", TURN], ["apply_guardrail amd-rules tool_call", single[0].span.spanId]],
+    "one engine is still a check under admission, as execute_tool is under admission too");
+  assert.deepEqual([single[0].span.attributes["galileo.span.kind"], single[1].span.attributes["galileo.span.kind"]], [undefined, "control"],
+    "so the engine is the Splunk control span, admission is not");
+  assert.equal(spanOfRow(call({ admission: { decision: "admit" } })).span.parentSpanId, TURN, "a call with no checks stays under the turn");
 
   const classified = (consult, classify_ms = 120) => ({ id: 1, data: { event: "llm.turn_classified", time: 10, trace_id: T, span_id: "9".repeat(16),
     parent_span_id: TURN, identity: { session: "s" }, turn: 0, envelope: "ReadOnly", consult, classify_ms } });
