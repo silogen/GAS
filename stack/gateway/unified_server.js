@@ -115,7 +115,7 @@ import { SEARCH_AUDIENCE, SEARCH_LIMITS, WEB_SEARCH_TOOL, queryRefusal, searchLi
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { APPROVAL_LABELS, ASKED_CHARS, labelsWhole, outsideCallDigest } from "../approver/protocol.js";
-import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
+import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist, withheldNote } from "./tool_plane/axis.js";
 import { describeClassification, describeHold, handleRun, shortOfEnvelope } from "./tool_plane/run_handler.js";
 import { PYTHON, alsoNamed, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable, nativeAdmission } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
@@ -4000,6 +4000,8 @@ export function createUnifiedGateway({
       };
     }
     const call = identity.forCall();
+    const turnRow = channelLeaseId ? null : (turnState.get(identity.session, currentTurn)?.category ?? null);
+    const turnEnvelope = call.lineage.envelope ?? null;
     const out = await withCatalogBind(
       {
         identity: call,
@@ -4121,6 +4123,10 @@ export function createUnifiedGateway({
             ? (leaseId) => sandboxing.executor.syncLease(leaseId)
             : null,
           resultBodies: !(bound && resolved.reason === "catalog_allow"),
+          resultNote:
+            bound && resolved.reason === "catalog_allow"
+              ? withheldNote({ row: claimedRow(gatewayCatalog, claim.claimedRaw).row?.label ?? null, turnRow, turnEnvelope })
+              : null,
           authorityTools: authorityTools(),
           rulesDigest: gatewayRulesDigest,
           installTool: sessionRegistryTool && !channelLeaseId && !spec.argvRedacted ? "install_packages" : null,

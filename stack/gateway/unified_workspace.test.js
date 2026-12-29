@@ -305,6 +305,8 @@ test("sandbox: a call that names its turn's own authority acts on the turn's wor
     const sibling = await gw.runTool("read notes.txt", undefined, null, minted.Investigation.role_id);
     assert.equal(sibling.event.lease_id, minted.Investigation.lease_id);
     assert.match(sibling.mcpText, /\[stdout_sha256 [0-9a-f]{64}\]/, "a sibling's call returns hashes");
+    assert.match(sibling.mcpText, /\[output hidden: this ran under row "Investigation", not this turn's own row "Testing"/, "and says why");
+    assert.doesNotMatch(own.mcpText, /output hidden/);
   } finally {
     await gw.close();
     helper.cleanup();

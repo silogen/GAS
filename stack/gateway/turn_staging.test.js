@@ -278,6 +278,7 @@ test("sandbox: a publish row's change commits, an unnamed run goes to the local 
     const read = await call("run", { command: "read src/a.txt" });
     // A catalog row's result comes back as digests.
     assert.ok(read.includes(`[stdout_sha256 ${sha256("from dev\n")}]`), "the local row's lease was brought up to the staging");
+    assert.match(read, /\[output hidden: this ran under row "Testing", not this turn's own row "Development".* run it again with authority "Development" if that row can run it\./);
     const ran = events("axis.toolcall").at(-1);
     assert.equal(ran.lease_id, testing);
     assert.deepEqual(ran.route, { by: "routed", label: "Testing" });

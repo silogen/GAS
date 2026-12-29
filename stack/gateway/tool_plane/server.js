@@ -25,7 +25,7 @@ import { z } from "zod";
 
 import { SessionIdentity } from "./identity.js";
 import { TraceReader } from "./trace.js";
-import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./axis.js";
+import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist, withheldNote } from "./axis.js";
 import { createDebugLog, debugLogPath } from "./debug_log.js";
 import { admissionCwd, connectorAdmission } from "./admission.js";
 import {
@@ -57,7 +57,7 @@ import { startExpiryWatcher } from "../../shared/in_flight.js";
 import { withCatalogBind } from "./run_authority_bind.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
 import { assertNoRemovedSettings, assertPlatformReady, gasProfile, loadPinnedCatalog } from "../../shared/gas_profile.js";
-import { catalogSessionView } from "../../shared/run_authority.js";
+import { catalogSessionView, claimedRow } from "../../shared/run_authority.js";
 import { catalogRoleHelp } from "../../shared/catalog.js";
 import { leaseRows } from "../../shared/authority_epoch.js";
 import { sessionEnabled } from "../../shared/admit_consult.js";
@@ -454,6 +454,10 @@ server.tool(
         ? (leaseId) => sandboxing.executor.syncLease(leaseId)
         : null,
       resultBodies: !(bound && resolved.reason === "catalog_allow"),
+      resultNote:
+        bound && resolved.reason === "catalog_allow"
+          ? withheldNote({ row: claimedRow(gatewayCatalog, authority).row?.label ?? null })
+          : null,
       workspaceNotSeeded: unseeded,
       exec: (cmd, ctx = {}) =>
         routeExec(sandboxing, {
