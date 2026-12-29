@@ -6,7 +6,7 @@ SPDX-License-Identifier: MIT
 
 # Architecture deep-dive: Claude Code + Lemonade + AXIS + SQLite
 
-![Deskside secure agent gateway architecture](./assets/architecture.png)
+![GAS architecture: the harness in the session microVM reaches the gateway only through the sandbox helper; the broker mints each turn's lease from the signed catalog, admits each call, writes it to the SQLite ledger and returns a receipt that the helper redeems before the runner starts the call under AXIS; the credential proxy and appliers perform effects; the witness cosigns ledger checkpoints.](./assets/architecture.png)
 
 The **deskside secure agent gateway** governs a coding agent entirely on **one
 machine** — no orchestrator, no rack control plane. The optional **LLM router**
@@ -109,8 +109,6 @@ in `session_info` on the main MCP endpoint. Other child sockets still open,
 and the next turn that keeps the lease retries the failed bind.
 
 ## The two-plane model
-
-![Unified gateway: both planes in one daemon](./assets/architecture.png)
 
 - **Inference plane** — Claude Code points `ANTHROPIC_BASE_URL` at the
   **gateway**, not directly at Lemonade. The gateway forwards each request

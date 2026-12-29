@@ -19,15 +19,16 @@ orchestrator, no rack control plane, no third-party SaaS.
   channel out is the gateway, over vsock. Each tool call runs fresh in an
   **AXIS** sandbox (Landlock, seccomp, network namespace) inside that microVM.
 - **Trusted:** the enforcement plane on the host. The gateway classifies the
-  turn and routes calls; the broker admits each call against the catalog and
-  the agent's lease, records it in a hash-chained **SQLite ledger** and issues
-  a receipt; the sandbox helper redeems that receipt before it starts the
-  call in the microVM; the credential proxy and appliers hold the credentials and check the lease
-  before the effect. Changes reach your checkout only through a checked
-  release from staging.
+  turn and routes calls. The broker mints each turn's lease within a signed
+  catalog, checks every call against that lease, records it in a hash-chained
+  **SQLite ledger** and returns a one-use receipt. The sandbox helper redeems
+  that receipt before it starts the call in the microVM. The credential proxy
+  and appliers, never the agent, hold the credentials and perform the effects.
+  Changes reach your checkout only through a checked release from staging.
 - **Declared exceptions:** the model (Lemonade on this machine, or a frontier
   API you opt into) sees the prompts, and an off-machine witness cosigns
-  ledger checkpoints so the log cannot be rewritten unnoticed.
+  ledger checkpoints, each with a TPM attestation of the software that wrote
+  it, so the log cannot be rewritten unnoticed.
 
 This describes the default `--harness vm` install. Assets, adversaries and
 residual risks are in [`THREAT_MODEL.md`](./THREAT_MODEL.md).
@@ -79,6 +80,14 @@ cloud Devin can send its model calls through a gateway on this machine:
 
 > **AXIS *contains* every call at execution time. SQLite records *what
 > happened*.**
+
+## Architecture
+
+![GAS architecture: the harness in the session microVM reaches the gateway only through the sandbox helper; the broker mints each turn's lease from the signed catalog, admits each call, writes it to the SQLite ledger and returns a receipt that the helper redeems before the runner starts the call under AXIS; the credential proxy and appliers perform effects; the witness cosigns ledger checkpoints.](./stack/assets/architecture.png)
+
+Each host service runs under its own account. The lettered steps happen once
+per turn, the numbered steps for each tool call. Each component is described
+in [`stack/README.md`](./stack/README.md).
 
 ## What's in it
 
