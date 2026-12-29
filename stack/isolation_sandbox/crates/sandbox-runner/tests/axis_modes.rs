@@ -10,6 +10,7 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
 
@@ -19,7 +20,12 @@ use sandbox_protocol::{
 };
 use sandbox_runner::{probe_enforcement, serve_stream, RunnerConfig, ToolUser, Transport};
 use serde_json::{json, Value};
-use tokio::io::{duplex, BufReader, DuplexStream};
+use tokio::{
+    io::{duplex, BufReader, DuplexStream},
+    sync::{Mutex, MutexGuard},
+};
+
+static ONE_RUNNER: Mutex<()> = Mutex::const_new(());
 
 fn script(path: &Path, text: &str) {
     fs::write(path, format!("#!/bin/sh\nset -eu\n{text}\n")).unwrap();
@@ -30,6 +36,7 @@ struct Guest {
     root: PathBuf,
     mode: AxisMode,
     wire: BufReader<DuplexStream>,
+    _runner: MutexGuard<'static, ()>,
 }
 
 impl Drop for Guest {
@@ -40,7 +47,10 @@ impl Drop for Guest {
 
 impl Guest {
     async fn new(mode: AxisMode) -> Self {
-        let root = std::env::temp_dir().join(format!("mode-{}-{}", std::process::id(), mode.as_str()));
+        static N: AtomicU32 = AtomicU32::new(0);
+        let one_runner = ONE_RUNNER.lock().await;
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("mode-{}-{}-{n}", std::process::id(), mode.as_str()));
         let _ = fs::remove_dir_all(&root);
         for path in ["workspace/L1", "workspace/L2", "policies", "project", "cg/call", "cg/call-L1", "cg/call-L2"] {
             fs::create_dir_all(root.join(path)).unwrap();
@@ -114,7 +124,7 @@ exec "$@""#, root.display(), env!("CARGO_BIN_EXE_sandbox-runner")));
         let mut wire = BufReader::new(host);
         let hello: RunnerHello = serde_json::from_slice(&read_json_line(&mut wire, 4096).await.unwrap()).unwrap();
         assert_eq!(hello.axis_mode, mode);
-        Self { root, mode, wire }
+        Self { root, mode, wire, _runner: one_runner }
     }
 
     fn request(&self, lease: &str, command: &str) -> Value {
@@ -357,6 +367,7 @@ async fn axis_mode_unverifiable_cleanup_refuses_release_and_export() {
 
 #[test]
 fn axis_mode_runner_binary_checks_the_startup_pin_before_dialing() {
+    let _runner = ONE_RUNNER.blocking_lock();
     for mode in ["", "None", "per_lease", "none"] {
         let run = std::process::Command::new(env!("CARGO_BIN_EXE_sandbox-runner"))
             .env_clear().env(AxisMode::SETTING, mode)
