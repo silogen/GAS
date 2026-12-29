@@ -28,15 +28,16 @@ orchestrator, no rack control plane, no third-party SaaS.
 - **Declared exceptions:** the model (Lemonade on this machine, or a frontier
   API you opt into) sees the prompts, and an off-machine witness cosigns
   ledger checkpoints, each with a TPM attestation of the software that wrote
-  it, so the log cannot be rewritten unnoticed.
+  it, so rewriting checkpointed history is caught.
 
-This describes the default `--harness vm` install. Assets, adversaries and
+This describes the default `--harness vm` install, except the mail and SQL
+appliers, which the installer does not set up. Assets, adversaries and
 residual risks are in [`THREAT_MODEL.md`](./THREAT_MODEL.md).
 
 The agent is governed on **two planes**:
 
 - **Tool / audit plane** — the agent's built-in tools are disabled; the *only*
-  way it can touch the machine is a single MCP `run` tool, and every call is
+  way it can touch the machine is the gateway's own MCP tools, and every call is
   admitted, sandboxed and recorded. Nothing runs unrecorded.
 - **Inference plane** — completions flow through a transparent **Lemonade
   proxy** that optionally consults a **semantic router** to keep cheap prompts
