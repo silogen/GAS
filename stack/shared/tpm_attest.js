@@ -321,9 +321,11 @@ export function ekCertificateProblem(ekCert, ekKey, caCerts) {
   }
   const spki = (k) => k.export({ type: "spki", format: "der" });
   if (!spki(cert.publicKey).equals(spki(ekKey))) return "the EK certificate is for another key";
+  // An EK certificate's subject is empty (TCG EK Credential Profile): it names the TPM in subjectAltName.
+  const named = (c) => (c.subject || c.subjectAltName || "a certificate with no name").replace(/\n/g, ", ");
   for (let depth = 0; depth < 6; depth += 1) {
     const issuer = cas.find((ca) => cert.checkIssued(ca) && cert.verify(ca.publicKey));
-    if (!issuer) return `no pinned CA signed ${cert.subject.replace(/\n/g, ", ")}`;
+    if (!issuer) return `no pinned CA signed ${named(cert)} (issuer ${cert.issuer.replace(/\n/g, ", ")})`;
     if (issuer.checkIssued(issuer) && issuer.verify(issuer.publicKey)) return null;
     cert = issuer;
   }

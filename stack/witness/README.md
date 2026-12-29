@@ -200,7 +200,11 @@ node witness/witness-admin.mjs confirm-ak --ledger <id> --secret <printed secret
 ```
 
 With an EK certificate that chains to the CA certificates IT gives, the AK is
-recorded as **ek-certified**: a TPM that maker made holds it. Without one it
+recorded as **ek-certified**: a TPM that maker made holds it. Give every
+certificate of the chain, the intermediate too: a Nuvoton TPM's EK certificate
+is issued by an `NPCTxxx ECC384 LeafCA`, which its `NPCTxxx ECC521 RootCA`
+signs (both named in the certificates' CA Issuers URLs; check the root's
+fingerprint out of band). Without one it
 is **owner-pinned**, which is weaker. The credential still shows the AK sits in
 the same TPM as the EK IT was given, but nothing outside IT's own handling
 vouches that this EK is a real TPM's. `enroll-ak --owner-pinned` (no EK at all)

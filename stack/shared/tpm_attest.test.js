@@ -4,14 +4,17 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { X509Certificate, createHash, generateKeyPairSync, sign } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
   OBJECT,
   akProblem,
+  ekCertificateProblem,
   encodeEccPublic,
   encodeEcdsaSignature,
   encodeQuote,
@@ -105,4 +108,31 @@ test("encodeQuote and encodeEcdsaSignature round-trip for the witness's tests", 
   assert.equal(q.resetCount, 4);
   const sig = parseTpmSignature(encodeEcdsaSignature(sign("sha256", quote, { key: ak.privateKey, dsaEncoding: "ieee-p1363" })));
   assert.equal(verifyTpmSignature(ak.publicKey, quote, sig), true);
+});
+
+// Nuvoton's EK certificates (and the TCG EK Credential Profile) leave the
+// subject empty and name the TPM in subjectAltName; Node then has no subject.
+test("an EK certificate with an empty subject is checked against the pinned CA", (t) => {
+  try {
+    execFileSync("openssl", ["version"], { stdio: "ignore" });
+  } catch {
+    t.skip("no openssl to make the certificates");
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), "ek-cert-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const at = (f) => join(dir, f);
+  const ssl = (...args) => execFileSync("openssl", args, { cwd: dir, stdio: ["ignore", "ignore", "pipe"] });
+  ssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-subj", "/CN=Test TPM Root CA", "-days", "1");
+  const ek = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  writeFileSync(at("ek.pub.pem"), ek.publicKey.export({ type: "spki", format: "pem" }));
+  ssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", "csr.key", "-subj", "/CN=placeholder", "-out", "ek.csr");
+  writeFileSync(at("ext.cnf"), "subjectAltName=critical,dirName:tpm\nbasicConstraints=critical,CA:FALSE\n[tpm]\nCN=test TPM\n");
+  ssl("x509", "-req", "-in", "ek.csr", "-force_pubkey", "ek.pub.pem", "-subj", "/", "-CA", "ca.pem", "-CAkey", "ca.key", "-days", "1", "-extfile", "ext.cnf", "-out", "ek.crt");
+  const cert = readFileSync(at("ek.crt"));
+  assert.equal(new X509Certificate(cert).subject, undefined, "the certificate under test has no subject");
+
+  assert.equal(ekCertificateProblem(cert, ek.publicKey, [readFileSync(at("ca.pem"))]), null);
+  assert.equal(ekCertificateProblem(cert, ek.publicKey, []), "no pinned CA signed DirName:CN=test TPM (issuer CN=Test TPM Root CA)");
+  assert.equal(ekCertificateProblem(cert, generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey, [readFileSync(at("ca.pem"))]), "the EK certificate is for another key");
 });
