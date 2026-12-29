@@ -1906,7 +1906,7 @@ What happened **after** admission.
 | `rules_mismatch` | The broker runs `GAS_PROFILE=production` and the gateway judged the call by admission rules other than the file the broker's `ADMISSION_RULES` names (`admission.authority.rules.match=false`). A deployment out of step, not a policy verdict: `admission.decision` stays `admit`, `admission.reason=rules_mismatch`. Outside production the call runs and the mismatch is only recorded. |
 | `workspace_not_seeded` | The turn's lease was not given the work's latest files (`axis.workspace_seed` §3.9 says why: `source_not_synced`, `source_lost`, `source_busy` or `copy_failed`; with `GAS_TURN_STAGING=on`, also `staging_not_brought_up`, §3.9.6), so no call runs on it. `admission.decision` stays `admit`, `admission.reason=workspace_not_seeded`. AXIS never ran. |
 | `principal_mismatch` | The presented lease is another account's work (§3.3.3): its owner the kernel named as another uid than the session acts as, or (a session the kernel named) an asserted owner of another name. Recorded as `axis.lineage.principal_mismatch`. |
-| `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
+| `lease_revoked` | The lease, or any lease above it, is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
 | `authority_changed` | The lease, or one above it, no longer fits what is in force (§17, lease stamp): its catalog row was removed or narrowed, now needs an approval it was not minted on, or an outside tool is offered that the turn's lease was not granted with. The writer revoked it (`axis.authority.changed`). The gateway admits again only what no longer fits, under what is in force now, which may ask for approval, and runs the call again once. Leases that still fit carry on. |
 | `unknown_lease` | Presented lease id is not in STATE. Not a mint. Never upsert. `lease_id` on the refused toolcall is that presented id. `campaign_id` is **NULL** (no derived root). Not `campaign_mismatch`. |
 | `stale_epoch` | G2 fencing: last-granted `expected_epoch` ≠ this node's ledger epoch. Parent revoke is `lease_revoked`, not this. |
@@ -3072,7 +3072,10 @@ A failed renew uses the existing refuse: `admission.decision=refuse`,
 - `authority_change` bumps `lease_epoch`. `revoke` does not. A `mint` with
   `succeeds` (another lease of the same work, replaced because its authority
   changed) starts at that lease's `lease_epoch` + 1, else at 1.
-- Child renew succeeds only if the parent is `ACTIVE`.
+- A renew succeeds only if every lease above is `ACTIVE` or `COMPLETING`; a mint
+  only if every one is `ACTIVE`. Either is refused with more than 32 leases above.
+  A refused renew's `lease_commands` row carries the state and epoch of the lease
+  that asked, not of the stopped one.
 - `revoke(L2)` → L2 `DRAINING`; L3 next renew refuses; new mint under L2 refuses;
   sibling L4 continues; in-flight AXIS call N is not killed.
 - `complete_drain` is explicit `DRAINING` → `REVOKED`. D3 does not infer AXIS exit.
