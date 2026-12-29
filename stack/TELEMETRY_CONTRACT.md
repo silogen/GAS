@@ -2246,7 +2246,9 @@ prompt and completion text are **never** stored — only their character counts.
 | `harness.release` | object \| absent | The harness release the call's User-Agent names (`shared/harness_release.js`): `status` (`pinned`, `qualified`, `unqualified`, `other_harness`: a harness other than `GAS_HARNESS`'s, `unidentified`), `harness` and `version` (null when unidentified). The harness's own word, against the pinned `harness/releases.json` |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
-| `result.prompt_tokens` | integer \| null | input tokens |
+| `result.prompt_tokens` | integer \| null | input tokens, all of them: from Anthropic, its `input_tokens` with the tokens read from and written to the prompt cache added, as Anthropic counts those apart |
+| `result.cache_read_tokens` | integer \| absent | of `prompt_tokens`, those read from the provider's prompt cache (Anthropic `cache_read_input_tokens`, OpenAI `cached_tokens`); absent when the upstream did not say |
+| `result.cache_creation_tokens` | integer \| absent | of `prompt_tokens`, those written to the prompt cache (Anthropic `cache_creation_input_tokens`); absent when the upstream did not say |
 | `result.completion_tokens` | integer \| null | output tokens |
 | `result.completion_chars` | integer \| null | completion char count |
 | `result.stop_reason` | string \| null | model stop reason |
@@ -2269,6 +2271,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `attributes."gen_ai.response.model"` | string | same as `request.model` |
 | `attributes."gen_ai.provider.name"` | string | `lemonade` \| `frontier` \| `responses` |
 | `attributes."gen_ai.usage.input_tokens"`, `…output_tokens` | integer \| null | same as `result.prompt_tokens` / `completion_tokens` |
+| `attributes."gen_ai.usage.cache_read.input_tokens"`, `…cache_creation.input_tokens` | integer \| absent | same as `result.cache_read_tokens` / `cache_creation_tokens`, and absent with them. Both are counted in `gen_ai.usage.input_tokens`, as OpenTelemetry has it |
 | `attributes.execution_location` | string | `deskside` \| `cloud`; follows `routing.tier`, and for `responses` whether `routing.upstream` is on this machine |
 | `attributes."axis.turn"` | integer \| null | turn within the session (§8) |
 | `gpu` | object \| null | GPU consumption of this call, local tier only (§9.2) |
@@ -2334,7 +2337,7 @@ One `llm.request` is one measured request record. Where each item lives:
 |------|-------|
 | Local or cloud execution | `routing.tier` / `attributes.execution_location` |
 | Requested / resolved model | `attributes."gen_ai.request.model"` / `request.model` |
-| Input / output / total tokens | `result.prompt_tokens` / `result.completion_tokens` / their sum |
+| Input / output / total tokens | `result.prompt_tokens` / `result.completion_tokens` / their sum; of the input, cached: `result.cache_read_tokens`, `result.cache_creation_tokens` |
 | User | `identity.user` (trust level in `identity.user_source`) |
 | Start / completion time, latency | `time − result.duration_ms / 1000` / `time` / `result.duration_ms` |
 | Outcome, error | `decision`, `result.status`, `result.stop_reason` |
