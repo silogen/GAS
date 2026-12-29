@@ -68,10 +68,10 @@ No other third-party source is copied into the repository.
 
 | Binary | Archive | Built from |
 |--------|---------|------------|
-| `prebuilt/axis/{axis,axisd,axis-seccomp-launcher,axis-netns-helper}` | Linux | [ROCm/axis](https://github.com/ROCm/axis) @ `AXIS_REF` (`stack/platforms/halo/versions.env`); Apache-2.0 |
+| `prebuilt/axis/{axis,axisd,axis-seccomp-launcher,axis-netns-helper}` | Linux | [ROCm/axis](https://github.com/ROCm/axis) @ `AXIS_REF` (`stack/platforms/halo/versions.env`); Apache-2.0, with its `LICENSE` and `THIRD_PARTY_NOTICES.md` beside them in `prebuilt/axis/` |
 | `prebuilt/microvm/firecracker` | Linux | [firecracker-microvm/firecracker](https://github.com/firecracker-microvm/firecracker) @ `FC_VERSION`; Apache-2.0 |
 | `prebuilt/microvm/vmlinux`; `vmlinux-6.18` | Linux; Windows | [amazonlinux/linux](https://github.com/amazonlinux/linux) @ `GUEST_KERNEL_TAG`, unmodified source, configured by `stack/isolation_sandbox/guest/kernel-config.fragment`; GPL-2.0-only |
-| `prebuilt/microvm/rootfs.ext4`; `rootfs.ext4` | Linux; Windows | Ubuntu 24.04 packages, AXIS, and this repository's `guest/` files and Rust binaries (`stack/isolation_sandbox/guest/Containerfile`); each package's own license |
+| `prebuilt/microvm/rootfs.ext4`; `rootfs.ext4` | Linux; Windows | Ubuntu 24.04 packages, AXIS (with its `LICENSE` and `THIRD_PARTY_NOTICES.md` in `/usr/share/doc/axis/`), and this repository's `guest/` files and Rust binaries (`stack/isolation_sandbox/guest/Containerfile`); each package's own license |
 | `workspace.ext4` | Windows | An empty ext4 file system made by `stack/platforms/windows/pack_release.sh`; no third-party content |
 | `stack/isolation_sandbox/target/release/{sandbox-helper,axis-channel,libaxis_channel.so}` | Linux | This repository (`stack/isolation_sandbox/`); MIT, with the crates in `Cargo.lock` |
 | `/usr/local/bin/{sandbox-runner,axis-channel}` inside `rootfs.ext4` | Linux; Windows | This repository (`stack/isolation_sandbox/`), built by `stack/isolation_sandbox/guest/Containerfile`; MIT, with the crates in `Cargo.lock` |
@@ -84,7 +84,7 @@ No other third-party source is copied into the repository.
 
 | Files | Archive | Written from |
 |-------|---------|--------------|
-| `axis/LICENSE`, `axis/THIRD_PARTY_NOTICES.md` (when AXIS's release has one) | Linux; Windows | AXIS's release |
+| `axis/LICENSE`, `axis/THIRD_PARTY_NOTICES.md` | Linux; Windows | AXIS's release archive (`axis-linux-x86_64.tar.gz`); the pack fails without either |
 | `microvm/firecracker.{LICENSE,NOTICE,THIRD-PARTY}` | Linux | The Firecracker release tarball, each file checked against its `SHA256SUMS` |
 | `microvm/vmlinux.config`; `vmlinux.config` | Linux; Windows | The kernel build (`build-kernel.sh`) |
 | `microvm/rootfs-packages/`; `rootfs-packages/` | Linux; Windows | `rootfs.ext4`, read with `debugfs` (`rootfs_packages` in `stack/platforms/halo/prebuilt.sh`): `packages.tsv`, every package's copyright file, `var/lib/dpkg/status`, `etc/os-release` |

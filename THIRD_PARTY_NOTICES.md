@@ -52,7 +52,9 @@ Each archive also carries their license texts and says where their source is. In
 under `prebuilt/` (in the Windows guest archive, `gas-guest-<tag>.tar.gz`, the same files under
 `guest/`, without Firecracker's):
 
-- `axis/LICENSE`, and `axis/THIRD_PARTY_NOTICES.md` when AXIS's release includes one;
+- `axis/LICENSE` and `axis/THIRD_PARTY_NOTICES.md`, AXIS's license and the notices of the third-party
+  code in its binaries, from AXIS's release archive (also inside `rootfs.ext4` at
+  `/usr/share/doc/axis/`);
 - `microvm/firecracker.LICENSE`, `firecracker.NOTICE` and `firecracker.THIRD-PARTY`, from the
   Firecracker release the binary is checked against;
 - `microvm/rootfs-packages/`: `packages.tsv` (every package installed in `rootfs.ext4`, with its
@@ -70,7 +72,7 @@ kernel's source (GitHub's archive of the tag, pinned by sha256 as `GUEST_KERNEL_
 
 | Component | In | Source | License |
 |-----------|----|--------|---------|
-| AXIS (`axis`, `axisd`, `axis-seccomp-launcher`, `axis-netns-helper`) | Linux archive; inside the guest root filesystem of both | [ROCm/axis](https://github.com/ROCm/axis) @ `AXIS_REF` in `stack/platforms/halo/versions.env` | Apache-2.0. Its `LICENSE` (and `THIRD_PARTY_NOTICES.md`, when AXIS's release includes one) is in `prebuilt/axis/` and the guest archive's `guest/axis/`. |
+| AXIS (`axis`, `axisd`, `axis-seccomp-launcher`, `axis-netns-helper`) | Linux archive; inside the guest root filesystem of both | [ROCm/axis](https://github.com/ROCm/axis) @ `AXIS_REF` in `stack/platforms/halo/versions.env` | Apache-2.0. Its `LICENSE` and `THIRD_PARTY_NOTICES.md` (the notices of the third-party code in its binaries) ship in `prebuilt/axis/`, in the guest archive's `guest/axis/`, and inside the guest root filesystem at `/usr/share/doc/axis/`; the pack fails without them. |
 | Firecracker | Linux archive | [firecracker-microvm/firecracker](https://github.com/firecracker-microvm/firecracker) @ `FC_VERSION` | Apache-2.0. Its `LICENSE`, `NOTICE` and `THIRD-PARTY` are in `prebuilt/microvm/` as `firecracker.*`. |
 | Linux kernel (`vmlinux`), the session microVM's guest kernel | Linux and Windows archives | [amazonlinux/linux](https://github.com/amazonlinux/linux) @ `GUEST_KERNEL_TAG`, built by `stack/isolation_sandbox/guest/build-kernel.sh` with `kernel-config.fragment` | GPL-2.0-only. Source: `linux-<GUEST_KERNEL_TAG>.tar.gz` in the same release, plus the build script and configuration in this repository; `vmlinux.config` beside it in the archive. |
 | Guest root filesystem (`rootfs.ext4`): Ubuntu 24.04 packages `bash`, `ca-certificates`, `coreutils`, `findutils`, `git`, `grep`, `iproute2`, `procps`, `python3`, `sed`, `util-linux` and their dependencies | Linux and Windows archives | [Ubuntu 24.04](https://ubuntu.com/) archive, through the `ubuntu:24.04` image (`stack/isolation_sandbox/guest/Containerfile`) | Each package's own licenses, among them GPL-2.0, GPL-3.0, LGPL-2.1, MPL-2.0 and PSF-2.0. Every installed package, its version and its Debian copyright file are in `rootfs-packages/` beside the image; its source package and version, and where Launchpad keeps that source, are in `SOURCES`. |

@@ -15,7 +15,7 @@
 // helper's filter passed it. A person whose session the session door started
 // attaches through the door instead (session_door.mjs start --interactive).
 //
-// Ctrl-] detaches, and the harness goes on; attach again to come back. While
+// Ctrl-Space detaches, and the harness goes on; attach again to come back. While
 // attached the window title names GAS and the sandbox: the harness cannot set
 // a title, so a screen that says you have left it, under that title, is the
 // harness's. When the harness is refused a new process (a `!` command, a hook,

@@ -20,7 +20,7 @@
                     -NewWork, or -Resume <root>
                     (the start lists them otherwise). -Catalog production
                     holds every change for approval, not only a push
-  gas.ps1 claude    attach to Claude Code in the session VM (Ctrl-] detaches;
+  gas.ps1 claude    attach to Claude Code in the session VM (Ctrl-Space detaches;
                     it goes on); -Prompt types one task into it and waits for it
   gas.ps1 approve   decide held turns and commands, from a second terminal:
                     approve [list] | approve approve <id> | approve deny <id> |

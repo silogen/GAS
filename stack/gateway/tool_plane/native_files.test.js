@@ -42,11 +42,25 @@ test("a write in a ReadOnly turn is refused; outside the project, anything is", 
   assert.match((await judgeNativeCall(call("Bash", { command: "id" }), { envelope: "WriteCapable", admit: admitAll })).reason, /not one of the file tools/);
 });
 
+test("a write refused in a held turn says the hold as the model is told it, not only that the lease is ReadOnly", async () => {
+  const write = call("Write", { file_path: "/work/project/demo-spans/.keep", content: "" });
+  const held = "turn 3 asked for WriteCapable (Remediation) and is held for approval (approval a-1) since 2026-12-18T10:00:00Z: the user or an approver decides it";
+  const v = await judgeNativeCall(write, { envelope: "ReadOnly", admit: admitAll, held });
+  assert.equal(v.reason, `GAS refused this Write: this turn's lease is ReadOnly: ${held}.`);
+  assert.doesNotMatch(v.reason, /Say what you would change instead/);
+  assert.equal((await judgeNativeCall(write, { envelope: "WriteCapable", admit: admitAll, held })).allow, true, "a lease that may write is not refused for the hold");
+  const read = await judgeNativeCall(call("Read", { file_path: "/work/project/a.py" }), { envelope: "ReadOnly", admit: admitAll, held });
+  assert.equal(read.allow, true, "a read is not refused for the hold");
+});
+
 test("the policy engines' refusal, an approval it needs and an unavailable check all refuse, with the engine's reason", async () => {
   const write = call("Write", { file_path: "/work/project/a.py", content: "x" });
   const engine = (inputs) => async () => ({ ...inputs, admissionEngine: { reason: "rule CMD-1" } });
   assert.match((await judgeNativeCall(write, { envelope: "WriteCapable", admit: engine({ policyWouldDeny: true }) })).reason, /does not allow it \(rule CMD-1\)/);
-  assert.match((await judgeNativeCall(write, { envelope: "WriteCapable", admit: engine({ requireApproval: true }) })).reason, /approver/);
+  assert.match(
+    (await judgeNativeCall(write, { envelope: "WriteCapable", admit: engine({ requireApproval: true }) })).reason,
+    /needs an approver's decision \(rule CMD-1\), and Claude Code's own file tools cannot wait for one, so nothing was changed\. Tell the user; do not try it another way\.$/,
+  );
   assert.match((await judgeNativeCall(write, { envelope: "WriteCapable", admit: engine({ guardUnavailable: true }) })).reason, /unavailable/);
   assert.match((await judgeNativeCall(write, { envelope: "WriteCapable", admit: engine({ policyWouldDeny: true }) })).reason, /^GAS refused this Write: /);
 });

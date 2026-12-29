@@ -123,6 +123,17 @@ function modeFields(identity, effective) {
   };
 }
 
+/** AXIS's own lines behind a degradation marker (the path Landlock skipped, the
+ *  missing network isolation), from the unfiltered output: at most 5, each cut
+ *  to 240 chars. */
+function degradedLines(...streams) {
+  return streams
+    .flatMap((s) => String(s ?? "").replace(/\x1B\[[0-9;]*m/g, "").split("\n"))
+    .filter((l) => /landlock: skipping|without network isolation/.test(l))
+    .slice(0, 5)
+    .map((l) => l.trim().slice(0, 240));
+}
+
 function executionFields(identity, result, wallMs) {
   const modes = modeFields(identity, result?.effectiveAxisMode);
   const guest = result?.execution;
@@ -138,6 +149,10 @@ function executionFields(identity, result, wallMs) {
     ...modes,
     axis_invoked: evidence.invoked,
     axis_enforced: evidence.enforced,
+    ...(guest && Array.isArray(result?.degraded) && result.degraded.length ? {
+      axis_degraded: result.degraded.map(String),
+      axis_degraded_lines: degradedLines(result.stdoutRaw, result.stderrRaw),
+    } : {}),
     axis_starts: evidence.starts,
     supervisor_starts: modes.axis_mode_requested === "per_lease" ? evidence.starts : 0,
     sandbox_starts: result?.sandboxStarts ?? 0,
@@ -156,6 +171,8 @@ function executionFields(identity, result, wallMs) {
  *  (harnessLaunchFromEnv); omitted when it opened nothing.
  *  Optional `defenseclaw_session`: "on" when GAS reports the session's
  *  lifecycle to DefenseClaw (shared/admission/session.js); absent otherwise.
+ *  Optional `delegated_by` ({ trace_id, span_id }): a subagent's session links
+ *  to the delegating session's axis.subagent.start span.
  *  Optional `profile`: "production" or "dev", the GAS_PROFILE in force. */
 export function buildSessionStart(identity, {
   gating_attested,
@@ -170,14 +187,18 @@ export function buildSessionStart(identity, {
   defenseclaw_session,
   session_door,
   native_file_tools,
+  delegated_by,
   profile,
   binding,
   wallMs,
 } = {}) {
+  const links = delegated_by?.span_id
+    ? [{ trace_id: delegated_by.trace_id, span_id: delegated_by.span_id, attributes: { "gas.link.type": "delegated_by" } }]
+    : null;
   const ev = {
     event: "axis.session_start",
     time: nowEpoch(),
-    ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null }),
+    ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null, links }),
     ...sessionLineageFields(identity, boundSessionLineage(identity)),
     ...modeFields(identity, binding?.axis_mode),
     // A restored template can carry an earlier probe. Do not count that
@@ -246,12 +267,16 @@ export function buildSessionDoorRefused(identity, refused) {
 }
 
 /** session_end — emitted once per session. `telemetry` is proxy coverage for
- *  this session (llm.request counts), not node-level completeness. */
-export function buildSessionEnd(identity, telemetry = null) {
+ *  this session (llm.request counts), not node-level completeness.
+ *  `started`: the session's axis.session_start, which this row links to (`ends`). */
+export function buildSessionEnd(identity, telemetry = null, started = null) {
+  const links = started?.span_id
+    ? [{ trace_id: started.trace_id, span_id: started.span_id, attributes: { "gas.link.type": "ends" } }]
+    : null;
   const ev = {
     event: "axis.session_end",
     time: nowEpoch(),
-    ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null }),
+    ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null, links }),
     ...sessionLineageFields(identity, boundSessionLineage(identity)),
     identity: identity.identityBlock(),
   };
@@ -315,6 +340,7 @@ export function buildToolCall({
   publishScan = null,
   publishMismatch = null,
   native = null,
+  content = null,
 }) {
   assertJointDisposition({
     decision,
@@ -331,11 +357,14 @@ export function buildToolCall({
   const ev = {
     event: "axis.toolcall",
     time: nowEpoch(),
+    // Under the request that asked for the call when the trace names it
+    // (TraceState.forCall), else under the turn's root.
     ...otelEnvelope({
       identity,
       trace,
       spanId,
-      parentSpanId: trace?.root_span_id ?? null,
+      parentSpanId: trace?.parent_span_id ?? trace?.root_span_id ?? null,
+      links: trace?.links ?? null,
     }),
     ...lineage,
     ...executionFields(identity, result, wallMs),
@@ -366,6 +395,8 @@ export function buildToolCall({
   if (commandId) ev.command_id = commandId;
   if (handleId) ev.handle_id = handleId;
   if (native) ev.native = native;
+  // Only with GAS_LEDGER_CONTENT=on (ledger_content.js): { stdout, stderr }, redacted.
+  if (content) ev.content = content;
   if (identity.route) ev.route = identity.route;
   // Record the capability class + the AXIS policy digest the call actually ran
   // under. A root / legacy lease has no envelope; its calls carry the digest of
@@ -569,13 +600,14 @@ export function buildProjectTransfer(identity, direction, moved) {
 
 /** project_landed — what one pull did in the developer's checkout, as the
  *  session door's client reports it (gateway/project_door.js landed): counts,
- *  a digest of each list, conflicts by reason. Never names or content. */
-export function buildProjectLanded(identity, landed) {
+ *  a digest of each list, conflicts by reason. Never names or content.
+ *  `links`: `landed_from` the axis.project_out that sent those files. */
+export function buildProjectLanded(identity, landed, links = null) {
   const lineage = identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);
   return {
     event: "axis.project_landed",
     time: nowEpoch(),
-    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null, links }),
     ...lineage,
     lease_id: landed.lease_id,
     identity: identity.identityBlock(),
@@ -587,6 +619,25 @@ export function buildProjectLanded(identity, landed) {
     written_digest: landed.written_digest,
     removed_digest: landed.removed_digest,
     kept_digest: landed.kept_digest,
+  };
+}
+
+/** The project door's recorder: builds each transfer's row and hands it to
+ *  `emit`; a pull's axis.project_landed links to the axis.project_out that
+ *  last sent that lease's files. */
+export function projectRecorder(identity, emit) {
+  const sentOut = new Map();
+  return (direction, moved) => {
+    let event;
+    if (direction === "landed") {
+      const out = sentOut.get(moved.lease_id);
+      const links = out ? [{ trace_id: out.trace_id, span_id: out.span_id, attributes: { "gas.link.type": "landed_from" } }] : null;
+      event = buildProjectLanded(identity, moved, links);
+    } else {
+      event = buildProjectTransfer(identity, direction, moved);
+      if (direction === "out") sentOut.set(moved.lease_id, event);
+    }
+    return emit(event);
   };
 }
 
@@ -626,13 +677,15 @@ export function buildTaintEvent(identity, taint) {
 
 // An outside server's tools are listed at gateway start, before the session
 // has a lease: lineage only once one is bound.
-function outsideEvent(event, identity, field, record) {
+// `links`: to the request that asked for the call, which is in the turn's
+// trace while this row is in the session's.
+function outsideEvent(event, identity, field, record, links = null) {
   const bound = identity.lineageBound ?? Boolean(identity.lineage?.lease_id);
   const lineage = !bound ? {} : identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);
   return {
     event,
     time: nowEpoch(),
-    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null, links }),
     ...lineage,
     identity: identity.identityBlock(),
     [field]: record,
@@ -648,8 +701,8 @@ export function buildOutsideToolsEvent(identity, record) {
 
 /** axis.outside_call: one call to an outside tool, sent or refused, and why.
  *  Digests and sizes of the arguments and the result, never either. */
-export function buildOutsideCallEvent(identity, record) {
-  return outsideEvent("axis.outside_call", identity, "call", record);
+export function buildOutsideCallEvent(identity, record, links = null) {
+  return outsideEvent("axis.outside_call", identity, "call", record, links);
 }
 
 /** axis.registry_call: one install_packages call (shared/registry/hop.js),
@@ -703,8 +756,8 @@ export function buildDeskMcpEvent(identity, record) {
  *  start reads the body already fetched and writes axis.fetch only. The URL
  *  redacted as a command is, with its digest; the page's digest and size,
  *  never the text. */
-export function buildFetchEvent(identity, phase, record) {
-  return outsideEvent(phase === "intent" ? "axis.fetch.intent" : "axis.fetch", identity, "fetch", record);
+export function buildFetchEvent(identity, phase, record, links = null) {
+  return outsideEvent(phase === "intent" ? "axis.fetch.intent" : "axis.fetch", identity, "fetch", record, links);
 }
 
 /** axis.pull_request.intent, written once a pull request is approved and
@@ -720,8 +773,8 @@ export function buildPullRequestEvent(identity, phase, record) {
  *  the call ended, refused ones included (gateway/web_search.js). The query
  *  redacted as a command is, with its digest; the results' links and the
  *  digest of their text, never the text. */
-export function buildSearchEvent(identity, phase, record) {
-  return outsideEvent(phase === "intent" ? "axis.search.intent" : "axis.search", identity, "search", record);
+export function buildSearchEvent(identity, phase, record, links = null) {
+  return outsideEvent(phase === "intent" ? "axis.search.intent" : "axis.search", identity, "search", record, links);
 }
 
 export const SERVICE_EVENTS = Object.freeze(["open", "traffic", "close"]);
@@ -740,8 +793,9 @@ export const SUBAGENT_EVENTS = Object.freeze(["start", "end", "refused"]);
 /** axis.subagent.{start,end,refused}, on the delegating session at its turn's
  *  lease. `subagent` carries the subagent's session and lease, the envelope
  *  proposed for its task and the one granted, the call's tool_use_id, and on
- *  end the outcome; digests of the task and the answer, never their text. */
-export function buildSubagentEvent(identity, kind, subagent) {
+ *  end the outcome; digests of the task and the answer, never their text.
+ *  `links`: to the request that asked for the delegate call. */
+export function buildSubagentEvent(identity, kind, subagent, links = null) {
   if (!SUBAGENT_EVENTS.includes(kind)) throw new Error(`unknown subagent event ${kind}`);
   const lineage = identity.lineageFields
     ? identity.lineageFields()
@@ -749,7 +803,7 @@ export function buildSubagentEvent(identity, kind, subagent) {
   return {
     event: `axis.subagent.${kind}`,
     time: nowEpoch(),
-    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null, links }),
     ...lineage,
     identity: identity.identityBlock(),
     subagent,
@@ -759,8 +813,9 @@ export function buildSubagentEvent(identity, kind, subagent) {
 export const APPROVAL_EVENTS = Object.freeze(["pending", "decided", "carried", "stop"]);
 
 /** axis.approval.{pending,decided,carried,stop}. `approval` carries ids, the requested
- *  envelope and labels, the decision, the approver name, and latency; never the prompt. */
-export function buildApprovalEvent(identity, kind, approval) {
+ *  envelope and labels, the decision, the approver name, and latency; never the prompt.
+ *  `links`: `for_turn` the root span of the turn it is about. */
+export function buildApprovalEvent(identity, kind, approval, links = null) {
   if (!APPROVAL_EVENTS.includes(kind)) throw new Error(`unknown approval event ${kind}`);
   const lineage = identity.lineageFields
     ? identity.lineageFields()
@@ -768,7 +823,7 @@ export function buildApprovalEvent(identity, kind, approval) {
   return {
     event: `axis.approval.${kind}`,
     time: nowEpoch(),
-    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null, links }),
     ...lineage,
     identity: identity.identityBlock(),
     approval,

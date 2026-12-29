@@ -254,6 +254,7 @@ if (limits.required && !limits.cgroups) {
 const leaseCgroups = limits.cgroups;
 const hostCalls = new HostLeaseCalls();
 
+let sessionStarted = null;
 let sessionStart;
 function ensureSessionStarted() {
   // Concurrent calls must wait for the same verified binding, including
@@ -298,7 +299,8 @@ async function startSession() {
         identity.effectiveAxisMode = extra.binding.axis_mode;
       }
       extra.wallMs = Date.now() - startedAt;
-      sink.emit(buildSessionStart(identity, extra));
+      sessionStarted = buildSessionStart(identity, extra);
+      sink.emit(sessionStarted);
       if (!experiment && sandboxing.executor && process.env.SANDBOX_PREWARM === "1" && started?.ok) {
         // Boot while the model thinks about its first tool call.
         await sandboxing.executor.warm();
@@ -547,7 +549,7 @@ async function main() {
     await leaseCgroups?.close();
     if (identity.end()) {
       try {
-        sink.emit(buildSessionEnd(identity));
+        sink.emit(buildSessionEnd(identity, null, sessionStarted));
       } catch (e) {
         log("session_end emit failed:", e.message || e);
       }

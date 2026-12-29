@@ -54,7 +54,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, s
 import { join, relative, resolve } from "node:path";
 
 import { ulimitPrefix } from "./axis.js";
-import { GUEST_PROJECT_PATH } from "./native_files.js";
+import { GUEST_HARNESS_HOME, GUEST_PROJECT_PATH } from "./native_files.js";
 import { axisMode as configuredMode, executionMode, isProduction } from "../../shared/gas_profile.js";
 import { harnessLaunchFromEnv as launchRecordFromEnv } from "../../shared/harness_launch.js";
 import { SESSION_VM_DEVELOPER_SKILLS, readStagedSet, skillSetSpec } from "../../shared/developer_skills.js";
@@ -479,7 +479,7 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
   // GAS_NATIVE_FILE_TOOLS=staged: the harness works on its view, at the
   // project path, where the runner mounts it (native_view.js fills it).
   const view = String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() === "staged";
-  const cwd = String(env.HARNESS_CWD || (view ? GUEST_PROJECT_PATH : "/home/harness")).trim() || "/home/harness";
+  const cwd = String(env.HARNESS_CWD || (view ? GUEST_PROJECT_PATH : GUEST_HARNESS_HOME)).trim() || GUEST_HARNESS_HOME;
   // Claude -p will not send /v1/messages without a key. The session's token
   // is the key only when the gateway checks it, since only then does it take
   // the key off before the call goes upstream. The stand-in is not frontier
@@ -493,8 +493,8 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
     env: {
       ANTHROPIC_BASE_URL: "http://127.0.0.1:13400",
       ANTHROPIC_API_KEY: apiKey,
-      CLAUDE_CONFIG_DIR: "/home/harness/.claude",
-      HOME: "/home/harness",
+      CLAUDE_CONFIG_DIR: `${GUEST_HARNESS_HOME}/.claude`,
+      HOME: GUEST_HARNESS_HOME,
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
       DISABLE_AUTOUPDATER: "1",
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "1",
@@ -513,7 +513,7 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
         : { CI: "1" }),
       // Its PATH check runs even so, until ~/.local/bin is on PATH. Last, and
       // inert: /home/harness is noexec, and the harness can start no process.
-      PATH: `/harness/bin:/usr/local/bin:/usr/bin:/bin${tty ? ":/home/harness/.local/bin" : ""}`,
+      PATH: `/harness/bin:/usr/local/bin:/usr/bin:/bin${tty ? `:${GUEST_HARNESS_HOME}/.local/bin` : ""}`,
     },
     mcpJson,
     ...(view ? { view: true } : {}),

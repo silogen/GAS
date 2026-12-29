@@ -171,6 +171,7 @@ export async function classifyTurn(
         : assertCatalog(gatewayCatalog);
     const mode = classifyMode(env);
     const askConsult = consult === undefined ? createPromptConsult(env, { role: "prompt" }) : consult;
+    const started = performance.now();
     const consulted = askConsult ? askConsult({ text: prompt, identity, trace, lineage }) : Promise.resolve(null);
     let jev;
     if (mode === "keyword") {
@@ -194,6 +195,7 @@ export async function classifyTurn(
       task_digest: promptDigest(prompt),
       task_source: "chat",
       consult: consultSummary(verdict),
+      classify_ms: Math.round(performance.now() - started),
       hidden_chars: hidden,
       continuation: namesNoNewWork(prompt),
     };

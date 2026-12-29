@@ -53,7 +53,7 @@ which holds the corporate proxy's root; Git's own store does not, and the
 clone fails with "SSL peer certificate ... was not OK".
 
 `install` downloads the release named in [`artifacts.json`](./artifacts.json)
-(the host tools and the guest image) and DefenseClaw 1.0.8, the version
+(the host tools and the guest image) and DefenseClaw 1.0.12, the version
 Linux runs ([`versions.json`](./versions.json)), and refuses
 anything whose sha256 differs from the pin. The GAS repo is private, so the
 release download signs in as you: with `GITHUB_TOKEN`, `gh`, or the GitHub
@@ -64,7 +64,7 @@ Then, for your own tasks:
 
 ```powershell
 stack\platforms\windows\gas.cmd start
-stack\platforms\windows\gas.cmd claude      # attach to Claude Code; Ctrl-] detaches
+stack\platforms\windows\gas.cmd claude      # attach to Claude Code; Ctrl-Space detaches
 stack\platforms\windows\gas.cmd claude -Prompt "Run the tests and write a summary to results.txt"
 stack\platforms\windows\gas.cmd status
 stack\platforms\windows\gas.cmd stop        # syncs every lease back, then stops

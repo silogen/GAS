@@ -100,17 +100,54 @@ With those, `node scripts/audit_read.mjs --store splunk` reads it, and
 
 `node splunk/ship_ledger.mjs`, with `AUDIT_DB`, `SPLUNK_HEC_URL`,
 `SPLUNK_HEC_TOKEN_FILE` and `SPLUNK_HEC_ACK=1`, copies the ledger's new events
-to the main index. Nothing in this repository runs it: the orchestrator runs it
+to the main index, and its authority log as its own stream (sourcetype
+`axis:authority_log`, its hash chain checked before each page is sent;
+TELEMETRY_CONTRACT §14). Nothing in this repository runs it: the orchestrator runs it
 after each session, or a timer does. With the broker (`GAS_BROKER_SOCKET`), the
 ledger is the broker's `/var/lib/gas-broker/audit.db`, which only the
 `gas-broker` user can read: run the shipper as that user, with `AUDIT_DB` set
 to it.
 
+`node splunk/ship_otlp.mjs` sends the same rows to Splunk Agent Observability
+as OpenTelemetry spans (TELEMETRY_CONTRACT §14): `SPLUNK_AO_CONSOLE_URL` (or
+`SPLUNK_AO_OTLP_URL`, or `SPLUNK_AO_REALM` for Observability Cloud),
+`SPLUNK_AO_API_KEY_FILE` (or `SPLUNK_AO_O11Y_TOKEN_FILE`), `SPLUNK_AO_PROJECT`
+and `SPLUNK_AO_AGENT_STREAM`. It keeps its own watermark, so it runs beside
+`ship_ledger.mjs`, as the same user.
+
+To send them live through the Splunk OpenTelemetry Collector instead, run
+`sudo COLLECTOR_TARGET=o11y SPLUNK_REALM=<realm> SPLUNK_TOKEN_FILE=<file> bash platforms/halo/install_collector.sh`
+(`COLLECTOR_TARGET=ao` with `SPLUNK_AO_CONSOLE_URL`, `SPLUNK_AO_PROJECT` and
+`SPLUNK_AO_AGENT_STREAM` for Agent Observability; `COLLECTOR_TARGET=otlp` with
+`COLLECTOR_OTLP_URL` for any OTLP receiver, such as a local Tempo). It runs
+the collector as `gas-otelcol` on `127.0.0.1:4318`, with the key in
+`/etc/gas/otelcol/splunk.token`, and the service `gas-ship-otlp`, which runs
+`ship_otlp.mjs --follow` as `gas-broker` and sends each commit within a
+fraction of a second of it landing (`SPLUNK_AO_SPANS`, `SPLUNK_AO_LAYERS`). Run it from a checkout `gas-broker` can read, not one in
+a private home, with a `NODE` that `gas-broker` can run and that the
+checkout's `node_modules` were built for: it refuses one that cannot open the
+ledger with them. The collector's binary goes in `/usr/local/lib/gas-otelcol`,
+not `/opt/gas`, so a desk upgrade (which replaces `/opt/gas`) leaves it
+running. `--remove` takes it out and keeps the watermark.
+
+The same script installs the HEC copy when asked, and leaves it off
+otherwise: `GAS_SPLUNK_HEC=collector` sends it through the collector (its HEC
+receiver on `127.0.0.1:8088`, `COLLECTOR_HEC_PORT`), `GAS_SPLUNK_HEC=direct`
+straight to Splunk, each with `SPLUNK_HEC_URL` and `SPLUNK_HEC_TOKEN_FILE`
+(Splunk's HEC and its token), and a timer that runs `ship_ledger.mjs` as
+`gas-broker` on the same interval (`SPLUNK_INDEX`, `SPLUNK_SHIP_LAYERS`;
+`SPLUNK_SHIP_LAYERS=authority` for the authority rows and the authority log
+only). Direct, with `SPLUNK_HEC_ACK=1`, a row counts as shipped once Splunk
+indexed it; through the collector, once Splunk answered 200
+(TELEMETRY_CONTRACT §14). Rerunning with `GAS_SPLUNK_HEC=off` takes the HEC
+copy out and keeps its watermarks.
+
 **Policy engines.** `GAS_POLICY_ENGINES` picks the engines that judge each
 command, and the connector enforces the stricter verdict. The default,
 `defenseclaw,amd`, asks DefenseClaw (below) and the AMD rules, in process. The
 two parse commands differently, so each refuses commands the other admits
-(`tests/admission/fixtures.json` records which). `GAS_POLICY_ENGINES=amd`
+(`tests/admission/fixtures.json` records which). The AMD rules judge a file
+tool call (`read`, `glob`, `grep`, `write`, `edit`) by the paths it touches. `GAS_POLICY_ENGINES=amd`
 runs the AMD rules alone, with no DefenseClaw. Switching means restarting the
 connector. Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/admission`
 ([`demos/admission/`](./demos/admission/README.md)).
@@ -127,7 +164,7 @@ DefenseClaw client's live test
 (`gateway/tool_plane/test/defenseclaw_admission.test.js`) need a gateway with
 these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
 `platforms/halo/start_defenseclaw.sh` writes them:
-- DefenseClaw 1.0.8 (`config_version: 8`), the release the corpus was
+- DefenseClaw 1.0.12 (`config_version: 8`), the release the corpus was
   recorded against;
 - the Claude Code connector (`claw.mode` and `guardrail.connector:
   claudecode`), whose hook route can block;
@@ -369,7 +406,7 @@ production profile, and the operator picks the catalog with `--catalog`:
 
 | `--catalog` | For | Without an approver | Waits for one |
 |---|---|---|---|
-| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace; installing pytest, requests and their dependencies | another package, a push, a pull request (the developer's own, with `--self-approve WriteCapable`) |
+| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace; installing pytest, requests and their dependencies | another package, a push, a pull request (the developer's own, with `--self-approve WriteCapable` or `catalog`) |
 | `production` (`catalog/deskside.catalog.json`) | CI, release automation, unattended jobs | reading, running tests | every code change, a push |
 | a file | the operator's own rows | as its rows say | as its rows say |
 
@@ -468,6 +505,60 @@ gateway under the production profile, refuse it under a lower one, which a
 GAS from before the field would read without the rule. An upgrade that keeps
 a manifest signed over the shipped catalog at 2 needs one signed again over
 it at 3.
+
+**`--self-approve catalog`.** With `catalog` the catalog row decides, not a
+limit: what a row that says `approver: self` holds (a turn, a push, a pull
+request, and a plan held by that row alone) is the developer's, up to that
+row's own envelope, and a row that says `approvers`, or names no approver,
+keeps it an approver's. It is the default of a fresh `--profile dev` install
+with at least one `--approver`; any other fresh install gets `off`, a
+production install stays `off` unless `--self-approve` says otherwise, and
+an upgrade keeps what is installed. The floors hold as they do under a limit:
+a hold by a policy engine (DefenseClaw, the AMD rules), work leaving the host
+that is not a push to a repository the row names, and a tainted session still
+go to an approver.
+
+When such a turn is held while `gas claude` is attached, the developer is
+asked in that terminal, over Claude Code's screen:
+
+```
+GAS: Approval required (Turn 3)
+
+Claude wants to:
+  Create a folder called demo-spans
+
+Why approval is needed:
+  This action modifies the filesystem.
+  The Remediation catalog rule requires WriteCapable
+  permission and your approval before proceeding.
+
+Permission: WriteCapable
+Rule: Remediation
+
+Approve? [y/N]
+```
+
+"Claude wants to" is the developer's own request as the gateway saw it,
+shown for recognition; what y approves is the envelope and the rule below
+it. y approves, and the held call goes ahead (answered after
+`GAS_HOLD_WAIT_S`, the agent's next call does); n or Enter denies, and the
+agent is told it was denied and that there is nothing to run. The answer is
+read on the host by `gas claude`, as the desk user, and sent on the
+approver's requester socket as `gas ask approve` sends it: nothing in the
+session microVM, Claude Code or the model can answer it, and the keys typed
+while it is up go to it, never to Claude Code. The detach key, Ctrl-Space
+unless `GAS_DETACH_KEY` names another, still detaches. Esc,
+Ctrl-C or two minutes with no answer leave the turn held for `gas ask
+approve` later, and a decision made elsewhere takes the question down. A
+turn held for an approver instead shows one line on the bottom row, `held
+for an approver:` and why, until the approver decides it, and the agent is
+told an approver decides it.
+With no terminal attached nothing is asked and the turn waits as before.
+`GAS_ASK_IN_TERMINAL=off` in the developer's environment turns the question
+off. In the shipped interactive catalog only Publish holds a turn, so that
+is where the question comes up; a pull request is shown whole and approved
+by its digest, with `gas ask`. The production catalog's Remediation row says
+`approvers`, so under it nothing is asked.
 
 A row at `schema_version` 2 may also set `limits`, any of `cpus`,
 `memory_mb` and `tasks`, to run its leases under less than the platform's
@@ -938,10 +1029,11 @@ gas claude
 
 `gas claude` starts the session, or gets it again, and puts this terminal on
 Claude Code in the session microVM, through the door: the broker checks the
-attach against the work's lease and records it. Ctrl-] detaches and Claude
-Code goes on; `gas claude` attaches again. Where `]` needs AltGr (Nordic and
-German layouts), `GAS_DETACH_KEY=ctrl-x`, say, names another detach key; it
-never reaches Claude Code. `gas status` shows the services and
+attach against the work's lease and records it. Ctrl-Space detaches and
+Claude Code goes on; `gas claude` attaches again. Ctrl-Space needs no AltGr
+on any layout, and Claude Code has no use for it, as it has for Ctrl and
+most letters and for Ctrl-]. `GAS_DETACH_KEY=ctrl-]`, say, names another
+detach key; it never reaches Claude Code. `gas status` shows the services and
 the session, and an approver decides held turns with `gas approve`. `gas
 ask` is the desk user's side: it answers the agent's questions and decides
 what the session may decide itself (`gas ask list`, `show`, `approve`,

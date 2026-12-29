@@ -211,7 +211,7 @@ cases = {}
 exec(open(sys.argv[2], encoding="utf-8").read(), cases)
 problems = []
 # The client's own window title, the one OSC on the screen that is not the harness's.
-for title in (b"\x1b[22;0t\x1b]0;GAS: %s (Ctrl-] detaches)\x07" % sys.argv[3].encode(),
+for title in (b"\x1b[22;0t\x1b]0;GAS: %s (Ctrl-Space detaches)\x07" % sys.argv[3].encode(),
               b"\x1b]0;GAS: detached from %s\x07\x1b[23;0t" % sys.argv[3].encode()):
     if data.count(title) != 1:
         problems.append(f"the client's title {title!r} appears {data.count(title)} times, not once")
@@ -314,7 +314,7 @@ print(json.dumps(argv))' "$HARNESS_ARGV")"
   {"send": "Use the run tool to echo PONG and then stop.\r"},
   {"check": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${VERIFY[@]}"), "code": 0, "retry": 240, "timeout": 30},
   {"expect": "PONG", "timeout": 120},
-  {"send": "\u001d"},
+  {"send": "\u0000"},
   {"exit": 0, "timeout": 20}
 ]
 EOF
@@ -328,7 +328,7 @@ EOF
     cat > "$D/t2b.json" <<EOF
 [
   {"expect": "$PROMPT_RE", "timeout": 60},
-  {"send": "\u001d"},
+  {"send": "\u0000"},
   {"exit": 0, "timeout": 20}
 ]
 EOF
@@ -357,7 +357,7 @@ print(sum(1 for e in rows if ((e.get("command") or {}).get("argv_redacted") or [
   {"wait": 1},
   {"send": "\r"},
   {"wait": 15},
-  {"send": "\u001d"},
+  {"send": "\u0000"},
   {"exit": 0, "timeout": 20}
 ]
 EOF
@@ -381,7 +381,7 @@ sys.stdout.write(screen_text(open(sys.argv[2], "rb").read().decode("utf-8", "rep
     # bottom row once the screen is still (#153). A later repaint draws over
     # it, so it is looked for in what was written.
     if grep -aqF '[gas-terminal] refused a process start: in the session VM' "$D/t2c.bin" \
-      && grep -aqF 'refused a process start (Ctrl-] detaches)' "$D/t2c.bin"; then
+      && grep -aqF 'refused a process start (Ctrl-Space detaches)' "$D/t2c.bin"; then
       pass "T2: after \"!id\" the developer was told why: a [gas-terminal] refused line, and the window title"
     else
       fail "T2: after \"!id\" nothing told the developer why ($D/t2c.bin)"
@@ -394,8 +394,8 @@ print(re.sub(r"\s+", " ", text)[-600:])' <<<"$t2c_text")"
 import os, sys
 sandbox = sys.argv[1].encode()
 # The client's own window title is the one OSC on the screen that is not Claude Code's.
-titles = (b"\x1b[22;0t\x1b]0;GAS: %s (Ctrl-] detaches)\x07" % sandbox,
-          b"\x1b]0;GAS: %s: refused a process start (Ctrl-] detaches)\x07" % sandbox,
+titles = (b"\x1b[22;0t\x1b]0;GAS: %s (Ctrl-Space detaches)\x07" % sandbox,
+          b"\x1b]0;GAS: %s: refused a process start (Ctrl-Space detaches)\x07" % sandbox,
           b"\x1b]0;GAS: detached from %s\x07\x1b[23;0t" % sandbox)
 for path in sys.argv[2:]:
     if not os.path.exists(path):
@@ -480,7 +480,7 @@ try {
   {"wait": 1},
   {"send": "\r"},
   {"wait": 15},
-  {"send": "\u001d"},
+  {"send": "\u0000"},
   {"exit": 0, "timeout": 20}
 ]
 EOF
@@ -502,7 +502,7 @@ from terminal_drive import screen_text
 sys.stdout.write(screen_text(open(sys.argv[2], "rb").read().decode("utf-8", "replace")))' "$HERE" "$D/t3.bin" 2>/dev/null)"
     # The door relays the helper's frames, the refusal (#116) among them.
     if grep -aqF '[session-door] refused a process start: in the session VM' "$D/t3.bin" \
-      && grep -aqF 'refused a process start (Ctrl-] detaches)' "$D/t3.bin"; then
+      && grep -aqF 'refused a process start (Ctrl-Space detaches)' "$D/t3.bin"; then
       pass "T3: after \"!id\" through the door the developer was told why: a [session-door] refused line and the window title"
     else
       fail "T3: after \"!id\" through the door nothing told the developer why ($D/t3.bin)"

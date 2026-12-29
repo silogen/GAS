@@ -16,7 +16,7 @@
 #   bash stack/platforms/halo/run_vm_gateway.sh --prompt "<task>"  # one claude -p run: prints its answer and returns
 #
 # On a terminal, attach from another shell with the command it prints
-# (scripts/gas_terminal.mjs attach); Ctrl-] detaches and the harness goes on.
+# (scripts/gas_terminal.mjs attach); Ctrl-Space detaches and the harness goes on.
 # With --prompt the helper does not report when the detached claude ends, so
 # this asks the VM, as the harness user, every 2 s; once claude is gone it
 # prints the VM's /home/harness/harness.log, where claude -p writes the

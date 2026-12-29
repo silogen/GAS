@@ -36,6 +36,38 @@ export function newSpanId() {
   return randomBytes(8).toString("hex");
 }
 
+/** W3C traceparent for a span: how a span is handed to another process (the
+ *  TRACEPARENT environment variable, as OpenTelemetry's env carrier names it). */
+export function traceparent({ trace_id, span_id } = {}) {
+  return /^[0-9a-f]{32}$/.test(trace_id ?? "") && /^[0-9a-f]{16}$/.test(span_id ?? "") ? `00-${trace_id}-${span_id}-01` : null;
+}
+
+/** The span a traceparent names, or null. */
+export function parseTraceparent(value) {
+  const m = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/.exec(String(value ?? "").trim());
+  return m ? { trace_id: m[1], span_id: m[2] } : null;
+}
+
+/** An OpenTelemetry span link: a causal edge to a span that is not the parent. */
+export function spanLink(span, type, attributes = {}) {
+  return { trace_id: span.trace_id, span_id: span.span_id, attributes: { "gas.link.type": type, ...attributes } };
+}
+
+/** Links of one type to each span that has ids; null when none has. */
+export function linksTo(type, ...spans) {
+  const out = spans.filter((s) => s?.trace_id && s?.span_id).map((s) => spanLink(s, type));
+  return out.length ? out : null;
+}
+
+// Enough for the calls of the turns in flight; the oldest is forgotten first.
+const SPAN_MEMORY = 1024;
+
+function remember(map, key, value) {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > SPAN_MEMORY) map.delete(map.keys().next().value);
+}
+
 /** Resolve the shared statefile path for a session. */
 export function traceStatePath(session, env = process.env) {
   const override = (env.AXIS_TRACE_STATE || "").trim();
@@ -47,6 +79,15 @@ export function traceStatePath(session, env = process.env) {
 /** Shared per-session trace state persisted to a JSON statefile. The proxy owns
  *  writes (it advances the turn); the connector only reads (see readTraceState). */
 export class TraceState {
+  // Where a call's and a result's spans hang (a tool call under the model
+  // call that asked for it), by the harness's
+  // tool_use_id, and the results each request carried, by its seq. In memory
+  // only: a tool plane in this process (the unified gateway) reads it; the
+  // two-process connector keeps the turn's root as parent.
+  #asked = new Map();
+  #ran = new Map();
+  #fed = new Map();
+
   constructor(session, env = process.env) {
     this.session = session;
     this.path = traceStatePath(session, env);
@@ -75,6 +116,59 @@ export class TraceState {
 
   current() {
     return { trace_id: this.trace_id, root_span_id: this.root_span_id, turn: this.turn };
+  }
+
+  /** A request's span asked for these calls. */
+  noteAsked(ids, span) {
+    if (!span?.span_id) return;
+    for (const id of ids ?? []) if (typeof id === "string" && id) remember(this.#asked, id, { trace_id: span.trace_id, span_id: span.span_id });
+  }
+
+  /** The span of the row that recorded the call. */
+  noteRan(id, span) {
+    if (typeof id === "string" && id && span?.span_id) remember(this.#ran, id, { trace_id: span.trace_id, span_id: span.span_id });
+  }
+
+  /** A result's span arrived in request `seq`. */
+  noteFed(seq, id, span) {
+    if (!Number.isInteger(seq) || !span?.span_id) return;
+    const links = this.#fed.get(seq) ?? new Map();
+    const key = id || span.span_id;
+    if (!links.has(key)) links.set(key, spanLink(span, "fed_by", id ? { "gas.tool_use_id": id } : {}));
+    remember(this.#fed, seq, links);
+  }
+
+  /** The links to the results request `seq` carried, once. */
+  takeFed(seq) {
+    const links = this.#fed.get(seq);
+    this.#fed.delete(seq);
+    return links ? [...links.values()] : [];
+  }
+
+  /** The turn's trace for a call: under the request that asked for it when
+   *  that request is in this trace, else linked to it. */
+  forCall(id) {
+    const trace = this.ensure();
+    const asked = typeof id === "string" && id ? this.#asked.get(id) : null;
+    if (!asked) return trace;
+    return asked.trace_id === trace.trace_id
+      ? { ...trace, parent_span_id: asked.span_id }
+      : { ...trace, links: [spanLink(asked, "asked_by")] };
+  }
+
+  /** A result's parent span in `trace`: the call that returned it, else the
+   *  request that asked for it; null for the turn's root. */
+  resultParent(id, trace) {
+    if (typeof id !== "string" || !id || !trace?.trace_id) return null;
+    for (const span of [this.#ran.get(id), this.#asked.get(id)]) if (span?.trace_id === trace.trace_id) return span.span_id;
+    return null;
+  }
+
+  /** Links from a row about call `id` that lives in another trace (the
+   *  session's) to the request that asked for it. */
+  askedLinks(id) {
+    const asked = typeof id === "string" && id ? this.#asked.get(id) : null;
+    return asked ? [spanLink(asked, "asked_by")] : [];
   }
 
   #persist() {

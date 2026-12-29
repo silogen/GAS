@@ -158,13 +158,17 @@ export function buildLlmSessionStart(identity, trace, platform, governance = nul
   };
 }
 
-export function buildLlmSessionEnd(identity, trace, telemetry = null, lineage = null) {
+// `started`: the session's llm.session_start, which this row links to (`ends`).
+export function buildLlmSessionEnd(identity, trace, telemetry = null, lineage = null, started = null) {
   const sessionTrace = trace ?? { trace_id: newTraceId() };
   const stats = sessionTelemetry(telemetry);
+  const links = started?.span_id
+    ? [{ trace_id: started.trace_id, span_id: started.span_id, attributes: { "gas.link.type": "ends" } }]
+    : null;
   return {
     event: "llm.session_end",
     time: nowEpoch(),
-    ...otelEnvelope({ identity, trace: sessionTrace, spanId: newSpanId(), parentSpanId: null }),
+    ...otelEnvelope({ identity, trace: sessionTrace, spanId: newSpanId(), parentSpanId: null, links }),
     ...lineageJoin(identity, lineage),
     identity: identity.identityBlock(),
     ...(stats ? { telemetry: stats } : {}),
@@ -174,10 +178,11 @@ export function buildLlmSessionEnd(identity, trace, telemetry = null, lineage = 
 /** Per-turn envelope PROPOSAL (the ledger seam to the tool plane). The proxy
  *  classifies the prompt. On the unified daemon the broker mints the turn child
  *  in that classify callback, before inference. The two-process connector still
- *  reads this row on the first tool call. Privacy: never carries prompt text —
+ *  reads this row on the first tool call. Privacy: carries no prompt text unless
+ *  the desk set GAS_LEDGER_CONTENT=on (`content.prompt`, ledger_content.js) —
  *  only the envelope/category/approval, the cross-check's labels and error code,
  *  and a digest of the JEV scores. */
-export function buildTurnClassified(identity, trace, classification = {}) {
+export function buildTurnClassified(identity, trace, classification = {}, content = null) {
   return {
     event: "llm.turn_classified",
     time: nowEpoch(),
@@ -199,16 +204,19 @@ export function buildTurnClassified(identity, trace, classification = {}) {
     task_digest: classification.task_digest ?? null,
     task_source: classification.task_source ?? null,
     consult: classification.consult ?? null,
+    classify_ms: classification.classify_ms ?? null,
     hidden_chars: classification.hidden_chars ?? 0,
     ...(classification.continuation ? { continuation: true } : {}),
+    ...(content ? { content } : {}),
   };
 }
 
 /** One tool result the proxy screened before the model saw it
  *  (inference_plane/ingress_screen.js). Names the result by digest and the tool
  *  that returned it; never carries its text. `request_seq` is the request it
- *  first arrived in: the llm.request with that request.seq is the call it fed. */
-export function buildLlmIngress(identity, trace, ingress, lineage = null, requestSeq = null) {
+ *  first arrived in: the llm.request with that request.seq is the call it fed.
+ *  `parentSpanId`: the call that returned it, when known; else the turn's root. */
+export function buildLlmIngress(identity, trace, ingress, lineage = null, requestSeq = null, { parentSpanId = null } = {}) {
   return {
     event: "llm.ingress",
     time: nowEpoch(),
@@ -216,7 +224,7 @@ export function buildLlmIngress(identity, trace, ingress, lineage = null, reques
       identity,
       trace,
       spanId: newSpanId(),
-      parentSpanId: trace?.root_span_id ?? null,
+      parentSpanId: parentSpanId ?? trace?.root_span_id ?? null,
     }),
     ...lineageJoin(identity, lineage),
     identity: identity.identityBlock(),
@@ -313,7 +321,7 @@ export function buildLlmCompaction(identity, trace, compaction, lineage = null, 
 /** The background classifier's verdict on one result the rules let through
  *  (inference_plane/ingress_screen.js). Joins llm.ingress by digest; never
  *  carries the text. */
-export function buildLlmIngressClassified(identity, trace, record, lineage = null, requestSeq = null) {
+export function buildLlmIngressClassified(identity, trace, record, lineage = null, requestSeq = null, { parentSpanId = null } = {}) {
   return {
     event: "llm.ingress_classified",
     time: nowEpoch(),
@@ -321,7 +329,7 @@ export function buildLlmIngressClassified(identity, trace, record, lineage = nul
       identity,
       trace,
       spanId: newSpanId(),
-      parentSpanId: trace?.root_span_id ?? null,
+      parentSpanId: parentSpanId ?? trace?.root_span_id ?? null,
     }),
     ...lineageJoin(identity, lineage),
     identity: identity.identityBlock(),
@@ -376,6 +384,8 @@ export function buildLlmRequest({
   providerRefusal = null,
   release = null,
   refusal = null,
+  links = null,
+  content = null,
 }) {
   const spanId = newSpanId();
   const placed = releaseBlock(release);
@@ -396,6 +406,7 @@ export function buildLlmRequest({
       trace,
       spanId,
       parentSpanId: trace?.root_span_id ?? null,
+      links,
     }),
     ...lineageJoin(identity, lineage),
     attributes: {
@@ -458,5 +469,7 @@ export function buildLlmRequest({
           tokens_measured: false,
           tool_use_ids: [],
         },
+    // Only with GAS_LEDGER_CONTENT=on (ledger_content.js): { input, output }.
+    ...(content ? { content } : {}),
   };
 }

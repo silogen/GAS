@@ -52,7 +52,7 @@ function sameGrant(asked, now) {
 /**
  * @param {{ catalog?: object|null, approver?: object|null,
  *   grantOf?: (asked: { authority?: number|string, head?: string, base?: string }) =>
- *     ({ lease_id: string, item: object, envelope: string, egress: object[], label: string|null, approver_rule: string|null, route?: object }
+ *     ({ lease_id: string, item: object, envelope: string, egress: object[], label: string|null, approver_rule: string|null, row_envelope?: string|null, route?: object }
  *       |{ refused: string }|null),
  *   approvalContext?: () => object, emit?: (record: object, phase?: "intent"|"result") => void,
  *   onApproval?: (kind: "pending"|"decided", approval: object) => void,
@@ -95,6 +95,7 @@ export function createPullRequestTool({
       labels: [],
       egress: grant.egress,
       approver_rule: grant.approver_rule,
+      row_envelope: grant.row_envelope ?? null,
       held_by: ["row"],
       requested_at: Date.now() / 1000,
     };

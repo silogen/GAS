@@ -174,6 +174,26 @@ export function approverRuleFor(catalog, labels) {
   return named.map((l) => (rows.has(l) ? rowApprover(rows.get(l)) : "approvers")).reduce(narrowerApprover);
 }
 
+const ROW_ENVELOPES = ["ReadOnly", "ExecuteLocal", "WriteCapable"];
+
+/**
+ * The widest envelope of the rows of `catalog` that `labels` name: what a
+ * request on them may need at most. Null with no label, or when one names no
+ * row, or a row without a known envelope.
+ */
+export function rowEnvelopeFor(catalog, labels) {
+  const rows = new Map((catalog?.rows ?? []).map((r) => [r.label, r]));
+  const named = [...new Set((labels ?? []).filter(Boolean))];
+  if (named.length === 0) return null;
+  let widest = -1;
+  for (const l of named) {
+    const at = ROW_ENVELOPES.indexOf(rows.get(l)?.envelope);
+    if (at < 0) return null;
+    widest = Math.max(widest, at);
+  }
+  return ROW_ENVELOPES[widest];
+}
+
 function assertRowApprover(row, version) {
   if (version === 1) {
     if (Object.hasOwn(row, "approver")) throw new Error(`catalog ${row.label} approver needs schema_version 2`);

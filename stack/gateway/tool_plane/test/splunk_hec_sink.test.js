@@ -8,6 +8,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 
 import {
   SplunkHecSink,
@@ -89,6 +90,14 @@ test("hecEnvelope routes by index, sourcetype, source and host, and keeps the ev
   assert.equal(JSON.stringify(env.event), JSON.stringify(e), "the event is byte-identical");
 });
 
+test("a stream that is not of events names its own sourcetype and source; an event keeps its own source", () => {
+  const record = { stream: "authority_log", seq: 1, time: 1_700_000_000 };
+  const env = hecEnvelope(record, { index: INDEX, sourcetype: "axis:authority_log", source: "authority_log" });
+  assert.deepEqual([env.sourcetype, env.source, env.time], ["axis:authority_log", "authority_log", record.time]);
+  assert.equal(hecEnvelope(sampleEvent(), { index: INDEX, source: "authority_log" }).source, "axis-mcp");
+  assert.equal(hecEnvelope(record, { index: INDEX }).sourcetype, "axis:event", "without one, the event families' rule");
+});
+
 test("sourcetypeFor keeps each event family on its own sourcetype", () => {
   assert.equal(sourcetypeFor("axis.toolcall"), "axis:toolcall");
   assert.equal(sourcetypeFor("axis.session_start"), "axis:session");
@@ -164,6 +173,30 @@ test("a rejected token is final: one request, then a drop", async () => {
     assert.match(sink.health().lastError, /HEC 403 code 4: Invalid token/);
   } finally {
     await sink.close();
+    await hec.close();
+  }
+});
+
+test("a redirect is final and not followed: the HEC it points at gets nothing", async () => {
+  const hec = await startFakeHec({ tokens: { [TOKEN]: { indexes: [INDEX] } } });
+  let asked = 0;
+  const redirector = createServer((req, res) => {
+    asked += 1;
+    req.resume();
+    res.writeHead(307, { location: `${hec.url}${req.url}` }).end();
+  });
+  await new Promise((resolve) => redirector.listen(0, "127.0.0.1", resolve));
+  const sink = new SplunkHecSink({ url: `http://127.0.0.1:${redirector.address().port}`, token: TOKEN, index: INDEX, log: () => {}, ...FAST });
+  try {
+    sink.emit(sampleEvent());
+    await sink.flush();
+    assert.equal(asked, 1, "a redirect is not retried");
+    assert.equal(hec.eventRequests(), 0, "nor followed");
+    assert.equal(sink.ok(), false);
+    assert.match(sink.health().lastError, /HEC 307/);
+  } finally {
+    await sink.close();
+    await new Promise((resolve) => redirector.close(resolve));
     await hec.close();
   }
 });

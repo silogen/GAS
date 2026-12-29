@@ -164,17 +164,17 @@ test("a refusal reaches the caller with the helper's kind and reason", async () 
 
 test("the window title names GAS while attached, and the old one comes back on leaving", () => {
   const title = titleSequences("sbx-1a2b");
-  assert.equal(title.attach, "\x1b[22;0t\x1b]0;GAS: sbx-1a2b (Ctrl-] detaches)\x07");
+  assert.equal(title.attach, "\x1b[22;0t\x1b]0;GAS: sbx-1a2b (Ctrl-Space detaches)\x07");
   assert.equal(title.leave, "\x1b]0;GAS: detached from sbx-1a2b\x07\x1b[23;0t");
-  assert.equal(title.refused, "\x1b]0;GAS: sbx-1a2b: refused a process start (Ctrl-] detaches)\x07");
+  assert.equal(title.refused, "\x1b]0;GAS: sbx-1a2b: refused a process start (Ctrl-Space detaches)\x07");
   // A sandbox id from the helper never brings a sequence of its own.
   const odd = titleSequences("sbx\x07\x1b]52;c;eA==\x07");
-  assert.equal(odd.attach, "\x1b[22;0t\x1b]0;GAS: sbx52ceA (Ctrl-] detaches)\x07");
+  assert.equal(odd.attach, "\x1b[22;0t\x1b]0;GAS: sbx52ceA (Ctrl-Space detaches)\x07");
   assert.equal(titleSequences("sbx-1a2b", "Ctrl-X").attach, "\x1b[22;0t\x1b]0;GAS: sbx-1a2b (Ctrl-X detaches)\x07", "the detach key in use");
-  assert.equal(title.plain, "\x1b]0;GAS: sbx-1a2b (Ctrl-] detaches)\x07", "no second push on the title stack");
-  assert.equal(title.note("turn 3 held for approval of WriteCapable"), "\x1b]0;GAS: sbx-1a2b: turn 3 held for approval of WriteCapable (Ctrl-] detaches)\x07");
+  assert.equal(title.plain, "\x1b]0;GAS: sbx-1a2b (Ctrl-Space detaches)\x07", "no second push on the title stack");
+  assert.equal(title.note("turn 3 held for approval of WriteCapable"), "\x1b]0;GAS: sbx-1a2b: turn 3 held for approval of WriteCapable (Ctrl-Space detaches)\x07");
   // What the gateway words never ends the title early or starts a sequence of its own.
-  assert.equal(title.note("by bob\x07\x1b]52;c;eA==\x07"), "\x1b]0;GAS: sbx-1a2b: by bob ]52;c;eA== (Ctrl-] detaches)\x07");
+  assert.equal(title.note("by bob\x07\x1b]52;c;eA==\x07"), "\x1b]0;GAS: sbx-1a2b: by bob ]52;c;eA== (Ctrl-Space detaches)\x07");
   assert.equal(title.note("x".repeat(500)).length, title.note("x".repeat(120)).length, "a title note is cut");
 });
 
@@ -264,6 +264,71 @@ test("notices close together wait in turn: none takes the place of another", () 
   assert.deepEqual(many.screen.filter((s) => s !== "-"), ["1", "3", "4"], "past the cap the oldest waiting is dropped");
 });
 
+test("a pinned notice is drawn over a screen that never goes still, and again after each write, until a key or its time", () => {
+  const { board, screen, advance } = noticeBoard();
+  board.raise(() => "turn 1 held for an approver", { pinMs: 30_000 });
+  advance(0);
+  assert.deepEqual(screen, ["turn 1 held for an approver"], "drawn at once, not after a still screen");
+  for (let i = 0; i < 5; i += 1) {
+    board.still();
+    advance(100);
+  }
+  assert.equal(screen.filter((s) => s === "turn 1 held for an approver").length, 6, "drawn again after each of the spinner's writes");
+  board.raise(() => "later");
+  advance(2_000);
+  assert.equal(screen.includes("later"), false, "one raised behind it waits past holdMs");
+  advance(28_000);
+  board.still();
+  advance(300);
+  assert.equal(screen.at(-1), "later", "and takes its turn once the pin's time is up");
+
+  const keyed = noticeBoard();
+  keyed.board.raise(() => "pinned", { pinMs: 30_000 });
+  keyed.advance(0);
+  keyed.board.key();
+  assert.equal(keyed.board.busy, false, "a key once it is drawn takes it off");
+
+  const ahead = noticeBoard();
+  ahead.board.raise(() => "waiting for a still screen");
+  ahead.board.raise(() => "pinned", { pinMs: 30_000 });
+  ahead.advance(0);
+  assert.deepEqual(ahead.screen, ["pinned"], "it goes before one not yet drawn");
+});
+
+test("a notice pinned with no end stays over the spinner until drop(id), and the next then takes its turn", () => {
+  const { board, screen, advance } = noticeBoard();
+  board.raise(() => "turn 0 held for an approver", { pinMs: Infinity, id: "a-1" });
+  advance(0);
+  board.raise(() => "behind it");
+  for (let i = 0; i < 20; i += 1) {
+    advance(60_000);
+    board.still();
+  }
+  advance(0);
+  assert.equal(screen.includes("behind it"), false, "ten minutes on, still up and the other still waits");
+  assert.equal(screen.at(-1), "turn 0 held for an approver");
+  board.key();
+  assert.equal(board.pinned()?.(80), "turn 0 held for an approver", "a key, or a terminal's reply read as one, leaves it up");
+  const before = screen.length;
+  board.still({ drawn: true });
+  advance(0);
+  assert.equal(screen.length, before, "drawn by the caller with the harness's output: not drawn a second time");
+  board.drop("other");
+  board.drop("a-1");
+  assert.equal(screen.at(-1), "-", "taken off");
+  advance(300);
+  assert.equal(screen.at(-1), "behind it");
+  assert.equal(board.pinned(), null, "one not pinned is not drawn with the harness's output");
+
+  const queued = noticeBoard();
+  queued.board.raise(() => "a");
+  queued.advance(300);
+  queued.board.raise(() => "b", { pinMs: Infinity, id: "b" });
+  queued.board.drop("b");
+  queued.board.key();
+  assert.equal(queued.board.busy, false, "one dropped while it waited is never drawn");
+});
+
 test("the refused notice names the client it came through and fits on one row", () => {
   assert.equal(
     refusedNotice("[session-door]", 200),
@@ -290,15 +355,17 @@ test("the developer's input is anything the terminal sends but its own focus rep
   assert.equal(userInput(Buffer.alloc(0)), false);
 });
 
-test("the detach key: Ctrl-] unless GAS_DETACH_KEY names another, never one the keyboard needs", () => {
-  assert.deepEqual(detachKey(undefined), { byte: 0x1d, name: "Ctrl-]" });
-  assert.deepEqual(detachKey(" "), { byte: 0x1d, name: "Ctrl-]" });
+test("the detach key: Ctrl-Space unless GAS_DETACH_KEY names another, never one the keyboard needs", () => {
+  assert.deepEqual(detachKey(undefined), { byte: 0x00, name: "Ctrl-Space" });
+  assert.deepEqual(detachKey(" "), { byte: 0x00, name: "Ctrl-Space" });
+  assert.deepEqual(detachKey("Ctrl-Space"), { byte: 0x00, name: "Ctrl-Space" });
+  assert.deepEqual(detachKey("ctrl-@"), { byte: 0x00, name: "Ctrl-Space" }, "the same byte");
+  assert.deepEqual(detachKey("ctrl-]"), { byte: 0x1d, name: "Ctrl-]" });
   assert.deepEqual(detachKey("ctrl-x"), { byte: 0x18, name: "Ctrl-X" });
   assert.deepEqual(detachKey("Ctrl-G"), { byte: 0x07, name: "Ctrl-G" });
   assert.deepEqual(detachKey("ctrl-\\"), { byte: 0x1c, name: "Ctrl-\\" });
-  assert.deepEqual(detachKey("ctrl-@"), { byte: 0x00, name: "Ctrl-@" });
   for (const [spec, why] of [
-    ["ctrl-[", /give ctrl- and a letter/],
+    ["ctrl-[", /give ctrl-space, or ctrl- and a letter/],
     ["ctrl-i", /Tab/],
     ["ctrl-j", /Enter/],
     ["ctrl-m", /Enter/],

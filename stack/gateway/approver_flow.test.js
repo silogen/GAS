@@ -30,6 +30,7 @@ import { canonicalJson } from "../shared/canonical_json.js";
 import { defaultCatalogPath, shippedCatalogPath } from "../shared/catalog.js";
 import { __setLayaLoaderForTests } from "../shared/laya_selector.js";
 import { startFakeAnthropic } from "../shared/testing/fake_anthropic.js";
+import { selectLayers, traceDag } from "../shared/trace_dag.js";
 
 const GAS_APPROVE = fileURLToPath(new URL("../approver/gas-approve.mjs", import.meta.url));
 
@@ -166,6 +167,60 @@ test("with the llm selector, an edit request runs as the row the model named say
   } finally {
     __setLayaLoaderForTests(null);
     await new Promise((r) => selector.close(r));
+  }
+});
+
+test("a turn's approval rows link to the root span of that turn, and the trace DAG puts them under it in the authority layer", async () => {
+  const api = await startFakeAnthropic();
+  const upstream = { LEMON_UPSTREAM: api.url, LEMON_TRANSLATE_LOCAL: "0", DEVICE_SAMPLE_INTERVAL_MS: "0" };
+  try {
+    await withApprover(
+      async ({ gw, env, approver, admin }) => {
+        await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
+        try {
+          const res = await fetch(`http://127.0.0.1:${gw.httpServer.address().port}/v1/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "m", max_tokens: 16, messages: [{ role: "user", content: "apply the fix and patch the production file" }] }),
+          });
+          await res.text();
+          assert.equal(res.status, 200);
+          await waitFor(() => approver.pending.size === 1);
+          const [held] = (await admin({ op: "list" })).pending;
+          await admin({ op: "approve", approval_id: held.approval_id });
+          await waitFor(() => approver.pending.size === 0);
+          await gw.approvalsSettled();
+        } finally {
+          await new Promise((r) => gw.httpServer.close(r));
+        }
+
+        const db = new Database(env.AUDIT_DB, { readonly: true });
+        try {
+          const rows = (event) => db.prepare("SELECT data FROM events WHERE event = ? ORDER BY id").all(event).map((r) => JSON.parse(r.data));
+          const [turn] = rows("llm.turn_classified");
+          assert.ok(turn?.trace_id && turn.parent_span_id, "the proxied turn has a trace and a root span");
+          const root = [{ trace_id: turn.trace_id, span_id: turn.parent_span_id, attributes: { "gas.link.type": "for_turn" } }];
+          assert.deepEqual(rows("axis.approval.pending")[0].links, root);
+          assert.deepEqual(rows("axis.approval.decided")[0].links, root);
+
+          const dag = traceDag(db);
+          const approvals = dag.edges.filter((e) => e.kind === "approval");
+          assert.equal(approvals.length, 2);
+          assert.ok(approvals.every((e) => e.from === `T:${env.AXIS_SESSION}:${turn.trace_id}` && e.span === "agree"));
+          assert.ok(approvals.every((e) => dag.nodes.find((n) => n.id === e.to).layer === "authority"));
+          const work = selectLayers(dag, ["work"]);
+          assert.equal(work.nodes.some((n) => n.layer === "authority"), false);
+          const layer = new Map(dag.nodes.map((n) => [n.id, n.layer]));
+          const workEdges = dag.edges.filter((e) => layer.get(e.from) === "work" && layer.get(e.to) === "work");
+          assert.deepEqual(work.edges, workEdges, "leaving the authority out leaves every edge of the work");
+        } finally {
+          db.close();
+        }
+      },
+      { env: upstream },
+    );
+  } finally {
+    await api.close();
   }
 });
 
@@ -669,17 +724,26 @@ test("denied and expired: the turn stays ReadOnly and the decision is recorded",
 const deniedWrite = async () => ({
   code: 1, stdout: "", stderr: "touch: cannot touch 'notes.md': Permission denied", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1,
 });
-const HELD = /turn \d+ asked for WriteCapable( \([^)]+\))? and is held for approval since \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ: wait for the approver's decision, then try again\]$/;
+// Who decides is said once the approver has answered queued; before, the user or an approver.
+const DECIDER = "(?:the user or an approver decides it|an approver decides it \\(gas approve\\), not the user, so tell the user it waits for an approver)";
+const HELD_TEXT =
+  `turn \\d+ asked for WriteCapable(?: \\([^)]+\\))? and is held for approval \\(approval [0-9a-f-]{36}\\) since \\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ: ` +
+  `${DECIDER}; once it is approved, make the same call again; do not try it another way`;
+const HELD = new RegExp(`${HELD_TEXT}\\]$`);
 
 test("while a turn waits for its approver, a failed call says it is held and to wait; approved, the note is gone", async () => {
   await withApprover(async ({ gw, approver, admin }) => {
     await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
     await waitFor(() => approver.pending.size === 1);
     const [id] = approver.pending.keys();
+    await waitFor(() => gw.identity.held?.self_approvable !== undefined);
+    assert.equal(gw.identity.held.self_approvable, "not_a_plan", "the approver's queued answer: an approver's, under off");
     const failed = await gw.runTool("touch notes.md", deniedWrite);
     assert.equal(failed.event.envelope, "ReadOnly");
     assert.match(failed.mcpText, /\[envelope ReadOnly: read-only workspace, no network; turn \d+ asked for WriteCapable/);
     assert.match(failed.mcpText, HELD);
+    assert.ok(failed.mcpText.includes(`held for approval (approval ${id}) since`), "the real id");
+    assert.match(failed.mcpText, /an approver decides it \(gas approve\), not the user/);
     assert.deepEqual([gw.identity.held.state, gw.identity.held.envelope, gw.identity.held.approval_id], ["pending", "WriteCapable", id]);
     assert.doesNotMatch((await gw.runTool("echo ok")).mcpText, /held for approval/, "a call that succeeded carries no note");
 
@@ -690,6 +754,20 @@ test("while a turn waits for its approver, a failed call says it is held and to 
     assert.equal(after.event.envelope, "WriteCapable");
     assert.doesNotMatch(after.mcpText, /held for approval|asked for/);
   }, { env: { GAS_HOLD_WAIT_S: "0" } });
+});
+
+test("a held turn carries the user's own words and its rows' envelope to the approver; the ledger keeps neither text", async () => {
+  await withApprover(async ({ gw, approver, approvalRows }) => {
+    await gw.classifyRequest(newTurn("apply the fix and  patch\nthe production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [{ approval }] = approver.pending.values();
+    assert.equal(approval.asked, "apply the fix and patch the production file", "one line, as the user wrote it");
+    assert.deepEqual([approval.envelope, approval.row_envelope, approval.approver_rule], ["WriteCapable", "WriteCapable", "approvers"]);
+    const pending = approvalRows().find((r) => r.event === "axis.approval.pending");
+    assert.equal(pending.approval_id, approval.approval_id);
+    assert.equal(pending.row_envelope, "WriteCapable");
+    assert.equal(Object.hasOwn(pending, "asked"), false, "the user's words stay out of the ledger");
+  });
 });
 
 // First call denied as the ReadOnly sandbox denies a write, later calls succeed.
@@ -809,7 +887,10 @@ test("a denial that lands while the denied write still runs: not run again, and 
     const out = await run;
     assert.equal(calls.length, 1);
     assert.equal(out.event.envelope, "ReadOnly");
-    assert.match(out.mcpText, /and the approver denied it: the turn stays ReadOnly\]$/);
+    assert.ok(
+      out.mcpText.endsWith(`, and approval ${id} was denied by bob: the turn stays ReadOnly; there is nothing to run for it: tell the user it was denied, and do not try it another way]`),
+      out.mcpText,
+    );
     assert.doesNotMatch(out.mcpText, /wait for/);
   });
 });
@@ -903,7 +984,7 @@ test("a denied write that waited is told the approver denied it, not to wait", a
     const out = await run;
     assert.equal(calls.length, 1, "not run again");
     assert.equal(out.event.envelope, "ReadOnly");
-    assert.match(out.mcpText, /and the approver denied it: the turn stays ReadOnly\]$/);
+    assert.ok(out.mcpText.endsWith(`, and approval ${id} was denied by bob: the turn stays ReadOnly; there is nothing to run for it: tell the user it was denied, and do not try it another way]`), out.mcpText);
     assert.doesNotMatch(out.mcpText, /wait for/);
   });
 });
@@ -919,9 +1000,14 @@ test("while held, a failure that is not a denied write does not wait, and a wait
     assert.ok(Date.now() - t0 < 300, "returned without waiting");
     assert.equal(approver.pending.size, 1);
 
-    const out = await gw.runTool("touch notes.md", deniedWrite);
+    const told = [];
+    const out = await gw.runTool("touch notes.md", deniedWrite, null, undefined, undefined, (...a) => told.push(a));
     assert.equal(out.event.envelope, "ReadOnly");
     assert.match(out.mcpText, HELD);
+    const id = [...approver.pending.keys()][0];
+    assert.deepEqual(told.map(([p, t]) => [p, t]), [[0, 1]], "told once as it began; the next comes 5s on");
+    assert.equal(told[0][2].startsWith(`Waiting for approval (0s of 1s): turn `), true);
+    assert.match(told[0][2], new RegExp(`asked for WriteCapable.* and is held for approval ${id}\\. Decide it with \`gas ask approve ${id}\``));
   }, { env: { GAS_HOLD_WAIT_S: "0.2" } });
 });
 
@@ -981,7 +1067,7 @@ test("while a write turn is held, an export on its ReadOnly lease is told to wai
     assert.equal(out.event.block_reason, "egress_refused");
     assert.match(
       out.mcpText,
-      new RegExp(`^\\[blocked\\] egress refused under ReadOnly: this lease cannot export; turn ${turn} asked for WriteCapable \\(Remediation\\) and is held for approval since [^:]+:\\d\\d:\\d\\dZ: wait for the approver's decision, then try again; command was not run$`),
+      new RegExp(`^\\[blocked\\] egress refused under ReadOnly: this lease cannot export; ${HELD_TEXT.replace("turn \\d+", `turn ${turn}`)}; command was not run$`),
     );
     assert.doesNotMatch(out.mcpText, /development turn|a turn of its own/);
   }, { env: { GAS_HOLD_WAIT_S: "0" } });
@@ -1480,7 +1566,10 @@ test("denied or expired, a failed call says the turn stays ReadOnly, not to wait
     await admin({ op: "deny", approval_id: id, reason: "not today" });
     await gw.approvalsSettled();
     const failed = await gw.runTool("touch notes.md", deniedWrite);
-    assert.match(failed.mcpText, /asked for WriteCapable( \([^)]+\))?, and the approver denied it: the turn stays ReadOnly\]$/);
+    assert.ok(
+      failed.mcpText.endsWith(`, and approval ${id} was denied by bob: the turn stays ReadOnly; there is nothing to run for it: tell the user it was denied, and do not try it another way]`),
+      failed.mcpText,
+    );
     assert.doesNotMatch(failed.mcpText, /wait for/);
 
     await gw.classifyRequest(newTurn("investigate the logs"));
@@ -1493,7 +1582,10 @@ test("denied or expired, a failed call says the turn stays ReadOnly, not to wait
       await waitFor(() => approver.pending.size === 1);
       await waitFor(() => approver.pending.size === 0);
       await gw.approvalsSettled();
-      assert.match((await gw.runTool("touch notes.md", deniedWrite)).mcpText, /and its approval expired with no decision: the turn stays ReadOnly\]$/);
+      assert.match(
+        (await gw.runTool("touch notes.md", deniedWrite)).mcpText,
+        /and approval [0-9a-f-]{36} expired with no decision: the turn stays ReadOnly; nothing of it runs: tell the user, who can ask again, and do not try it another way\]$/,
+      );
     },
     { timeoutS: 0.2 },
   );
@@ -1517,7 +1609,7 @@ test("with no approver service, a held turn's failed call says it needs one and 
     await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
     const failed = await gw.runTool("touch notes.md", deniedWrite);
     assert.equal(failed.event.envelope, "ReadOnly");
-    assert.match(failed.mcpText, /asked for WriteCapable( \([^)]+\))?, which needs an approver's decision, and no approver service is set: the turn stays ReadOnly\]$/);
+    assert.match(failed.mcpText, /asked for WriteCapable( \([^)]+\))?, which needs an approver's decision, and no approver service is set: the turn stays ReadOnly; nothing of it runs: tell the user\]$/);
     assert.equal(gw.identity.held.state, "no_approver");
   } finally {
     await gw.close();

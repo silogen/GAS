@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 
 import { redactCommand, formatToolResult } from "./axis.js";
 import { buildToolCall } from "./sqlite_events.js";
+import { ledgerContentConfig, toolContent } from "../ledger_content.js";
 import {
   auditRequired,
   envFlag,
@@ -134,13 +135,24 @@ const ENVELOPE_LIMIT = {
 
 const utc = (at) => (Number.isFinite(at) ? new Date(Math.floor(at) * 1000).toISOString().replace(".000Z", "Z") : null);
 
+// Who decides a pending hold, by the approver's queued answer (self_approvable):
+// the user, in their own terminal, or an approver; unknown until it answers.
+const DECIDES = {
+  user: (id) =>
+    `GAS is asking the user in their own terminal to approve it (or with gas ask approve ${id}), so tell them it waits for their answer there`,
+  approver: () => "an approver decides it (gas approve), not the user, so tell the user it waits for an approver",
+  unknown: () => "the user or an approver decides it",
+};
+const AFTER = "do not try it another way";
+
 /** The current turn's approval hold as the model is told it, or null when the
  *  turn is not held (identity.held). A held turn acts ReadOnly. Pending is the
  *  only state worth waiting for: after a denial, an expiry, or with no
- *  approver set, the turn stays ReadOnly. */
+ *  approver set, the turn stays ReadOnly and nothing of it runs. */
 export function describeHold(held) {
   if (!held) return null;
   const asked = `turn ${held.turn} asked for ${held.envelope}${held.category ? ` (${held.category})` : ""}`;
+  const id = held.approval_id ? `approval ${held.approval_id}` : "its approval";
   const unconfirmed =
     held.why === "cross_check"
       ? held.failed
@@ -149,15 +161,25 @@ export function describeHold(held) {
       : "";
   if (held.state === "pending") {
     const since = utc(held.since);
-    return `${asked} and is held for approval${since ? ` since ${since}` : ""}${unconfirmed}: wait for the approver's decision, then try again`;
+    const who = held.self_approvable === true ? "user" : held.self_approvable ? "approver" : "unknown";
+    return (
+      `${asked} and is held for approval${held.approval_id ? ` (${id})` : ""}${since ? ` since ${since}` : ""}${unconfirmed}: ` +
+      `${DECIDES[who](held.approval_id)}; once it is approved, make the same call again; ${AFTER}`
+    );
   }
+  const by = held.decided_by ? ` by ${held.decided_by}` : "";
   const why = {
     no_approver: "which needs an approver's decision, and no approver service is set",
     too_many_rows: "which needs more rows approved than an approver is shown at once (ask for them in separate turns)",
-    denied: "and the approver denied it",
-    expired: "and its approval expired with no decision",
+    denied: `and ${id} was denied${by}`,
+    expired: `and ${id} expired with no decision`,
   }[held.state];
-  return `${asked}${unconfirmed}, ${why ?? `and the approval did not widen it (${held.state})`}: the turn stays ReadOnly`;
+  const next = {
+    no_approver: "; nothing of it runs: tell the user",
+    denied: `; there is nothing to run for it: tell the user it was denied, and ${AFTER}`,
+    expired: `; nothing of it runs: tell the user, who can ask again, and ${AFTER}`,
+  }[held.state];
+  return `${asked}${unconfirmed}, ${why ?? `and the approval did not widen it (${held.state})`}: the turn stays ReadOnly${next ?? ""}`;
 }
 
 const READ_ONLY_WHY = {
@@ -467,6 +489,7 @@ export async function handleRun({
 }) {
   const enteredAt = Date.now();
   const argvRedacted = recordedArgv ?? ["bash", "-c", redactCommand(command)];
+  const capture = ledgerContentConfig(env);
   const launch = harnessLaunchFromEnv(env);
   const binding = native
     ? {
@@ -960,6 +983,7 @@ export async function handleRun({
       handleId: receipt?.handle_id,
       toolName,
       publishScan: read.scan,
+      content: toolContent(result, capture),
     });
     const durable = emitDurable({
       sqliteSink: sink,
@@ -1157,6 +1181,7 @@ export async function handleRun({
       handleId: receipt?.handle_id,
       toolName,
       publishScan: verified.scan,
+      content: toolContent(result, capture),
     });
     const durable = emitDurable({
       sqliteSink: sink,
@@ -1225,6 +1250,7 @@ export async function handleRun({
     harness,
     toolName,
     native: receipt?.native ?? null,
+    content: toolContent(result, capture),
   });
   const durable = emitDurable({
     sqliteSink: sink,
