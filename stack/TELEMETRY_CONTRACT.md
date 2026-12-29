@@ -3398,7 +3398,13 @@ ledger, which stays the record.
   `tool_use_id`) and the redacted argv as `gen_ai.tool.call.arguments`.
   `axis.outside_call`, `axis.fetch`, `axis.search` and `axis.subagent.start` are
   `execute_tool` too; `execute_tool delegate` lasts until the subagent's
-  `axis.subagent.end`. Any other row is a workflow span named after its event,
+  `axis.subagent.end`, and is sent with that row, as a span is sent once and
+  sent at its start it would have no length. A delegate call whose subagent
+  wrote no end is sent with the delegating session's first `axis.turn_end`,
+  next `llm.turn_classified`, `llm.session_end` or `axis.session_end` after
+  it, and lasts until that row; not with its next `llm.request`, as a harness
+  can call its model while a subagent runs. The subagent's own spans can
+  reach the receiver before it. Any other row is a workflow span named after its event,
   at its time, with `gen_ai.input.messages` `[GAS ledger row: <event>]` and
   `gen_ai.output.messages` `[the row as written is in gas.data]`.
 - **Two span sets, `SPLUNK_AO_SPANS`.** Agent Observability documents agent,
@@ -3464,7 +3470,12 @@ ledger, which stays the record.
   `gen_ai.agent.id` is the session; the turn's root, its `chat` and its
   `execute_tool` spans carry both, and the root `gen_ai.agent.version`. Other
   spans do not: a span with no GenAI operation and an agent name is typed an
-  agent. A session whose harness is not named yet keeps `invoke_agent`. A
+  agent. A session that made no model call through GAS (an MCP host only
+  runs tools) is named for the harness its rows name (`harness.client`),
+  until a model call names it. A session whose harness is not named yet
+  keeps `invoke_agent`. The shipper looks a session's name up by its
+  campaign, an indexed column, and remembers one a model call gave; any
+  other it looks up again on its next page of rows, not for each span. A
   subagent (a session an `axis.subagent.start` row names in
   `subagent.session`) is `<name> subagent`, and its spans are sent in the
   trace of the turn that delegated it: the receiver nests spans by parent
@@ -3478,7 +3489,10 @@ ledger, which stays the record.
   `gas.session`, the trace the ledger gave them in `gas.trace.written`, and
   name `gas.agent.parent_session` and `gas.agent.depth`; their links follow
   their traces, and `gen_ai.conversation.id` and `splunk_ao.session.id` are
-  the delegating session's, so the whole work is one session.
+  the delegating session's, so the whole work is one session. A desk whose
+  shipper is upgraded to this while a subagent runs splits that subagent's
+  trace: what the old shipper sent stays in the subagent's own trace, without
+  its turn's root, and the rest goes into the delegating turn's.
 - **The calls a model call asked for.** `gen_ai.output.messages` of a model
   call names the calls in its `result.tool_use_ids`:
   `{"role":"assistant","content":"[withheld by GAS: …]","tool_calls":[{"id":"toolu_01","type":"function","function":{"name":"run","arguments":"[withheld by GAS: the arguments]"}}]}`,
@@ -3540,7 +3554,11 @@ ledger, which stays the record.
   `evaluation_id`. `gas.decision.summary`, also the span event `gas.decision`,
   says it in a line: "GAS admitted it under ReadOnly, the turn's lease;
   DefenseClaw 1.0.12 admitted; AMD rules amd-deskside-default@1
-  admitted; AXIS enforced policy e22d2c0278ce in firecracker". The turn's
+  admitted; AXIS enforced policy e22d2c0278ce in firecracker". What it says
+  of AXIS is what `gas.axis.decision` says: `enforced policy …`,
+  `enforcement unknown for policy …`, or `did not enforce policy …` for a run
+  `not_enforced` or `degraded` (then with its markers), so only an enforced
+  run reads as contained. The turn's
   root carries what DefenseClaw said of the prompt, from the
   `llm.turn_classified` row's `consult`: `defenseclaw.prompt.checked` (false
   with `DEFENSECLAW_CONSULT` off, the default), and when checked
@@ -3566,7 +3584,7 @@ ledger, which stays the record.
   span, with the attributes its SDK's `ControlSpan` writes:
   `galileo.span.kind` `control`, `gen_ai.operation.name` `control` (in place
   of `apply_guardrail`), and `agent_control.control_name` and
-  `evaluator_name` (the engine, or `gas`), `check_stage` `pre`, `applies_to`
+  `evaluator_name` (the engine), `check_stage` `pre`, `applies_to`
   (`tool_call`, or `trace_call` for the prompt), `action` (`deny` for a
   refusal or hold, else `observe`), `matched` and `error_message` (an engine
   that gave no verdict). Splunk shows a control span's output as its
@@ -3588,7 +3606,9 @@ ledger, which stays the record.
   under it, one per `admission.engine.engines[]` entry (an admission from a
   single engine has that one engine under it), and then the call's
   `execute_tool` under it too, the run itself. There is no separate span for
-  the run in the sandbox: the `execute_tool` of a command that ran carries
+  the run in the sandbox (there was, `sandbox run`, under `execute_tool`; a
+  saved search on that name finds only spans sent before): the
+  `execute_tool` of a command that ran carries
   what AXIS did with its policy as `gas.axis.decision`: `enforced`,
   `degraded` (with `gas.axis.degraded` and `gas.axis.degraded_lines`),
   `not_enforced` or `unknown`, with `gas.axis.mode`, `gas.run.exit` and
@@ -3619,7 +3639,9 @@ ledger, which stays the record.
   starts where it ends; `execute_tool` is the run alone, and carries
   `gas.run.duration_ns`, `gas.admission.duration_ns` and
   `gas.admission.timing`.
-- **Each row in its turn.** A trace is one turn, with one root. A tool call or
+- **Each row in its turn.** A trace is one turn, with one root, and the turns
+  of the subagents it delegated to, each under the delegate call that started
+  it (above). A tool call or
   authority row written with no parent outside a turn's trace (on the
   session's trace, such as a refused `axis.fetch`, or with ids made from its
   campaign, such as `axis.catalog.admit`) is sent in the turn it happened in,

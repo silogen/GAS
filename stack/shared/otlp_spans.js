@@ -10,8 +10,9 @@
 //   llm.request          `chat <model>`, kind CLIENT, its gen_ai.* attributes,
 //                        from `time - result.duration_ms` to `time`
 //   axis.toolcall        `execute_tool <tool.name>`, with gen_ai.tool.call.id;
-//   outside, fetch,      the arguments are the redacted argv the ledger holds
-//   search, subagent
+//   outside, fetch,      the arguments are the redacted argv the ledger holds;
+//   search, subagent     a subagent's `execute_tool delegate` lasts until its
+//                        subagent ended, and the shipper sends it only then
 //   the row that closes  the turn's root span, `invoke_agent`, which no row
 //   a turn               holds: every row of a turn is under `root_span_id`.
 //                        Its `llm.turn_classified` gives its start, prompt and
@@ -211,13 +212,14 @@ function decisionOf(e) {
   const gas = e.decision === "block"
     ? `GAS blocked it (${e.block_reason ?? a.reason ?? "?"})`
     : `GAS ${verdictWord(a.decision)} it${a.reason ? ` (${a.reason})` : ""}`;
+  const axis = axisDecision(e);
   const line = [
     `${gas}${e.envelope ? ` under ${e.envelope}` : ""}${under ? `, ${under}` : ""}`,
     dc.line, amd.line,
     !axisPolicy ? null
       : e.outcome === "not_run" ? `not run, so AXIS policy ${short(axisPolicy)} was not reached`
-        : `AXIS ${e.axis_enforced === false ? "did not enforce" : "enforced"} policy ${short(axisPolicy)}${e.sandbox?.backend ? ` in ${e.sandbox.backend}` : ""}` +
-          `${Array.isArray(e.axis_degraded) && e.axis_degraded.length ? ` (degraded: ${e.axis_degraded.join(", ")})` : ""}`,
+        : `AXIS ${AXIS_SAID[axis]} policy ${short(axisPolicy)}${e.sandbox?.backend ? ` in ${e.sandbox.backend}` : ""}` +
+          `${axis === "degraded" ? ` (degraded: ${e.axis_degraded.join(", ")})` : ""}`,
   ].filter(Boolean).join("; ");
   return {
     attributes: {
@@ -248,6 +250,9 @@ function axisDecision(e) {
   if (Array.isArray(e.axis_degraded) && e.axis_degraded.length) return "degraded";
   return e.axis_enforced === true ? "enforced" : e.axis_enforced === false ? "not_enforced" : "unknown";
 }
+// The decision summary says what gas.axis.decision says: only an enforced run
+// reads as contained.
+const AXIS_SAID = { enforced: "enforced", unknown: "enforcement unknown for", not_enforced: "did not enforce", degraded: "did not enforce" };
 
 function tool(e, [toolName, callId]) {
   const run = e.event === "axis.toolcall";
@@ -485,8 +490,8 @@ export function closesTurnKind(e) {
  *   is under (the parent as written when unknown); `toolName`: the tool a call
  *   id ran, named in a model call's output; `turnBegun`: when a trace's turn
  *   was classified, before which none of its model calls went upstream;
- *   `subagentEnd`: when a subagent's session ended, which its delegate call
- *   lasts until
+ *   `subagentEnd`: when a subagent's delegate call ended, which it lasts
+ *   until; the shipper sends that span only then
  * @returns {{ genai: boolean, resource: object, span: object }|null}
  *   `genai`: an agent, model-call, tool or control span, not a workflow span
  */

@@ -400,6 +400,17 @@ test("a tool call says who decided it and under which policy: GAS, the lease and
   assert.equal(degraded.attributes["gas.decision.summary"],
     "GAS admitted it under ExecuteLocal, the turn's lease; AXIS did not enforce policy d92afeae3ac9 in firecracker (degraded: landlock_path_skipped)");
   assert.deepEqual(degraded.attributes["gas.axis.degraded"], ["landlock_path_skipped"]);
+  const axisSaid = (over) => {
+    const span = spanOfRow({ id: 6, data: { ...base, event: "axis.toolcall", decision: "allow", outcome: "ok", envelope: "ExecuteLocal",
+      policy_digest: `sha256:${"d92afeae3ac9".padEnd(64, "0")}`, admission: { decision: "admit" }, ...over } }).span;
+    return [span.attributes["gas.axis.decision"], span.attributes["gas.decision.summary"].split("; ").at(-1)];
+  };
+  assert.deepEqual(axisSaid({}), ["unknown", "AXIS enforcement unknown for policy d92afeae3ac9"],
+    "a run GAS cannot tell AXIS enforced does not read as enforced");
+  assert.deepEqual(axisSaid({ axis_enforced: true, axis_degraded: ["seccomp_off"] }), ["degraded", "AXIS did not enforce policy d92afeae3ac9 (degraded: seccomp_off)"],
+    "nor a degraded one");
+  assert.deepEqual(axisSaid({ axis_enforced: false }), ["not_enforced", "AXIS did not enforce policy d92afeae3ac9"]);
+  assert.deepEqual(axisSaid({ axis_enforced: true }), ["enforced", "AXIS enforced policy d92afeae3ac9"]);
 
   const opener = (consult) => ({ id: 1, data: { event: "llm.turn_classified", time: 1, trace_id: T, span_id: "9999999999999999",
     parent_span_id: "d".repeat(16), turn: 0, envelope: "ReadOnly", source: "llm", ...(consult === undefined ? {} : { consult }) } });
@@ -806,6 +817,8 @@ test("the turn's root names its agent, the harness of its session; a subagent's 
       attributes: { "tool.name": "run" }, command: { seq: 0, argv_redacted: ["pytest"] }, decision: "allow", outcome: "ok",
       harness: { tool_use_id: "toolu_s1" }, result: { exit: 0, duration_ms: 200 } },
     chat(subIdentity, Q, RQ, 104, "d".repeat(16)),
+    { event: "axis.subagent.end", time: 104.5, identity, trace_id: ST, span_id: "1".repeat(16), parent_span_id: null, lease_id: "L1",
+      subagent: { session: SUB, lease_id: "L2", tool_use_id: "toolu_d1", outcome: "answered" } },
     chat(identity, P, RP, 105, "e".repeat(16)),
   ].map((e) => ({ event_id: eid(), ...e }));
   try {
@@ -885,6 +898,79 @@ test("spans start in the order things happened: the turn from its classification
     for (const s of spans.filter((x) => byId.has(x.parentSpanId))) {
       assert.ok(s.start >= byId.get(s.parentSpanId).start, `${s.name} starts inside ${byId.get(s.parentSpanId).name}`);
     }
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a delegate call is sent once it has ended, with its length, as rows land one by one; a model call of the delegating session meanwhile does not end it, and with no end row its turn's end does", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  const SUB = "sess-sub";
+  const subIdentity = { ...identity, session: SUB };
+  const [P, Q] = ["1", "2"].map((d) => d.repeat(32));
+  const [RP, RQ] = ["3", "4"].map((d) => d.repeat(16));
+  const [D1, D2] = ["5", "6"].map((d) => d.repeat(16));
+  const ns = (s) => BigInt(Math.round(s * 1e6)) * 1000n;
+  const chat = (who, trace, root, time, s, asked = []) => ({ event: "llm.request", time, identity: who, trace_id: trace, span_id: s, parent_span_id: root,
+    attributes: { "gen_ai.provider.name": "anthropic" }, request: { seq: 0, model: "m" }, decision: "allow", result: { status: 200, tool_use_ids: asked } });
+  const start = (time, span, sub, call) => ({ event: "axis.subagent.start", time, identity, trace_id: ST, span_id: span, parent_span_id: null, lease_id: "L1",
+    subagent: { session: sub, tool_use_id: call, depth: 1, root_session: S } });
+  const rows = [
+    { event: "axis.session_start", time: 99, identity, trace_id: ST, span_id: "f".repeat(16), parent_span_id: null },
+    { event: "llm.turn_classified", time: 100, identity, trace_id: P, span_id: "a".repeat(16), parent_span_id: RP, turn: 0, envelope: "ExecuteLocal" },
+    chat(identity, P, RP, 101, "b".repeat(16), ["toolu_d1"]),
+    start(102, D1, SUB, "toolu_d1"),
+    { event: "llm.turn_classified", time: 102.2, identity: subIdentity, trace_id: Q, span_id: "8".repeat(16), parent_span_id: RQ, turn: 0, envelope: "ExecuteLocal" },
+    chat(subIdentity, Q, RQ, 103, "9".repeat(16)),
+    chat(identity, P, RP, 103.5, "c".repeat(16), ["toolu_side"]),
+    { event: "axis.subagent.end", time: 106, identity, trace_id: ST, span_id: "7".repeat(16), parent_span_id: null, lease_id: "L1",
+      subagent: { session: SUB, tool_use_id: "toolu_d1", outcome: "answered" } },
+    chat(identity, P, RP, 107, "d".repeat(16), ["toolu_d2"]),
+    start(108, D2, "sess-lost", "toolu_d2"),
+    { event: "axis.turn_end", time: 112, identity, trace_id: P, span_id: "e".repeat(16), parent_span_id: RP, turn_end: { turn: 0, reason: "next_turn" } },
+  ].map((e) => ({ event_id: eid(), ...e }));
+  try {
+    commit(dbPath, rows.slice(0, 7));
+    await shipOtlp({ dbPath, otlp, pageSize: 1 });
+    const early = rx.spans();
+    assert.ok(!early.some((s) => s.spanId === D1), "not sent while its subagent runs, nor ended by the delegating harness's other model call");
+    assert.ok(early.some((s) => s.spanId === RQ && s.parentSpanId === D1), "the subagent's spans go out under it before it does");
+
+    commit(dbPath, rows.slice(7));
+    await shipOtlp({ dbPath, otlp, pageSize: 1 });
+    const sent = (id) => rx.spans().filter((s) => s.spanId === id);
+    assert.equal(sent(D1).length, 1, "sent once");
+    assert.deepEqual([sent(D1)[0].traceId, sent(D1)[0].parentSpanId, sent(D1)[0].start, sent(D1)[0].end], [P, RP, ns(102), ns(106)],
+      "with its subagent's end");
+    assert.equal(sent(D2).length, 1);
+    assert.deepEqual([sent(D2)[0].start, sent(D2)[0].end], [ns(108), ns(112)], "a subagent that wrote no end: its call ends with the turn");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a session that makes no model call through GAS, as an MCP host, is named for the harness its rows name; once a model call names it, for that", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  const host = { ...identity, session: "mcp-host" };
+  const run = (time, span) => ({ event: "axis.toolcall", time, identity: host, trace_id: "7".repeat(32), span_id: span, parent_span_id: null,
+    campaign_id: "C1", lease_id: "L9", attributes: { "tool.name": "run" }, command: { seq: 0, argv_redacted: ["ls"] }, decision: "allow", outcome: "ok",
+    harness: { client: "cursor", client_version: "3.1", tool_use_id: `toolu_${span}` }, result: { exit: 0, duration_ms: 10 } });
+  const rows = [
+    run(100, "a".repeat(16)), run(101, "b".repeat(16)),
+    { event: "llm.request", time: 102, identity: host, trace_id: "8".repeat(32), span_id: "c".repeat(16), parent_span_id: null, campaign_id: "C1",
+      harness: { client: "cursor", release: { status: "pinned", harness: "claude-code", version: "2.1.121" } },
+      attributes: { "gen_ai.provider.name": "anthropic" }, request: { seq: 0, model: "m" }, decision: "allow", result: { status: 200, tool_use_ids: [] } },
+    run(103, "d".repeat(16)),
+  ].map((e) => ({ event_id: eid(), ...e }));
+  try {
+    commit(dbPath, rows.slice(0, 2));
+    await shipOtlp({ dbPath, otlp, pageSize: 1 });
+    commit(dbPath, rows.slice(2));
+    await shipOtlp({ dbPath, otlp, pageSize: 1 });
+    const named = (span) => rx.spans().find((s) => s.spanId === span).attributes;
+    assert.deepEqual(["a", "b"].map((d) => [named(d.repeat(16))["gen_ai.agent.name"], named(d.repeat(16))["gen_ai.agent.id"]]),
+      [["cursor", "mcp-host"], ["cursor", "mcp-host"]]);
+    assert.equal(named("d".repeat(16))["gen_ai.agent.name"], "claude-code", "a model call's pinned harness names it from then on");
   } finally {
     await cleanup();
   }
