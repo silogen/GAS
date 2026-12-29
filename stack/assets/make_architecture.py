@@ -5,10 +5,11 @@
 
 """Regenerate stack/assets/architecture.png.
 
-Unified-gateway diagram: one daemon (gateway/unified_server.js) owns both the
-inference plane and the tool/audit plane, hands each turn's classified envelope
-to the tool plane over an in-memory seam, and writes both planes' events to one
-shared SQLite audit ledger drawn outside the daemon.
+Components of the default `--harness vm` install: the session microVM
+(harness, guest-proxy, sandbox-runner under AXIS), the host processes
+(gateway, broker, approver, sandbox-helper, SQLite ledger), and what lies
+outside the machine (model, witness, Splunk, GitHub/mail/SQL, the developer's
+checkout).
 """
 import os
 
@@ -25,15 +26,14 @@ from matplotlib.patches import (  # noqa: E402
 from matplotlib.path import Path  # noqa: E402
 
 # ---------------------------------------------------------------- palette
-BLUE_E, BLUE_F, BLUE_T = "#4a90d9", "#eaf2fc", "#1f6fd4"
-GREEN_E, GREEN_F, GREEN_T = "#57ab5a", "#eaf7ee", "#2f9e44"
-ORANGE_E, ORANGE_F = "#e8823a", "#fdf0e6"
-PURPLE_E, PURPLE_F = "#7048e8", "#f0ebfb"
-BANNER_E, BANNER_F = "#e8823a", "#fdf3e3"
-GREY_E, DARK = "#8a94a6", "#3b4252"
-AUDIT, INK = "#5aa02c", "#242a33"
+RED_E, RED_F, RED_T = "#b42318", "#fdf2f1", "#b42318"
+BLUE_E, BLUE_F, BLUE_T = "#1d4f91", "#eef4fc", "#1d4f91"
+GREEN_E, GREEN_T = "#57ab5a", "#2f9e44"
+PURPLE_E = "#7048e8"
+GREY_E, GREY_F, DARK = "#6b7280", "#f3f4f6", "#3b4252"
+INK = "#242a33"
 
-W, H = 1100, 910
+W, H = 1200, 980
 fig = plt.figure(figsize=(W / 100, H / 100), dpi=100)
 ax = fig.add_axes([0, 0, 1, 1])
 ax.set_xlim(0, W)
@@ -42,7 +42,7 @@ ax.set_aspect("equal")
 ax.axis("off")
 
 
-def rbox(x0, y0, x1, y1, edge, face, lw=2.0, rnd=11, z=1):
+def rbox(x0, y0, x1, y1, edge, face, lw=2.0, rnd=11, z=1, ls="solid"):
     ax.add_patch(
         FancyBboxPatch(
             (x0, y0),
@@ -52,6 +52,7 @@ def rbox(x0, y0, x1, y1, edge, face, lw=2.0, rnd=11, z=1):
             linewidth=lw,
             edgecolor=edge,
             facecolor=face,
+            linestyle=ls,
             zorder=z,
         )
     )
@@ -79,9 +80,9 @@ def icon(cx, cy, color, glyph=""):
 
 
 def card(x0, y0, x1, y1, edge, accent, title, body, glyph="", face="white", tsize=11, bsize=9):
-    rbox(x0, y0, x1, y1, edge, face, lw=2.0, z=3)
+    rbox(x0, y0, x1, y1, edge, face, lw=1.8, z=3)
     icon(x0 + 20, y1 - 19, accent, glyph)
-    ax.text(x0 + 38, y1 - 13, title, ha="left", va="top", fontsize=tsize, fontweight="bold", color=accent, zorder=7)
+    ax.text(x0 + 38, y1 - 12, title, ha="left", va="top", fontsize=tsize, fontweight="bold", color=accent, zorder=7)
     ax.text(
         x0 + 15,
         y1 - 39,
@@ -96,7 +97,7 @@ def card(x0, y0, x1, y1, edge, accent, title, body, glyph="", face="white", tsiz
     )
 
 
-def arrow(pts, color, lw=2.2, scale=16, z=8):
+def arrow(pts, color, lw=2.0, scale=15, z=8):
     verts = list(pts)
     codes = [Path.MOVETO] + [Path.LINETO] * (len(verts) - 1)
     ax.add_patch(
@@ -117,7 +118,7 @@ def arrow(pts, color, lw=2.2, scale=16, z=8):
     )
 
 
-def label(x, y, text, color, size=8.5, va="bottom", ha="center", mono=True, z=9):
+def label(x, y, text, color, size=8.5, va="center", ha="left", mono=True, z=9):
     ax.text(
         x,
         y,
@@ -128,161 +129,190 @@ def label(x, y, text, color, size=8.5, va="bottom", ha="center", mono=True, z=9)
         color=color,
         family="monospace" if mono else None,
         zorder=z,
+        bbox=dict(boxstyle="square,pad=0.15", facecolor="white", edgecolor="none"),
     )
+
+
+def zone(x, y, text, color, size=12):
+    ax.text(x, y, text, ha="left", va="center", fontsize=size, fontweight="bold", color=color, zorder=5)
 
 
 # ---------------------------------------------------------------- title
 ax.text(
     W / 2,
-    H - 30,
-    "Deskside Secure Agent Gateway: One Unified Daemon",
+    H - 28,
+    "GAS architecture: the default --harness vm install",
     ha="center",
     va="center",
-    fontsize=20,
+    fontsize=19,
     fontweight="bold",
     color="#1b2733",
 )
 
-# ---------------------------------------------------------------- agent harness
-card(400, 790, 700, 842, GREY_E, DARK, "Agent Harness (Claude Code)", "", glyph=">_", face="#f4f6fa")
-
-LC, RC = 290, 810  # left / right plane centre x
-PTOP, PBOT = 700, 305
-arrow([(550, 790), (550, 768), (LC, 768), (LC, PTOP + 3)], GREY_E, lw=2.4, scale=18)
-arrow([(550, 768), (RC, 768), (RC, PTOP + 3)], GREY_E, lw=2.4, scale=18)
-label(LC - 6, 773, "ANTHROPIC_BASE_URL", DARK, ha="right")
-label(RC + 6, 773, "--mcp-config gateway/mcp.json", DARK, ha="left")
-
-# ---------------------------------------------------------------- unified daemon
-rbox(30, 270, 1070, 745, DARK, "#fafbfc", lw=2.4, rnd=16, z=0)
-ax.text(
-    W / 2,
-    728,
-    "gateway/unified_server.js  -  127.0.0.1:13400",
-    ha="center",
-    va="center",
-    fontsize=11.5,
-    fontweight="bold",
-    color=DARK,
-)
-
-# ---------------------------------------------------------------- planes
-rbox(55, PBOT, 525, PTOP, BLUE_E, BLUE_F, lw=2.2, rnd=14, z=1)
-rbox(575, PBOT, 1045, PTOP, GREEN_E, GREEN_F, lw=2.2, rnd=14, z=1)
-
-ax.text(LC, PTOP - 14, "inference plane", ha="center", va="top", fontsize=15, fontweight="bold", color=BLUE_T)
-label(LC, PTOP - 37, "POST /v1/messages  (HTTP)", BLUE_T, size=9, va="top")
-
-ax.text(RC, PTOP - 14, "tool / audit plane", ha="center", va="top", fontsize=15, fontweight="bold", color=GREEN_T)
-label(RC, PTOP - 37, "POST /mcp  (MCP-over-HTTP, bearer token)", GREEN_T, size=9, va="top")
-
-# ---- inference plane
-IX0, IX1 = 75, 455
-ICX = (IX0 + IX1) / 2
+# ---------------------------------------------------------------- session microVM (untrusted)
+rbox(30, 770, 1170, 925, RED_E, RED_F, lw=1.8, rnd=14, z=0, ls=(0, (6, 4)))
+zone(45, 905, "Session microVM (untrusted): no network interface, no host mount", RED_T)
 card(
-    IX0,
-    510,
-    IX1,
-    640,
+    45,
+    785,
+    360,
+    885,
+    RED_E,
+    RED_T,
+    "sandbox-runner -> AXIS",
+    "per call, as uid 10001:\naxis run --policy <lease's>",
+    glyph="#",
+)
+card(
+    470,
+    785,
+    770,
+    885,
+    RED_E,
+    RED_T,
+    "Agent harness (Claude Code)",
+    "unmodified; built-in tools off;\nacts only through MCP `run`",
+    glyph=">_",
+)
+card(
+    880,
+    785,
+    1155,
+    885,
+    RED_E,
+    RED_T,
+    "guest-proxy :13400",
+    "the harness's only wire out",
+    glyph="~",
+)
+arrow([(770, 835), (877, 835)], RED_E)
+label(825, 850, "HTTP", RED_T, ha="center")
+
+# ---------------------------------------------------------------- host (trusted)
+rbox(30, 230, 1170, 740, BLUE_E, BLUE_F, lw=1.8, rnd=14, z=0)
+zone(45, 722, "Host (trusted)", BLUE_T)
+
+# left column: separate processes
+card(
+    45,
+    585,
+    360,
+    700,
     BLUE_E,
     BLUE_T,
-    "gateway/inference_plane",
-    "transparent telemetry proxy\n"
-    "turn classifier (keyword/JEV/LAYA)\n"
-    "semantic router (consult, fail-open)\n"
-    "GPU + llm.request telemetry",
-    glyph="oo",
+    "sandbox-helper",
+    "redeems the broker's receipt;\nexecs over vsock 10240;\nFirecracker VMM, no NIC",
+    glyph="H",
 )
-
-arrow([(ICX, 510), (ICX, 490), (160, 490), (160, 452)], BLUE_E, lw=2.0, scale=14)
-arrow([(ICX, 490), (357, 490), (357, 452)], BLUE_E, lw=2.0, scale=14)
-label(113, 486, "local", BLUE_T, size=8, va="top")
-ax.text(412, 486, "frontier tier", ha="center", va="top", fontsize=8.5, color=BLUE_T)
-
-card(75, 340, 245, 450, BLUE_E, BLUE_T, "Lemonade", "local GGUF model\nfree", glyph="L")
-card(260, 340, 455, 450, BLUE_E, BLUE_T, "Frontier API", "paid, opt-in\nno key -> local", glyph="A")
-
-# ---- tool / audit plane
-TX0, TX1 = 645, 1025
-TCX = (TX0 + TX1) / 2
 card(
-    TX0,
-    510,
-    TX1,
-    640,
-    GREEN_E,
-    GREEN_T,
-    "gateway/tool_plane",
-    "`run` tool + session identity\n"
-    "broker: work-root + per-turn lease\n"
-    "envelope -> pinned AXIS policy\n"
-    "(fail-closed -> ReadOnly)",
-    glyph="<>",
+    45,
+    430,
+    360,
+    545,
+    BLUE_E,
+    BLUE_T,
+    "broker (brokerd)",
+    "pinned catalog, leases,\napprovals, one-use receipts,\nauthority log",
+    glyph="B",
 )
+card(45, 250, 195, 385, BLUE_E, BLUE_T, "approver", "a person\ndecides held\nrequests", glyph="P")
+card(210, 250, 360, 385, GREEN_E, GREEN_T, "SQLite", "ledger,\nhash-chained,\nsigned\ncheckpoints", glyph=">")
 
-arrow([(TCX, 510), (TCX, 452)], GREEN_E, lw=2.0, scale=14)
-
-card(
-    TCX - 145,
-    340,
-    TCX + 145,
-    450,
-    PURPLE_E,
-    PURPLE_E,
-    "AXIS sandbox",
-    "seccomp + landlock + netns\n(sole enforcement layer)\nReadOnly|ExecLocal|WriteCap",
-    glyph="#",
-    face=PURPLE_F,
-)
-
-# ---- in-memory per-turn envelope seam (straddles both planes)
-arrow([(IX1, 560), (TX0, 560)], ORANGE_E, lw=2.4, scale=18, z=8)
-rbox(470, 576, 630, 624, ORANGE_E, ORANGE_F, lw=1.8, rnd=10, z=8)
+# gateway daemon
+rbox(470, 250, 1155, 705, BLUE_E, "#ffffff", lw=2.2, rnd=12, z=1)
 ax.text(
-    550,
-    600,
-    "per-turn envelope\n(in-memory seam)",
+    812,
+    690,
+    "gateway/unified_server.js  (one daemon)",
     ha="center",
-    va="center",
-    fontsize=8.5,
-    color="#8a4a12",
-    fontweight="bold",
-    linespacing=1.3,
-    zorder=9,
-)
-
-# ------------------------------------------------- SQLite audit ledger (shared, outside the daemon)
-SX0, SY0, SX1, SY1 = 410, 150, 690, 225
-SYM = (SY0 + SY1) / 2
-card(SX0, SY0, SX1, SY1, AUDIT, AUDIT, "SQLite audit DB", "audit.db  +  wallet (local)", glyph=">", face="#f3f8ee")
-ax.text(
-    (SX0 + SX1) / 2,
-    SY0 - 11,
-    "one ledger, one identity.session for both planes",
-    ha="center",
-    va="center",
-    fontsize=8.5,
-    style="italic",
-    color=AUDIT,
-)
-
-arrow([(IX0, 575), (42, 575), (42, SYM), (SX0, SYM)], AUDIT, lw=2.4, scale=18)
-arrow([(TX1, 575), (1058, 575), (1058, SYM), (SX1, SYM)], AUDIT, lw=2.4, scale=18)
-label(226, SYM + 8, "llm.request / llm.turn_classified", AUDIT, size=9)
-label(874, SYM + 8, "axis.toolcall / lease events", AUDIT, size=9)
-
-# ---------------------------------------------------------------- banner
-rbox(70, 40, 1030, 100, BANNER_E, BANNER_F, lw=2.0, rnd=12, z=1)
-icon(104, 70, ORANGE_E, "!")
-ax.text(
-    128,
-    70,
-    "one daemon, one session, one ledger;  every tool call runs under AXIS at its turn's envelope",
-    ha="left",
     va="center",
     fontsize=11.5,
-    color="#5b4636",
+    fontweight="bold",
+    color=BLUE_T,
+    zorder=5,
 )
+card(
+    485,
+    530,
+    805,
+    670,
+    BLUE_E,
+    BLUE_T,
+    "tool plane",
+    "`run` tool, session identity\nadmission: DefenseClaw + AMD rules\nper-turn lease -> pinned AXIS policy",
+    glyph="<>",
+)
+card(
+    830,
+    530,
+    1140,
+    670,
+    BLUE_E,
+    BLUE_T,
+    "inference plane",
+    "turn classifier, ingress screen\nsemantic router (consult)\nllm.request telemetry",
+    glyph="oo",
+)
+card(
+    485,
+    395,
+    805,
+    505,
+    BLUE_E,
+    BLUE_T,
+    "staging plane",
+    "staging -> head; changes land\nonly through a checked release",
+    glyph="S",
+)
+card(
+    485,
+    265,
+    805,
+    375,
+    BLUE_E,
+    BLUE_T,
+    "credential proxy + appliers",
+    "hold the credentials;\ncheck the lease before the effect",
+    glyph="K",
+)
+arrow([(830, 600), (808, 600)], DARK, lw=1.6, scale=12)
+
+# ---------------------------------------------------------------- external
+zone(372, 200, "Outside the trust boundary", DARK, size=10.5)
+card(30, 60, 190, 170, GREY_E, DARK, "witness", "off-machine;\ncosigns\ncheckpoints", glyph="W", face=GREY_F)
+card(205, 60, 360, 170, GREY_E, DARK, "Splunk", "optional copy\nof the ledger", glyph="s", face=GREY_F)
+card(470, 60, 760, 170, GREY_E, DARK, "GitHub, mail, SQL", "effects, under a\nchecked lease", glyph="G", face=GREY_F)
+card(780, 60, 965, 170, GREY_E, DARK, "checkout", "the developer's,\nvia gas project\npull", glyph="D", face=GREY_F)
+card(980, 60, 1170, 170, GREY_E, DARK, "model", "Lemonade (local) or\nfrontier API;\ndeclared exception", glyph="M", face=GREY_F)
+
+# ---------------------------------------------------------------- arrows
+# vsock between the VM and the host
+arrow([(1020, 785), (1020, 708)], RED_E, lw=2.6, scale=18)
+label(1012, 755, "vsock 10241: /v1/messages and /mcp", RED_T, size=8.5, ha="right")
+arrow([(200, 700), (200, 782)], DARK)
+label(208, 755, "vsock 10240: exec", DARK)
+
+# gateway <-> host processes
+arrow([(470, 640), (363, 640)], DARK)
+label(415, 655, "exec + receipt", DARK, ha="center")
+arrow([(470, 488), (363, 488)], DARK)
+label(415, 503, "unix socket", DARK, ha="center")
+arrow([(117, 430), (117, 388)], DARK)
+label(124, 409, "held requests", DARK, size=8)
+arrow([(285, 430), (285, 388)], GREEN_E)
+label(292, 409, "rows", GREEN_T, size=8)
+
+# out of the machine
+arrow([(240, 250), (240, 212), (110, 212), (110, 173)], GREEN_E)
+label(175, 196, "checkpoints", GREEN_T, size=8, ha="center")
+arrow([(330, 250), (330, 173)], GREEN_E)
+label(336, 212, "copy", GREEN_T, size=8)
+arrow([(615, 265), (615, 173)], DARK)
+label(622, 212, "effects", DARK, size=8)
+arrow([(805, 450), (870, 450), (870, 173)], DARK)
+label(876, 212, "pull", DARK, size=8)
+arrow([(1075, 530), (1075, 173)], DARK)
+label(1081, 212, "model calls", DARK, size=8)
 
 # ---------------------------------------------------------------- save
 out = os.path.join(os.path.dirname(__file__), "architecture.png")
