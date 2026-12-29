@@ -27,8 +27,8 @@ orchestrator, no rack control plane, no third-party SaaS.
   Changes reach your checkout only through a checked release from staging.
 - **Declared exceptions:** the model (Lemonade on this machine, or a frontier
   API you opt into) sees the prompts, and an off-machine witness cosigns
-  ledger checkpoints, each with a TPM attestation of the software that wrote
-  it, so rewriting checkpointed history is caught.
+  ledger checkpoints signed with this machine's TPM key, so rewriting
+  checkpointed history is caught.
 
 This describes the default `--harness vm` install, except the mail and SQL
 appliers, which the installer does not set up. Assets, adversaries and
