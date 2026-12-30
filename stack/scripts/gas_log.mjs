@@ -19,6 +19,7 @@ import { realpathSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { hasUnshown, shown } from "../approver/show.js";
 import { findSessions, formatSessions, formatStory, listSessions, sessionStory } from "../shared/session_story.js";
 
 const require = createRequire(join(dirname(fileURLToPath(import.meta.url)), "../package.json"));
@@ -30,6 +31,13 @@ function fail(code, message) {
   process.stderr.write(`gas log: ${message}\n`);
   process.exit(code);
 }
+
+// JSON.stringify leaves DEL, the C1 controls and the invisible characters as
+// they are, and a terminal acts on some: they go out as \u escapes, the same JSON.
+const json = (value) =>
+  JSON.stringify(value, null, 2).replace(/[^\n\x20-\x7e]/gu, (c) =>
+    hasUnshown(c) ? [...Array(c.length)].map((_, i) => `\\u${c.charCodeAt(i).toString(16).padStart(4, "0")}`).join("") : c,
+  );
 
 const when = (ms) => new Date(ms).toLocaleString("sv-SE");
 
@@ -99,19 +107,23 @@ function main() {
     } else if (o.session !== null) {
       const found = findSessions(db, o.session);
       if (!found.length) fail(2, `no session starts with ${o.session}`);
-      if (found.length > 1 && !found.includes(o.session)) fail(2, `${o.session} could be any of ${found.slice(0, 8).join(", ")}${found.length > 8 ? ", …" : ""}: give more of the id`);
+      if (found.length > 1 && !found.includes(o.session)) fail(2, `${o.session} could be any of ${found.slice(0, 8).map(shown).join(", ")}${found.length > 8 ? ", …" : ""}: give more of the id`);
       session = found.includes(o.session) ? o.session : found[0];
     }
     if (session) {
       const story = sessionStory(db, session);
-      process.stdout.write(o.json ? `${JSON.stringify(story, null, 2)}\n` : `${formatStory(story, { gas }).join("\n")}\n`);
+      process.stdout.write(o.json ? `${json(story)}\n` : `${formatStory(story, { gas }).join("\n")}\n`);
     } else {
       const list = listSessions(db, { user, limit: o.limit });
-      if (o.json) process.stdout.write(`${JSON.stringify(list, null, 2)}\n`);
+      if (o.json) process.stdout.write(`${json(list)}\n`);
       else if (!list.length && user) process.stdout.write(`No sessions of ${user} in this ledger yet; ${gas} log --all shows everyone's.\n`);
       else process.stdout.write(`${formatSessions(list, { gas }).join("\n")}\n`);
     }
     if (!o.json) process.stdout.write(`\n(${freshness(db, o.db)})\n`);
+  } catch (e) {
+    // Opening reads nothing: a damaged file, or one that is no ledger, fails here.
+    if (e?.name !== "SqliteError") throw e;
+    fail(1, `cannot read the ledger at ${o.db} (${e.message})`);
   } finally {
     db.close();
   }

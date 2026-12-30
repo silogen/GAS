@@ -60,7 +60,7 @@ help(){
 gas: Claude Code under GAS, on this desk.
 
   gas claude              start your session and put this terminal on Claude Code in the
-                          session microVM (Ctrl-] detaches; gas claude attaches again)
+                          session microVM (Ctrl-Space detaches; gas claude attaches again)
   gas claude --project DIR
                           bring the checkout DIR into new work; the agent's edits come
                           back into it while you are attached
@@ -198,6 +198,9 @@ case "$cmd" in
     [ -x "$NODE" ] && [ -d "$STACK" ] || die "no GAS in $OPT: install it with install_service_accounts.sh"
     SNAPSHOT="${GAS_AUDIT_SNAPSHOT:-/var/lib/gas-audit/audit.db}"
     in_group gas-audit || die "$(id -un) cannot read the ledger snapshot (group gas-audit; log in again after the install adds you)"
+    if [ -e "$SNAPSHOT" ] && [ ! -r "$SNAPSHOT" ]; then
+      die "$(id -un) cannot read the ledger snapshot at $SNAPSHOT, though it is there: group gas-audit should be able to read it (ls -l $SNAPSHOT)"
+    fi
     [ -r "$SNAPSHOT" ] || die "no ledger snapshot at $SNAPSHOT yet: it appears after the broker's first checkpoint"
     # Your own sessions unless --all or --user NAME says otherwise.
     mine=(--user "$(id -un)")

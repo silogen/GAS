@@ -1039,9 +1039,12 @@ ask` is the desk user's side: it answers the agent's questions and decides
 what the session may decide itself (`gas ask list`, `show`, `approve`,
 `deny`, and `watch` to be told as they arrive). `gas log` tells your
 sessions from the `gas-audit` snapshot: `gas log SESSION` (the start of its
-id is enough, or `--last`) goes turn by turn through each command and how it
-ended, what was refused or held and why, the approvals and who answered, and
-what still waits, with the command to type for it. The snapshot lags the
+id is enough, or `--last`) goes turn by turn through each command, page,
+search, pull request, outside tool, package install, sub-agent and service
+and how it ended, what was refused or held and why, the approvals, who
+answered and whether an approval took effect, and what still waits, with the
+command to type for it. It ends with how many other events it does not show.
+The snapshot lags the
 ledger by up to the broker's snapshot interval (15 minutes by default), and
 its last line says when it was taken. `gas help` lists the commands. While
 you are attached, the bottom row of Claude Code's screen says when a turn is

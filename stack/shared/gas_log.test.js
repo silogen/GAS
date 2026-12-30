@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -116,6 +116,56 @@ test("gas log: a gas-audit snapshot says when it was taken, and that it lags", (
     w.close();
     const r = log(["--db", db, "--all"]);
     assert.match(r.out, /\(snapshot .*audit\.db, taken 2026-12-16 \d\d:00:00; the broker refreshes it after its checkpoints \(every 15 minutes by default\) and when the session stops\)/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("gas log: a damaged file, or one with no events, is refused in a line, not a stack trace; an unreadable row is not fatal", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-log-"));
+  try {
+    const garbage = join(dir, "garbage.db");
+    writeFileSync(garbage, "this is not a database, and is longer than a header ".repeat(40));
+    const empty = join(dir, "empty.db");
+    new Database(empty).exec("CREATE TABLE other (x)").close();
+    for (const [db, why] of [[garbage, /not a database/], [empty, /no such table: events/]]) {
+      for (const args of [["--all"], ["--last", "--all"], ["cc-dev-1"]]) {
+        const r = log(["--db", db, ...args]);
+        assert.equal(r.code, 1, args.join(" "));
+        assert.match(r.err, /^gas log: cannot read the ledger at .*\.db \(.*\)\n$/);
+        assert.match(r.err, why);
+        assert.equal(r.out, "");
+      }
+    }
+    const db = ledger(dir, EVENTS);
+    const w = new Database(db);
+    w.prepare("INSERT INTO events (time, event, session, data) VALUES (1, 'axis.toolcall', 'cc-dev-1', '{cut')").run();
+    w.close();
+    const list = log(["--db", db, "--user", "dev"]);
+    assert.equal(list.code, 0, list.err);
+    assert.match(list.out, /^cc-dev-1 /m);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("gas log: neither the lines, the messages nor the JSON pass a terminal escape on", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-log-"));
+  try {
+    const argv = ["bash", "-c", "ls \u009b2K\u202e\u001b[1A \u{e0041}"];
+    const db = ledger(dir, [
+      ...EVENTS,
+      { event: "axis.session_start", time: 400, identity: id("cc-x\u001b[1A1", "dev") },
+      { event: "axis.session_start", time: 401, identity: id("cc-x\u001b[1A2", "dev") },
+      { event: "axis.toolcall", time: 402, identity: id("cc-dev-1", "dev"), command: { seq: 1, argv_redacted: argv }, decision: "allow", outcome: "ok" },
+    ]);
+    const raw = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202e\u{e0041}]/u;
+    for (const args of [["--all"], ["cc-dev-1"], ["cc-x"], ["--json", "cc-dev-1"]]) {
+      const r = log(["--db", db, ...args]);
+      assert.doesNotMatch(r.out + r.err, raw, args.join(" "));
+    }
+    const story = JSON.parse(log(["--db", db, "--json", "cc-dev-1"]).out);
+    assert.equal(story.turns.at(-1).steps.at(-1).command, argv[2], "the JSON still says exactly what the ledger does");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
