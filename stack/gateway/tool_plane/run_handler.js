@@ -292,7 +292,7 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   }
   if (blockReason === BLOCK_REASON.dependency_not_active) {
     return say("[blocked] dependency not active", {
-      why: `this lease holds work from a lease that was stopped${extra.dependency ? ` (${extra.dependency})` : ""}, so nothing runs on it again; a staging that holds that work can be discarded at the session door, and without staging an operator can start new work (AXIS_NEW_WORK)`,
+      why: `this lease holds work from a lease that was stopped${extra.dependency ? ` (${extra.dependency})` : ""}, so nothing runs on it again; with staging, the developer discards the staging that holds that work at the session door and then sends the next message, which starts from what was released; without staging an operator can start new work (AXIS_NEW_WORK)`,
     });
   }
   if (blockReason === BLOCK_REASON.dependency_limit) {

@@ -559,6 +559,7 @@ export function createUnifiedGateway({
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildWorkspaceSeed(who, seed) }),
     log,
     headKey: identity.presentedLeaseId,
+    startOver: (work) => staging?.startOver(work) ?? null,
   });
   // The turn owns the checkout head. Catalog children get private copies
   // without moving the head or releasing the source's sandbox workspace.
@@ -591,6 +592,7 @@ export function createUnifiedGateway({
           runApply: (leaseId, spec) => runGovernedOnce(spec, exec, null, undefined, leaseId === identity.turnLeaseId ? undefined : leaseId),
           authority: (args) => stagingAuthority(sink, args),
           depend: (args) => recordLeaseDependencies(sink, args),
+          startedFrom: (leaseId) => seeder.startedFrom(leaseId),
           askRelease: (ask, apply) => requestReleaseApproval(ask, apply),
           // Under dev the session's developer is its release's approver too,
           // at the session door, with an approver service or without one.
@@ -1194,9 +1196,17 @@ export function createUnifiedGateway({
     return JSON.stringify([d.label, d.envelope ?? null, list(d.egress), list(d.axis), taintNow()]);
   }
 
+  // Whether lease `id` lives, and none of the work it holds is from a lease
+  // since stopped: the ledger's writer says, since with a broker only it sees
+  // what a lease depends on. Names no source, so it records nothing.
+  function workStands(id) {
+    return Boolean(id) && recordLeaseDependencies(sink, { lease_id: id, sources: [] }).ok === true;
+  }
+
+  // Whether a later turn may act on lease `id`: also only once it was given
+  // the work's files.
   function leaseLive(id) {
-    const lease = id ? sink.leases?.()?.get?.(id) : null;
-    return lease?.state === LEASE_STATE.ACTIVE && !(lease.expiry && Number(lease.expiry) <= Date.now() / 1000) && !seeder.refused(id);
+    return Boolean(id) && !seeder.refused(id) && workStands(id);
   }
 
   // A turn's siblings its next turn does not use stay ACTIVE, with their
@@ -1485,7 +1495,7 @@ export function createUnifiedGateway({
     const siblings = siblingsOf(admit);
     if (siblings.some((s) => !named.has(s.label))) return null;
     for (const id of [from.lease_id, ...siblings.map((s) => s.lease_id)]) {
-      if (!liveLease(sink, id, { now: Date.now() / 1000 }).ok || !stillGranted(id)) return null;
+      if (!workStands(id) || !stillGranted(id)) return null;
     }
     if ((ENVELOPE_RANK[cls.envelope] ?? 0) > (ENVELOPE_RANK[from.envelope] ?? 0)) return null;
     if (cls.category && cls.category !== from.category) return null;

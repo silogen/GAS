@@ -536,6 +536,7 @@ export function buildWorkspaceSeed(identity, seed) {
     head_before: seed.head_before ?? null,
     head_advanced: seed.head_advanced ?? false,
     ...(seed.carried ? { carried: true } : {}),
+    ...(seed.stopped_source ? { stopped_source: seed.stopped_source } : {}),
     ...(seed.sync_error ? { sync_error: seed.sync_error } : {}),
   };
 }

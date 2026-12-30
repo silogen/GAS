@@ -989,8 +989,16 @@ a carried child's old lease) first records that the new lease depends on
 that lease (§12); when that cannot be recorded, nothing is copied:
 `dependency_not_recorded`, with `sync_error` the reason (for a source whose
 work no longer stands, `dependency_not_active (<lease_id>)`). After a stop
-of a lease the head holds work from, no later turn is seeded from it, until
-an operator starts new work (`AXIS_NEW_WORK`).
+of a lease the head holds work from, no later turn is seeded from it. With
+`GAS_TURN_STAGING=on` and a released head, the new lease starts instead from
+the work-root's own files (`source_lease_id` the root, `stopped_source` the
+head lease passed over), staging brings it up to the released head before its
+first call, and the work's head moves to it. While the staging still holds
+the stopped work that call is blocked; the developer discards the staging
+first. What was released before the stop stays. The head remembers which
+lease's files it was first taken from: when their work was stopped too, or
+that is not known, or without staging, an operator starts new work
+(`AXIS_NEW_WORK`).
 
 ### 3.9.2 `axis.project_in`, `axis.project_out`
 
@@ -3223,9 +3231,10 @@ is refused with `dependency_limit`, which names none: ended leases stay in the
 walk, because a stop of one still counts. A handoff that would pass that
 limit is refused like one that cannot be recorded, and says so. A revoke of a lease never affects the leases it
 depends on. Once a lease is stopped, every lease that received its work is
-refused from then on. With staging, the developer can discard the staging
-that holds that work at the session door; without it, an operator starts new
-work (`AXIS_NEW_WORK`).
+refused from then on, and no later turn keeps it or takes it back. With
+staging, the developer discards the staging that holds that work at the
+session door, and the next message works from what was released (§3.9);
+without it, an operator starts new work (`AXIS_NEW_WORK`).
 
 **Owner.** A root's `principal_user`, `principal_tenant` and `principal_workspace`
 are the session's identity at its mint. `principal_uid` and `principal_source`

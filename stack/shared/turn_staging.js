@@ -484,8 +484,10 @@ export function createStagingStore({ root, work, now = Date.now }) {
    *  selected files, at generation 0, without what its .gitignore leaves
    *  out, except `held`: the paths the developer brought in, which the
    *  checkout's baseline holds, so a head without one would delete it on the
-   *  first pull. Returns the head. */
-  function initHead(dir, { held = [] } = {}) {
+   *  first pull. `from` is the lease whose files that copy started as, null
+   *  for the work-root's own, and undefined when that is not known; the head
+   *  keeps it, since no commit says who made those files. Returns the head. */
+  function initHead(dir, { held = [], from = undefined } = {}) {
     return withLock(() => {
       const had = head();
       if (had) return had;
@@ -512,7 +514,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
         }
       };
       walk("");
-      const state = { work, generation: 0, files, wrote: {}, at: now() };
+      const state = { work, generation: 0, files, wrote: {}, at: now(), ...(from === undefined ? {} : { from }) };
       publish(state);
       return state;
     });

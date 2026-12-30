@@ -260,6 +260,7 @@ export const STAGING_INSTRUCTIONS =
  *   runApply: (leaseId: string, spec: object) => Promise<object>,
  *   authority: (args: object) => object | null,
  *   depend?: (args: { lease_id: string, sources: { lease_id: string, commits: string[] }[] }) => object | null,
+ *   startedFrom?: (leaseId: string) => string | null | undefined,
  *   askRelease?: ((ask: object, apply: (d: object) => object) => Promise<{ approval_id: string } | null>) | null,
  *   onApproved?: (entry: object) => { cleared: boolean } | null,
  *   developerDecides?: boolean,
@@ -272,6 +273,8 @@ export const STAGING_INSTRUCTIONS =
  *   depend: records, before a bring-up writes, that the lease depends on the
  *   leases whose work it receives; { ok } or { ok: false, reason,
  *   dependency }. Without it no lease receives another lease's work.
+ *   startedFrom: the lease whose files a lease's copy started as, null for
+ *   the work-root's, undefined when not known (workspace_seed.js).
  *   askRelease: sends a held release to the approver (`ask`: staging_id, by,
  *   turn, session, base_generation, generation, marked, mark, rows,
  *   approver_rule, changes) and calls `apply` with the decision when it
@@ -296,6 +299,7 @@ export function createStagingPlane({
   runApply,
   authority = null,
   depend = null,
+  startedFrom = () => undefined,
   askRelease = null,
   onApproved = () => null,
   developerDecides = false,
@@ -495,7 +499,7 @@ export function createStagingPlane({
         if (!s.ok) return refuse(s.reason || "sync_failed");
         // The work-root's own copy is what the developer brought in.
         const held = Object.keys(await scanSelected(workspacePath(stateRoot, work)));
-        const head = store.initHead(dir, { held });
+        const head = store.initHead(dir, { held, from: leaseId === work ? null : startedFrom(leaseId) });
         emit("head", { lease_id: leaseId, generation: head.generation, files: Object.keys(head.files).length, digest: pathsDigest(Object.keys(head.files)) });
       }
       const state = openStaging(store);
@@ -1216,6 +1220,15 @@ export function createStagingPlane({
     return { outcome: "discarded", files: changed };
   }
 
+  /** Whether a lease may start over from the released head, not from the
+   *  files of the lease before it: null before the head, or for one that does
+   *  not say where its first files came from; else { from }, that lease, or
+   *  null when they were the work-root's own. */
+  function startOver(work) {
+    const h = storeOf(work).head();
+    return h && h.from !== undefined ? { from: h.from } : null;
+  }
+
   /** What a pull reads, or null before the head: the head's generation and
    *  manifest, any earlier generation's (`at`, null when it never had it),
    *  and where each file's content is (`objectPath`, by sha256). */
@@ -1244,6 +1257,7 @@ export function createStagingPlane({
     afterCall,
     turnStarted,
     sessionEnding,
+    startOver,
     release,
     adopt,
     restore,

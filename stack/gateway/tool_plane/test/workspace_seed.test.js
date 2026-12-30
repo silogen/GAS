@@ -520,6 +520,38 @@ test("a lease copies another lease's files only once it depends on that lease; a
   }
 });
 
+test("after a stop, a lease starts over from the work-root's files only when the work has a released head whose first files still stand", async () => {
+  for (const [over, starts] of [[null, false], [{ from: "T1" }, false], [{ from: "T0" }, true], [{ from: null }, true]]) {
+    const t = await setup();
+    try {
+      const root = t.mint("R");
+      for (const id of ["T0", "T1", "T2", "T3"]) t.mint(id, root);
+      t.write("R", "from-root.txt", "root\n");
+      const s = createWorkspaceSeeder({ sink: t.sink, stateRoot: t.stateRoot, startOver: () => over });
+      await s.ensure(t.call("T1"));
+      assert.equal(s.startedFrom("T1"), null);
+      t.write("T1", "notes.txt", "stopped work\n");
+      await s.ensure(t.call("T2"));
+      assert.equal(s.startedFrom("T2"), "T1");
+      t.sink.applyLeaseCommand({ command_id: "retire:T1", op: LEASE_OP.revoke, lease_id: "T1" });
+      const seed = await s.ensure(t.call("T3"));
+      const why = JSON.stringify(over);
+      assert.equal(t.read("T3", "notes.txt"), null, `${why}: nothing of the stopped work`);
+      assert.equal(readHead(t.stateRoot, root), starts ? "T3" : "T2", why);
+      if (!starts) {
+        assert.equal(seed.refused, "dependency_not_recorded", why);
+        continue;
+      }
+      assert.deepEqual([seed.refused, seed.source_lease_id, seed.stopped_source], [null, "R", "T2"], why);
+      assert.equal(t.read("T3", "from-root.txt"), "root\n");
+      assert.equal(s.startedFrom("T3"), over.from);
+      assert.deepEqual(t.sink.leases().dependenciesOf("T3"), over.from ? [over.from] : [], why);
+    } finally {
+      await t.cleanup();
+    }
+  }
+});
+
 test("a turn lease's refused seed stays: its next turn mints a new lease", async () => {
   const t = await setup();
   try {
