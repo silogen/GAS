@@ -706,6 +706,15 @@ export class LeaseAuthority {
     }
   }
 
+  /**
+   * The authority log position a decision is taken against: {seq, head}.
+   * Read inside the decision's write transaction, it is exact, because every
+   * authority change appends in its own write transaction.
+   */
+  authorityTip() {
+    return this.#log.tip();
+  }
+
   /** Unchecked read. Commands check the rows they act on; see getVerified. */
   get(lease_id) {
     if (!lease_id) return null;

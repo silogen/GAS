@@ -53,6 +53,10 @@ export const LOG_NAMES = Object.keys(CHECKPOINT_LOGS);
 /** Witness answers that may clear once IT acts; everything else is an alarm. */
 const RETRYABLE = new Set(["not_enrolled", "unknown_key"]);
 
+/** Seconds until a timed tick asks a witness that did not answer again: doubled per failure, capped. */
+const RETRY_FIRST_S = 30;
+const RETRY_MAX_S = 300;
+
 /** Self-reports held while the witness is unreachable; the earliest are kept. */
 const MAX_UNSENT_REPORTS = 100;
 
@@ -201,12 +205,22 @@ export class WitnessClient {
     throw err;
   }
 
+  /**
+   * A 5xx is the witness, or a proxy in front of it, failing to answer, not a
+   * verdict on what was sent: it throws, as an unreachable witness does.
+   */
+  async #post(path, body) {
+    const res = await this.#call("POST", path, body);
+    if (res.status >= 500) throw new Error(`witness: http ${res.status}${res.json?.error ? ` (${res.json.error})` : ""}`);
+    return res;
+  }
+
   submit(payload) {
-    return this.#call("POST", "/v1/checkpoints", payload);
+    return this.#post("/v1/checkpoints", payload);
   }
 
   selfReport(ledgerId, report) {
-    return this.#call("POST", `/v1/ledgers/${encodeURIComponent(ledgerId)}/self-report`, report);
+    return this.#post(`/v1/ledgers/${encodeURIComponent(ledgerId)}/self-report`, report);
   }
 }
 
@@ -226,10 +240,12 @@ export class LedgerCheckpointer {
   #stmts;
   #timer = null;
   #chain = Promise.resolve();
+  #revokeTick = null;
   #halted = false;
   #witnessed = null;
   #refused = null;
   #retryAt = 0;
+  #unanswered = 0;
   #lastError = null;
   #audit = new Map();
   #auditProblems = [];
@@ -284,6 +300,11 @@ export class LedgerCheckpointer {
       witnessed: db.prepare("UPDATE ledger_checkpoints SET witnessed_at = ?, witness = ? WHERE seq = ?"),
       witnessedUpTo: db.prepare(
         "UPDATE ledger_checkpoints SET witnessed_at = COALESCE(witnessed_at, ?) WHERE seq <= ?",
+      ),
+      covering: db.prepare(
+        `SELECT seq, body, body_hash, signature, witness FROM ledger_checkpoints
+         WHERE witness IS NOT NULL AND witness != 'null' AND json_extract(body, '$.logs.authority.size') >= ?
+         ORDER BY seq LIMIT 1`,
       ),
     };
     const seen = db
@@ -447,10 +468,76 @@ export class LedgerCheckpointer {
     return run;
   }
 
+  /**
+   * A revoke was committed: checkpoint now instead of at the next interval,
+   * so the witness holds it before anything else happens. Revokes committed
+   * before the queued checkpoint starts share it. Resolves with the witness
+   * receipt for that checkpoint (witnessFor), or null; when the witness did
+   * not acknowledge it, axis.ledger.revoke_unwitnessed, and the checkpoint is
+   * sent with the next ones. So too when no checkpoint could be made (the TPM
+   * did not sign): `seq` is null, the next tick makes one, and this rejects.
+   */
+  revoked() {
+    if (this.#revokeTick) return this.#revokeTick;
+    const run = this.#chain.then(async () => {
+      this.#revokeTick = null;
+      let body;
+      try {
+        body = await this.#tickInner("revoke");
+      } catch (e) {
+        this.#lastError = e.message || String(e);
+        if (this.#witness && !this.#halted) {
+          this.#emit("axis.ledger.revoke_unwitnessed", {
+            ledger_id: this.#ledgerId,
+            seq: null,
+            authority_size: this.#db.prepare("SELECT COUNT(*) AS n FROM authority_log").get().n,
+            error: this.#lastError,
+          });
+        }
+        throw e;
+      }
+      if (!body) return null;
+      const size = body.logs.authority.size;
+      const receipt = this.witnessFor(size);
+      if (!receipt && this.#witness) {
+        this.#emit("axis.ledger.revoke_unwitnessed", {
+          ledger_id: this.#ledgerId,
+          seq: body.seq,
+          authority_size: size,
+          error: this.#refused?.alarm ?? this.#lastError ?? null,
+        });
+      }
+      return receipt;
+    });
+    this.#chain = run.catch(() => {});
+    this.#revokeTick = run;
+    return run;
+  }
+
+  /**
+   * The first checkpoint the witness cosigned whose authority log reaches
+   * `authoritySeq`: {seq, body, body_hash, signature, witnessed}, or null.
+   * `witnessed` is the witness's {statement, signature}: that record was in
+   * its hands no later than `statement.witnessed_at` (cosignatureOk checks it).
+   */
+  witnessFor(authoritySeq) {
+    const row = this.#stmts.covering.get(Number(authoritySeq));
+    if (!row) return null;
+    return {
+      seq: row.seq,
+      body: JSON.parse(row.body),
+      body_hash: row.body_hash,
+      signature: row.signature,
+      witnessed: JSON.parse(row.witness),
+    };
+  }
+
   async #tickInner(reason) {
     if (this.#halted) return null;
     const logs = this.#db.transaction(() => this.#syncTiles()).immediate();
-    this.#auditStep(this.#auditRows);
+    // A revoke checkpoint runs on the ledger writer's thread before the witness
+    // sees it; the re-read is left to the timed ticks, which cover every row.
+    if (reason !== "revoke") this.#auditStep(this.#auditRows);
     const last = this.#lastCheckpoint();
     const timed = reason === "interval";
     if (!timed || this.#now() >= this.#retryAt) await this.#sendUnsentReports();
@@ -594,14 +681,20 @@ export class LedgerCheckpointer {
     }
   }
 
+  /** The witness did not answer: timed ticks leave it alone for a while, longer each time. */
+  #backOff(e) {
+    this.#lastError = e.message || String(e);
+    this.#retryAt = this.#now() + Math.min(RETRY_FIRST_S * 2 ** this.#unanswered, RETRY_MAX_S);
+    this.#unanswered += 1;
+  }
+
   /** Self-reports the witness could not be reached for, oldest first; stops at the first failure. */
   async #sendUnsentReports() {
     while (this.#unsentReports.length && this.#witness && !this.#halted) {
       try {
         await this.#witness.selfReport(this.#ledgerId, this.#unsentReports[0]);
       } catch (e) {
-        this.#lastError = e.message || String(e);
-        this.#retryAt = this.#now() + 30;
+        this.#backOff(e);
         return;
       }
       this.#unsentReports.shift();
@@ -611,7 +704,9 @@ export class LedgerCheckpointer {
   /**
    * Send every unacknowledged checkpoint in order. One at or below what the
    * witness holds is either a replay it confirms or a fork it alarms on.
-   * Timed ticks honour the retry backoff; start, stop, suspend and manual do not.
+   * Timed ticks honour the retry backoff; every other tick, a revoke's
+   * included, does not. A resend is the same bytes, which the witness confirms
+   * if it already has them. A 4xx is its verdict: only RETRYABLE ones are sent again.
    */
   async #submitPending({ force = false } = {}) {
     if (!this.#witness || this.#refused || this.#halted) return;
@@ -629,10 +724,10 @@ export class LedgerCheckpointer {
       try {
         res = await this.#witness.submit({ checkpoint: body, signature: row.signature, proofs });
       } catch (e) {
-        this.#lastError = e.message || String(e);
-        this.#retryAt = this.#now() + 30;
+        this.#backOff(e);
         return;
       }
+      this.#unanswered = 0;
       if (this.#halted) return;
       if (res.status === 200 && res.json?.ok) {
         if (!cosignatureOk(this.#witnessKey, res.json.witnessed, { ledger_id: this.#ledgerId, seq: body.seq, body_hash: row.body_hash })) {

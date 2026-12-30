@@ -36,6 +36,7 @@ import { pullInto, readFrames } from "../shared/project_tree.js";
 import { selfApprovable, startApprover } from "../approver/server.js";
 import { requestOnce } from "../approver/protocol.js";
 import { createStagingStore } from "../shared/turn_staging.js";
+import { proveRevocation } from "../shared/revocation_proof.js";
 
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
@@ -404,6 +405,28 @@ test("restore can recover an earlier turn's backup only until an explicit source
     assert.match(await call("restore", { backup }), /^restore_refused: lease_revoked/);
     assert.match(await call("release"), /^release_refused: lease_revoked/);
     assert.equal(headFile("a.txt"), "base\n");
+  }, { sandbox: false, perTurn: true });
+});
+
+test("the next turn releasing an ended turn's version is no violation of that turn's revoke", async () => {
+  await world(async ({ gw, call, headFile, env }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    await call("run", { command: "write a.txt base", authority: "Development" });
+    assert.match(await call("release"), /^released:/);
+    const source = leaseOf(gw, "Testing");
+    const backup = /backup (b[0-9a-z-]+)/.exec(await call("run", { command: "write a.txt later", authority: "Testing" }))[1];
+    await gw.classifyRequest(newTurn("now fix the other bug and run the tests"));
+    assert.equal(gw.sink.leases().endedWithTurn(source), true);
+    assert.match(await call("restore", { backup }), /^restored:/);
+    assert.match(await call("release"), /^released:/);
+    assert.equal(headFile("a.txt"), "later\n");
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    try {
+      const { effects, problems } = proveRevocation(db, { lease_id: source });
+      assert.deepEqual([problems, effects.violations, effects.turn_releases.length], [[], [], 1], JSON.stringify(effects));
+    } finally {
+      db.close();
+    }
   }, { sandbox: false, perTurn: true });
 });
 

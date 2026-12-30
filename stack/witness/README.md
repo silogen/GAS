@@ -31,8 +31,16 @@ accepts a checkpoint only if every log extends what it already holds.
 | Sign with a key IT did not enroll (cleared TPM, new key) | the witness | `unknown_key` |
 | Stop checkpointing | the witness | `silence` after `WITNESS_MAX_SILENCE_S`, unless the last checkpoint was a stop or suspend |
 
-Not caught: rows written since the last checkpoint that reached the witness
-(about one interval), and a writer that records false history from now on
+A revoke does not wait for the interval: the writer checkpoints right after
+it commits (`reason: "revoke"`), and the cosignature on that checkpoint is the
+revoke's receipt (`scripts/verify_revocation.mjs`). What is left of the window
+for a revoke is that one checkpoint's signing and round trip. If the witness
+does not answer, the revoke still holds on the desk,
+`axis.ledger.revoke_unwitnessed` says the receipt is pending, and the window
+lasts until the witness answers.
+
+Not caught: other rows written since the last checkpoint that reached the
+witness (about one interval), and a writer that records false history from now on
 (freeze §7 class 3; needs an independent signer). In a single-user run
 (`GAS_LAYOUT=user`) the desk user can use the TPM key, so a signature says
 which TPM signed, not that the content is honest. The installed services

@@ -57,6 +57,7 @@ import { envFlag } from "../gateway/tool_plane/disposition.js";
 import {
   DEFAULT_RECEIPT_TTL_S,
   attachTerminal,
+  authorityAt,
   checkFileGrant,
   checkPersonLease,
   checkTerminal,
@@ -506,6 +507,7 @@ export async function startBroker({
     },
   };
 
+  // One request at a time: the tip read here is the one the check just used.
   const checked = (kind, msg, out) => {
     sink.emit({
       event: "axis.ticket.checked",
@@ -518,6 +520,9 @@ export async function startBroker({
       ...(kind === "person" ? { lease_id: str(msg.lease_id), server: str(msg.server), uid: out.uid ?? null } : {}),
       ok: out.ok,
       reason: out.reason ?? null,
+      // The leases a yes was given on: a fetch or a pull request has no grant to find them by.
+      ...(out.ok && out.leases ? { leases: out.leases } : {}),
+      ...authorityAt(sink),
     });
     if (!out.ok) {
       const what = str(msg.command_id) ?? str(msg.approval_id) ?? str(msg.grant_id) ?? str(msg.lease_id) ?? "?";

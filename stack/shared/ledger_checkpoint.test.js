@@ -19,7 +19,7 @@ import Database from "better-sqlite3";
 import { SqliteSink } from "./sqlite_sink.js";
 import { LEASE_OP } from "./lease_authority.js";
 import { SoftwareSigner, writeSoftwareKey } from "./ledger_signer.js";
-import { WitnessClient, auditLedger, checkpointBytes, startLedgerChecks } from "./ledger_checkpoint.js";
+import { WitnessClient, auditLedger, checkpointBytes, cosignatureOk, startLedgerChecks } from "./ledger_checkpoint.js";
 import { writeTombstone } from "./ledger_tombstone.js";
 import { WitnessStore } from "../witness/store.js";
 import { checkSilence, enroll } from "../witness/core.js";
@@ -147,6 +147,167 @@ test("checkpoints are witnessed, cosigned, and pending ones drain after IT enrol
   });
 });
 
+test("a revoke is checkpointed and witnessed at once, and its receipt covers the revoke record", async () => {
+  await withWorld(async (w) => {
+    const { sink, cp } = w.openDesk();
+    w.enrollDesk(cp.ledgerId);
+    sink.applyLeaseCommand({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R" });
+    await cp.start();
+    const before = cp.health().last_seq;
+
+    sink.applyLeaseCommand({ command_id: "revoke:R", op: LEASE_OP.revoke, lease_id: "R" });
+    const receipt = await cp.revoked();
+    const reader = new Database(w.dbPath, { readonly: true });
+    const revoke = reader.prepare("SELECT seq FROM authority_log WHERE type = 'revoke' AND lease_id = 'R'").get();
+    reader.close();
+    assert.equal(cp.health().last_seq, before + 1, "one checkpoint for the revoke, not one per call");
+    assert.equal(receipt.body.reason, "revoke");
+    assert.ok(receipt.body.logs.authority.size >= revoke.seq);
+    assert.equal(
+      cosignatureOk(w.witnessPub, receipt.witnessed, { ledger_id: cp.ledgerId, seq: receipt.seq, body_hash: receipt.body_hash }),
+      true,
+    );
+    assert.equal(typeof receipt.witnessed.statement.witnessed_at, "number");
+    assert.equal(w.store.latest(cp.ledgerId).seq, receipt.seq);
+    assert.deepEqual(cp.witnessFor(revoke.seq), receipt);
+
+    // A replayed revoke changes nothing and asks for no checkpoint.
+    sink.applyLeaseCommand({ command_id: "revoke:R", op: LEASE_OP.revoke, lease_id: "R" });
+    await cp.tick("interval");
+    assert.equal(cp.health().last_seq, before + 1);
+  });
+});
+
+test("a revoke while the witness is down still holds, is reported unwitnessed, and is witnessed when it is back", async () => {
+  await withWorld(async (w) => {
+    let down = false;
+    const fetchImpl = (...args) => (down ? Promise.reject(new TypeError("fetch failed")) : globalThis.fetch(...args));
+    const { sink, cp, events } = w.openDesk({ witness: new WitnessClient({ url: w.url, fetchImpl }) });
+    w.enrollDesk(cp.ledgerId);
+    sink.applyLeaseCommand({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R" });
+    await cp.start();
+
+    down = true;
+    const revoked = sink.applyLeaseCommand({ command_id: "revoke:R", op: LEASE_OP.revoke, lease_id: "R" });
+    assert.equal(revoked.ok, true);
+    assert.notEqual(sink.leases().get("R").state, "ACTIVE", "the revoke takes effect without the witness");
+    assert.equal(await cp.revoked(), null);
+    const unwitnessed = events.find((e) => e.name === "axis.ledger.revoke_unwitnessed");
+    assert.ok(unwitnessed);
+    const reader = new Database(w.dbPath, { readonly: true });
+    const revoke = reader.prepare("SELECT seq FROM authority_log WHERE type = 'revoke' AND lease_id = 'R'").get();
+    reader.close();
+    assert.ok(unwitnessed.authority_size >= revoke.seq);
+    assert.equal(cp.witnessFor(revoke.seq), null);
+
+    down = false;
+    await cp.tick("manual");
+    const receipt = cp.witnessFor(revoke.seq);
+    assert.ok(receipt, "delivered once the witness answers");
+    assert.equal(receipt.body.reason, "revoke");
+  });
+});
+
+test("a revoke the TPM does not sign for is reported unwitnessed, and witnessed once it signs again", async () => {
+  await withWorld(async (w) => {
+    let broken = false;
+    const signer = {
+      keyId: w.signer.keyId,
+      alg: w.signer.alg,
+      sign: async (bytes) => {
+        if (broken) throw new Error("tpm2_sign: exit 1");
+        return w.signer.sign(bytes);
+      },
+    };
+    const { sink, cp, events } = w.openDesk({ signer });
+    w.enrollDesk(cp.ledgerId);
+    sink.applyLeaseCommand({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R" });
+    await cp.start();
+
+    broken = true;
+    assert.equal(sink.applyLeaseCommand({ command_id: "revoke:R", op: LEASE_OP.revoke, lease_id: "R" }).ok, true);
+    await assert.rejects(cp.revoked(), /tpm2_sign/);
+    const told = events.filter((e) => e.name === "axis.ledger.revoke_unwitnessed");
+    assert.deepEqual(told.map((e) => [e.seq, e.authority_size, e.error]), [[null, 2, "tpm2_sign: exit 1"]]);
+    assert.match(sink.health().lastError, /revoke checkpoint: tpm2_sign/);
+
+    broken = false;
+    await cp.tick("interval");
+    assert.ok(cp.witnessFor(2), "the next timed checkpoint has the revoke");
+  });
+});
+
+test("a 5xx is no answer: the same checkpoint goes again, timed ticks waiting longer each time, a revoke at once", async () => {
+  await withWorld(async (w) => {
+    let t = 1_000_000;
+    let mode = "up";
+    let posts = 0;
+    const fetchImpl = async (url, init) => {
+      if (init.method !== "POST" || mode === "up") return globalThis.fetch(url, init);
+      posts += 1;
+      // The witness took it, and the proxy in front lost the answer.
+      if (mode === "lost") await globalThis.fetch(url, init);
+      return new Response("<html>Service Unavailable</html>", { status: 503 });
+    };
+    const { sink, cp, events } = w.openDesk({ witness: new WitnessClient({ url: w.url, fetchImpl }), now: () => t });
+    w.enrollDesk(cp.ledgerId);
+    sink.applyLeaseCommand({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R" });
+    await cp.start();
+
+    mode = "lost";
+    sink.applyLeaseCommand({ command_id: "revoke:R", op: LEASE_OP.revoke, lease_id: "R" });
+    assert.equal(await cp.revoked(), null);
+    assert.equal(cp.health().refused, null);
+    assert.match(cp.health().last_error, /http 503/);
+    assert.equal(events.filter((e) => e.name === "axis.ledger.revoke_unwitnessed").length, 1);
+    assert.equal(events.filter((e) => e.name === "axis.ledger.witness_refused").length, 0);
+    const held = w.store.latest(cp.ledgerId).seq;
+
+    mode = "down";
+    for (const wait of [30, 60, 120, 240, 300, 300]) {
+      const before = posts;
+      t += wait - 1;
+      await cp.tick("interval");
+      assert.equal(posts, before, `not before ${wait} s`);
+      t += 1;
+      await cp.tick("interval");
+      assert.equal(posts, before + 1, `once ${wait} s have passed`);
+    }
+
+    // Another revoke does not wait for the timer.
+    mode = "up";
+    sink.applyLeaseCommand({ command_id: "mint:S", op: LEASE_OP.mint, lease_id: "S" });
+    sink.applyLeaseCommand({ command_id: "revoke:S", op: LEASE_OP.revoke, lease_id: "S" });
+    assert.ok(await cp.revoked());
+    assert.equal(cp.witnessFor(2).seq, held, "the one it already had was confirmed, not refused as a fork");
+    assert.equal(cp.health().witnessed_seq, cp.health().last_seq);
+    assert.deepEqual(w.store.alarms({ ledgerId: cp.ledgerId }), []);
+  });
+});
+
+test("a 4xx is the witness's verdict: nothing is sent again", async () => {
+  await withWorld(async (w) => {
+    let posts = 0;
+    let refuse = false;
+    const fetchImpl = async (url, init) => {
+      if (init.method !== "POST" || !refuse) return globalThis.fetch(url, init);
+      posts += 1;
+      return Response.json({ ok: false, alarm: "fork" }, { status: 409 });
+    };
+    const { sink, cp, events } = w.openDesk({ witness: new WitnessClient({ url: w.url, fetchImpl }) });
+    w.enrollDesk(cp.ledgerId);
+    await cp.start();
+    refuse = true;
+    work(sink);
+    await cp.tick("manual");
+    work(sink);
+    await cp.tick("manual");
+    assert.equal(posts, 1);
+    assert.equal(cp.health().refused.alarm, "fork");
+    assert.equal(events.filter((e) => e.name === "axis.ledger.witness_refused").length, 1);
+  });
+});
+
 test("idle ticks skip until the heartbeat is due", async () => {
   await withWorld(async (w) => {
     let t = 1_000_000;
@@ -196,6 +357,24 @@ test("a row edited in place without touching tiles is found by the audit and sel
     assert.ok(events.some((e) => e.name === "axis.ledger.audit_failed"));
     await new Promise((r) => setTimeout(r, 50));
     assert.ok(w.store.alarms({ ledgerId: cp.ledgerId }).some((a) => a.alarm === "self_reported"));
+  });
+});
+
+test("a revoke checkpoint leaves the row re-read to the next timed tick", async () => {
+  await withWorld(async (w) => {
+    const { sink, cp } = w.openDesk();
+    w.enrollDesk(cp.ledgerId);
+    work(sink, 5);
+    sink.applyLeaseCommand({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R" });
+    await cp.start();
+    const ledger = new Database(w.dbPath);
+    ledger.prepare("UPDATE events SET data = replace(data, 'w-1', 'w-Y') WHERE id = (SELECT MIN(id) + 1 FROM events)").run();
+    ledger.close();
+    sink.applyLeaseCommand({ command_id: "revoke:R", op: LEASE_OP.revoke, lease_id: "R" });
+    assert.equal((await cp.revoked()).body.reason, "revoke");
+    assert.deepEqual(cp.health().audit_problems, []);
+    await cp.tick("interval");
+    assert.ok(cp.health().audit_problems.some((p) => p.log === "events" && /checkpointed/.test(p.problem)));
   });
 });
 

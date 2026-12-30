@@ -35,6 +35,7 @@ import {
   SERVICE_RECEIPT_PREFIX,
   SERVICES_AUDIENCE,
   attachTerminal as attachTerminalChecked,
+  authorityAt,
   checkTerminal as checkTerminalChecked,
   detachTerminal as detachTerminalChecked,
   liveLease,
@@ -701,6 +702,9 @@ export function commitRunAdmit(sink, args) {
     // Only an admitted call slides the lease's expiry; its intent carries the
     // result, which is what explains that expiry to the ledger check.
     const expiry = sink.leases()?.slideExpiry?.(lease_id) ?? null;
+    // Where in the authority log this admit was decided: a revoke at a lower
+    // seq was seen by it, one at a higher seq came after (verify_revocation.mjs).
+    const authority = sink.leases()?.authorityTip?.() ?? null;
     const handle_id = sink.insertHandleNested({
       handle_id: randomUUID(),
       lease_id,
@@ -729,6 +733,7 @@ export function commitRunAdmit(sink, args) {
       admission: admission.policyAdmission,
       trace_id: trace?.trace_id ?? null,
       ...(expiry ? { expiry } : {}),
+      ...(authority ? { authority } : {}),
     });
 
     return {
@@ -743,6 +748,7 @@ export function commitRunAdmit(sink, args) {
         lease_epoch: identity.lineage.lease_epoch,
         seq,
         ...(bound ? { native: bound } : {}),
+        ...(authority ? { authority } : {}),
       },
       admission,
     };
@@ -792,6 +798,7 @@ export function commitHarnessStart(sink, { identity, harness_sha256 } = {}) {
       lease_epoch,
       identity: identity.identityBlock(),
       harness_sha256: digest,
+      ...authorityAt(sink),
     });
     return { ok: true, reason: null, command_id };
   });
@@ -840,6 +847,7 @@ export function commitServiceStart(sink, { identity, service_sha256 } = {}) {
       lease_epoch,
       identity: identity.identityBlock(),
       service_sha256: digest,
+      ...authorityAt(sink),
     });
     return { ok: true, reason: null, command_id };
   });
@@ -1242,9 +1250,11 @@ export function stagingAuthority(sink, args) {
     if (!writers.length || !staging_id || safeLeaseId(staging_id) !== staging_id || !Number.isSafeInteger(generation) || generation < 1 ||
         typeof digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(digest)) return refuse("source");
     if (approved_rule !== undefined && approved_rule !== rule) return { ok: false, changed: "approver_rule" };
+    const authority = store?.authorityTip?.() ?? null;
     sink.insertEvent({
       event: "axis.staging.fence", time: now, lease_id: work, staging_id, generation, digest,
       asking: asking ?? null, sources: [...checked], writers: [...publishers], rule,
+      ...(authority ? { authority } : {}),
     });
     return { ok: true, rule, digest };
   });

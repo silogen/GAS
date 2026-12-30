@@ -101,6 +101,9 @@ function dropDerivedCreds(cmd, result) {
   defaultEgressDerivation.invalidate(cmd.lease_id);
 }
 
+/** Ops that write an L4 revoke record (authority_log.js l4TypeForLeaseOp). */
+const REVOKE_OPS = new Set([LEASE_OP.revoke, LEASE_OP.complete_drain]);
+
 export function hashEventData(data) {
   return createHash("sha256").update(String(data), "utf8").digest("hex");
 }
@@ -492,7 +495,20 @@ export class SqliteSink {
     }
     const result = this.#leases.apply(cmd);
     dropDerivedCreds(cmd, result);
+    this.#witnessRevoke(cmd, result);
     return result;
+  }
+
+  /**
+   * A committed revoke goes to the witness now, not at the next interval.
+   * better-sqlite3 transactions are synchronous, so the queued checkpoint
+   * runs after the caller's transaction (nested or not) has committed.
+   */
+  #witnessRevoke(cmd, result) {
+    if (!this.#checkpointer || !result?.ok || result.replay || !REVOKE_OPS.has(cmd?.op)) return;
+    this.#checkpointer.revoked().catch((e) => {
+      this.#lastError = `revoke checkpoint: ${e.message || e}`;
+    });
   }
 
   /** Lease apply inside an outer runInWriteTx. */
@@ -508,6 +524,7 @@ export class SqliteSink {
     }
     const result = this.#leases.applyNested(cmd);
     dropDerivedCreds(cmd, result);
+    this.#witnessRevoke(cmd, result);
     return result;
   }
 

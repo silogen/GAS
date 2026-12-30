@@ -76,6 +76,7 @@ export const BROKER_EVENTS = new Set([
   "axis.policy_probe.admitted",
   "axis.ledger.audit_failed",
   "axis.ledger.integrity",
+  "axis.ledger.revoke_unwitnessed",
   "axis.ledger.rollback_override",
   "axis.ledger.state_mismatch",
   "axis.ledger.witness_refused",

@@ -7,7 +7,7 @@
 
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -115,6 +115,7 @@ test("the gateway admits through the broker process and the helper redeems the r
   assert.equal(handle.redeemed_policy, READONLY);
   const events = db.prepare("SELECT event FROM events WHERE event != 'axis.policy.changed' ORDER BY id").all().map((r) => r.event);
   assert.deepEqual(events, ["axis.toolcall.intent", "axis.receipt.redeemed"]);
+  assertPositions(b, events, events);
   db.close();
 });
 
@@ -236,6 +237,22 @@ test("taint.history: through the broker process, the gateway reads one work's ax
   retireLeaseCone(sink, root);
   assert.equal(sink.taintHistory(root).length, 2, "a revoked work's taint is still read: it still taints the work");
 });
+
+/** Asserts that each event names the authority log position it was written at: a seq and that seq's head. */
+function assertPositions(b, names, expected) {
+  const db = b.db();
+  try {
+    const rows = db.prepare("SELECT data FROM events ORDER BY id").all().map((r) => JSON.parse(r.data)).filter((e) => names.includes(e.event));
+    assert.deepEqual(rows.map((e) => e.event), expected);
+    for (const e of rows) {
+      assert.ok(Number.isInteger(e.authority?.seq), `${e.event} names no authority position`);
+      assert.equal(e.authority.head, db.prepare("SELECT head FROM authority_log WHERE seq = ?").get(e.authority.seq)?.head, e.event);
+    }
+    return rows;
+  } finally {
+    db.close();
+  }
+}
 
 test("a kernel-named session's root carries its uid through the broker process", { skip: process.platform === "win32" }, async (t) => {
   const b = await startBroker(t);
@@ -459,6 +476,7 @@ test("a harness receipt starts one harness, for its session and digest, while it
   const db = b.db();
   const events = db.prepare("SELECT event FROM events WHERE event LIKE 'axis.harness.%' ORDER BY id").all().map((r) => r.event);
   assert.deepEqual(events, ["axis.harness.intent", "axis.harness.redeemed", "axis.harness.intent"]);
+  assertPositions(b, ["axis.harness.intent", "axis.harness.redeemed"], events);
   db.close();
 });
 
@@ -515,6 +533,7 @@ test("a service receipt starts one service, from a lease with the catalog's serv
   const db = b.db();
   const rows = db.prepare("SELECT event, data FROM events WHERE event LIKE 'axis.service.%' ORDER BY id").all();
   assert.deepEqual(rows.map((r) => r.event), ["axis.service.intent", "axis.service.redeemed", "axis.service.intent"]);
+  assertPositions(b, ["axis.service.intent", "axis.service.redeemed"], rows.map((r) => r.event));
   const redeemed = JSON.parse(rows[1].data);
   assert.deepEqual([redeemed.lease_id, redeemed.policy_digest, redeemed.service_sha256], [lease_id, EXEC_LOCAL, digest]);
   db.close();
@@ -571,9 +590,20 @@ test("a terminal attaches only for the session's kernel-named owner while the wo
     .all()
     .map((r) => ({ ...JSON.parse(r.data), event: r.event }));
   assert.deepEqual(rows.map((r) => r.event), ["axis.terminal.attach", "axis.terminal.attach", "axis.terminal.detach"]);
+  assertPositions(b, ["axis.terminal.attach"], ["axis.terminal.attach", "axis.terminal.attach"]);
   assert.deepEqual([rows[0].uid, rows[0].lease_id, rows[0].sandbox_id, rows[0].size], [1001, root, sandbox_id, { rows: 40, cols: 120 }]);
   assert.deepEqual([rows[2].bytes_out, rows[2].bytes_in, rows[2].dropped, rows[2].reason], [3876, 6, { csi_query: 2 }, "client_left"]);
   db.close();
+});
+
+test("no axis.ledger event the writer reports can be written by the gateway", async (t) => {
+  const b = await startBroker(t);
+  const source = ["ledger_checkpoint.js", "sqlite_sink.js"].map((f) => readFileSync(new URL(`../shared/${f}`, import.meta.url), "utf8")).join("\n");
+  const names = new Set(source.match(/"axis\.ledger\.[a-z_]+"/g).map((n) => JSON.parse(n)));
+  assert.ok(names.has("axis.ledger.revoke_unwitnessed"));
+  for (const event of names) {
+    assert.equal((await b.gateway({ op: "emit", event: { event, time: 1 } })).error, "broker_event", event);
+  }
 });
 
 test("each socket answers only its own principal's operations", async (t) => {
@@ -701,6 +731,22 @@ test("a fetch ticket needs a frozen export from a live writer; a push ticket a l
     (await b.proxy({ op: "ticket.check", purpose: "fetch", command_id: pub.command_id, campaign_id: root })).error,
     "writer_lease_not_active",
   );
+
+  // A yes names the leases it was given on; every answer, its position.
+  const both = [publisher.lease_id, writer.lease_id];
+  const asked = assertPositions(b, ["axis.ticket.checked"], Array(7).fill("axis.ticket.checked"));
+  assert.deepEqual(
+    asked.map((e) => [e.purpose, e.ok, e.leases]),
+    [
+      ["fetch", true, both],
+      ["fetch", false, undefined],
+      ["push", false, undefined],
+      ["push", true, both],
+      ["push", false, undefined],
+      ["fetch", true, both],
+      ["fetch", false, undefined],
+    ],
+  );
 });
 
 test("a push that landed carried its export: the next fetch has none", async (t) => {
@@ -794,6 +840,8 @@ test("the file hop's apply needs a matching, live file grant", async (t) => {
   assert.equal((await check({ resolve: true })).ok, true);
   retireLeaseCone(sink, writer.lease_id);
   assert.equal((await check({ resolve: true })).error, "writer_lease_not_active");
+  const asked = assertPositions(b, ["axis.ticket.checked"], Array(7).fill("axis.ticket.checked"));
+  assert.deepEqual(asked.filter((e) => e.ok).map((e) => e.leases), Array(2).fill([publisher.lease_id, writer.lease_id]));
 });
 
 test("a grant or an export the broker did not admit a run for is refused", async (t) => {
