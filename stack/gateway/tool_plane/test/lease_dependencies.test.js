@@ -22,7 +22,7 @@ import { recordLeaseDependencies, retireLeaseCone, retireTurnCone, stagingAuthor
 import { BLOCK_REASON, ADMISSION_DECISION } from "../disposition.js";
 import { unseededReason } from "../workspace_seed.js";
 import { liveLease, redeemReceipt } from "../../../broker/checks.js";
-import { LEASE_END, LEASE_OP, MAX_DEPENDENCIES, authorityRevokeId } from "../../../shared/lease_authority.js";
+import { LEASE_END, LEASE_OP, MAX_DEPENDENCIES, asideEndId, authorityRevokeId } from "../../../shared/lease_authority.js";
 import { AuthorityFold, DEPENDS_KIND, L4_TYPE, bindAuthorityLog, verifyAuthorityRows } from "../../../shared/authority_log.js";
 import { ENVELOPE } from "../../../shared/envelope_policy.js";
 
@@ -293,6 +293,11 @@ test("a source that ended as work ends leaves its dependents; a stop, before or 
     expect("TX", false, "a stop after its turn was over");
     mint(sink, "TW", "W");
     expect("TW", false, "another lease's turn being over ends nothing of this one normally");
+    mint(sink, "AT", "W");
+    mint(sink, "AC", "AT");
+    expect("AC", true, "under a turn's lease set aside for a later turn");
+    mint(sink, "AN", "W");
+    expect("AN", false, "an aside end naming a lease that is not above it");
     mint(sink, "AU", "W");
     expect("AU", true, "revoked because the catalog no longer grants it");
     mint(sink, "RP", "W");
@@ -325,6 +330,8 @@ test("a source that ended as work ends leaves its dependents; a stop, before or 
       sink.applyLeaseCommand({ command_id: `turn-over:${of}`, op: LEASE_OP.revoke, lease_id: id });
     }
     retireLeaseCone(sink, "TX");
+    sink.applyLeaseCommand({ command_id: asideEndId("AT", "AC"), op: LEASE_OP.revoke, lease_id: "AC" });
+    sink.applyLeaseCommand({ command_id: asideEndId("AT", "AN"), op: LEASE_OP.revoke, lease_id: "AN" });
     sink.applyLeaseCommand({ command_id: authorityRevokeId("AU"), op: LEASE_OP.revoke, lease_id: "AU" });
     mint(sink, "RP2", "W", { succeeds: "RP" });
     retireLeaseCone(sink, "RP", { end: LEASE_END.replaced });

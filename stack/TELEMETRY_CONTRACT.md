@@ -1653,7 +1653,13 @@ default), for a later turn whose decision for the row has the same grant (the
 row's envelope, egress and AXIS capabilities after the taint cap, and the same
 taint), which takes it back (`kept_from`, §3.10); `aside` names those, and is
 absent when none was set aside. A sibling minted on an approval is never set
-aside; `GAS_LEASE_ASIDE_S=0` ends every sibling with its turn. It is the turn's end, so it carries the ended
+aside; `GAS_LEASE_ASIDE_S=0` ends every sibling with its turn. With
+`GAS_TURN_STAGING=on`, the turn's own lease waits the same way: `aside` names
+it, `revoked` only what was under it, and a later turn that asks for exactly
+its authority takes it back (`axis.turn_lease_kept`, below). It ends with its
+turn when it was held, approved, re-minted within its turn or minted for a
+plan, froze an export, or was minted before the session's taint. One lease
+waits per catalog row; a newer one ends it. It is the turn's end, so it carries the ended
 turn's `trace_id` (its `parent_span_id` is that turn's root span) and the §10
 lineage fields of the ended turn's lease. `turn_end` carries `turn` (the
 ended turn), `lease_id` (its lease), `reason` (`next_turn`, or `carry_expired` below), `next_turn`, and
@@ -1701,12 +1707,16 @@ whose seed was refused (§3.9, `workspace_not_seeded`), so the next turn
 seeds a new lease. Kept turns write no `axis.turn_end` and no sync-back
 between them: the host's copy lags until a pull, an export or a turn with
 other authority, and background processes live on across them. A turn that
-asks for more or for less ends the turn as before. `axis.turn_lease_kept`,
-on the new turn's trace and the kept lease's lineage, records it. `kept`
+asks for more or for less ends the turn. A lease it set aside is kept in the
+same way by a later turn with its authority: after the current turn's
+`axis.turn_end`, that turn acts on it again, and the work's head moves to it.
+`axis.turn_lease_kept`, on the new turn's trace and the kept lease's lineage,
+records either. `kept`
 carries `turn` (the new turn), `from_turn` (the turn that minted the lease),
 `lease_id`, its `envelope` and `category`, `catalog` (the new turn's
 siblings), `aside` (those set aside) and `revoked` (those that ended), the
-last two absent when empty. `GAS_TURN_LEASE=turn` mints a lease for every
+last two absent when empty, and for a lease taken back, whose turn before
+named them in its `axis.turn_end`. `GAS_TURN_LEASE=turn` mints a lease for every
 turn, and ends every sibling with its turn.
 
 ```json
@@ -3179,8 +3189,11 @@ replaced (`replaced:<id>`, counted only once a mint that `succeeds` it is in
 the log: a carried child, a re-admitted turn), withdrawn because what is in
 force no longer grants it and nothing was admitted in its place
 (`withdrawn:<id>`), as a subagent that answered (`subagent-end:<id>`, only on
-a subagent's lease), or with the end of a lease above it
-(`cascade:<top>:<id>`, `top` an ancestor that has ended). Any other revoke
+a subagent's lease), with the end of a lease above it
+(`cascade:<top>:<id>`, `top` an ancestor that has ended), or under a turn's
+lease set aside for a later turn (`aside:<top>:<id>`, `top` an ancestor; its
+own end is judged in turn). Only a turn's own lease ends with `turn-over:`,
+so only its confirmed mail may still go out (`checkMailGrant`). Any other revoke
 is a stop: `retire:<id>` (`scripts/revoke_lease.mjs`, an approver's stop, a
 sibling dropped from the plan) and any other command id. So is an expiry
 before the end, and a stop issued after a normal end, which is a command of

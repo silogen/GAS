@@ -653,6 +653,9 @@ export function createUnifiedGateway({
   // Siblings of earlier turns that no turn uses now, by row label
   // (setAsideRows): { entry, turn, timer }. No call reaches them.
   const asideRows = new Map();
+  // The leases of earlier turns that no turn uses now, by the turn's own row
+  // (setAsideTurn): its turnAuthority, lineage and timer. No call reaches them.
+  const asideTurns = new Map();
   const asideMs = Math.max(0, Number(env.GAS_LEASE_ASIDE_S ?? 900) || 0) * 1000;
   // The outside tools this gateway offers, as a turn's stamp names them
   // (shared/authority_epoch.js). Every lease mint and run admit reports them;
@@ -1152,16 +1155,20 @@ export function createUnifiedGateway({
     return { revoked, kept };
   }
 
-  // The next turn revokes this turn's lease and everything under it, which
-  // ends the turn: axis.turn_end, on the ended turn's trace and lineage, names
-  // every lease the revoke reached, and the siblings set aside for a later
-  // turn (setAsideRows).
+  // The next turn revokes this turn's lease and everything under it, or sets
+  // the lease aside (setAsideTurn), which ends the turn: axis.turn_end, on the
+  // ended turn's trace and lineage, names every lease the revoke reached, and
+  // those set aside for a later turn (setAsideRows).
   function endTurn(nextTurn) {
     const leaseId = identity.turnLeaseId;
-    endedHere.add(leaseId);
     const { aside: setAsideIds, retire: ending } = setAsideRows(lastMintedTurn, siblingsOf(identity.catalogAdmit));
-    const { revoked, kept } = retireTurnLease(leaseId, ending, { over: true });
-    seeder.retired(leaseId);
+    const { waits, under, held } = setAsideTurn(leaseId);
+    if (waits) setAsideIds.unshift(leaseId);
+    else endedHere.add(leaseId);
+    const { revoked: ended, kept: exporters } = retireTurnLease(waits ? null : leaseId, ending, { over: true });
+    const kept = [...held, ...exporters];
+    const revoked = [...new Set([...under, ...ended])];
+    if (!waits) seeder.retired(leaseId);
     emitDurable({
       sqliteSink: sink,
       fallbackSink: fallback,
@@ -1184,7 +1191,7 @@ export function createUnifiedGateway({
   // turn whose decision for the row has the same key may keep that lease.
   function siblingKey(d) {
     const list = (items) => (Array.isArray(items) ? items.map((i) => JSON.stringify(i)).sort() : []);
-    return JSON.stringify([d.label, d.envelope ?? null, list(d.egress), list(d.axis), isTainted() ? taintSeen(taintSummary(identity.taint)) : null]);
+    return JSON.stringify([d.label, d.envelope ?? null, list(d.egress), list(d.axis), taintNow()]);
   }
 
   function leaseLive(id) {
@@ -1247,6 +1254,91 @@ export function createUnifiedGateway({
     for (const [label, a] of [...asideRows]) endAsideRow(label, a.entry.lease_id);
   }
 
+  // A turn's own lease, when the next turn asks for another authority, stays
+  // ACTIVE with its files for up to GAS_LEASE_ASIDE_S, as its siblings do, for
+  // a later turn that asks for exactly its authority again (takeBackTurn).
+  // Its commands, and every lease under it, end now. Only with staging, which
+  // brings its copy up to what the turns in between committed before its next
+  // call; and only a lease keepTo could keep, that froze no export (its writer
+  // has its own rule, retireTurnLease) and was minted under the taint the
+  // session holds. One per row: a newer one ends the one before it. Returns
+  // whether it waits, the leases under it that ended, and those kept for an
+  // export of their own.
+  function setAsideTurn(leaseId) {
+    const ends = { waits: false, under: [], held: [] };
+    if (!asideMs || !staging || !leasePerAuthority || identity.held) return ends;
+    if (!turnAuthority || turnAuthority.leaseId !== leaseId || exported.has(leaseId) || !leaseLive(leaseId)) return ends;
+    if (JSON.parse(turnAuthority.key).taint !== taintNow()) return ends;
+    const { revoked: under, kept } = retireTurnCone(sink, leaseId, [...exported], { aside: true });
+    for (const id of under) {
+      void leaseCgroups?.release(id);
+      leaseApprover.delete(id);
+    }
+    // A broker from before `aside` ended the lease too.
+    if (!leaseLive(leaseId)) return { ...ends, under };
+    const row = turnAuthority.category;
+    endAsideTurn(row);
+    const timer = setTimeout(() => endAsideTurn(row, leaseId), asideMs);
+    timer.unref?.();
+    const { lineage } = identity;
+    asideTurns.set(row, {
+      ...turnAuthority,
+      lineage: {
+        ...lineage,
+        egress: Array.isArray(lineage.egress) ? [...lineage.egress] : [],
+        axis: Array.isArray(lineage.axis) ? [...lineage.axis] : [],
+      },
+      timer,
+    });
+    turnAuthority = null;
+    void leaseCgroups?.release(leaseId);
+    log(`turn ${lastMintedTurn}: lease ${leaseId} set aside for up to ${asideMs / 1000}s`);
+    return { waits: true, under, held: kept.filter((id) => id !== leaseId) };
+  }
+
+  // The lease set aside whose authority is exactly what `turn` asks for, which
+  // leaves the set; null when there is none. One that no longer lives, or no
+  // longer fits what is in force, ends.
+  function takeBackTurn(turn) {
+    const key = asideTurns.size ? authorityKey(turn) : null;
+    const [row, a] = [...asideTurns].find(([, t]) => key && t.key === key) ?? [];
+    if (!a) return null;
+    if (!leaseLive(a.leaseId) || !stillGranted(a.leaseId)) {
+      endAsideTurn(row);
+      return null;
+    }
+    asideTurns.delete(row);
+    clearTimeout(a.timer);
+    return a;
+  }
+
+  function endAsideTurn(row, leaseId = asideTurns.get(row)?.leaseId) {
+    const a = asideTurns.get(row);
+    if (!a || a.leaseId !== leaseId) return;
+    asideTurns.delete(row);
+    clearTimeout(a.timer);
+    endedHere.add(leaseId);
+    retireTurnLease(leaseId, [], { over: true });
+    seeder.retired(leaseId);
+    log(`turn ${a.turn}: set-aside lease ${leaseId} (${row}) ended`);
+  }
+
+  // The turn acts on the lease `a` again. The work's head follows it, as it
+  // would a new lease, so a later session starts from a lease that lives.
+  function resumeTurnLease({ lineage, timer: _timer, ...authority }) {
+    identity.held = null;
+    approvedHold = null;
+    Object.assign(identity.lineage, lineage);
+    identity.turnLeaseId = authority.leaseId;
+    turnAuthority = authority;
+    if (aside || !seeder.tracks(authority.leaseId)) return;
+    try {
+      writeHead(stateRoot, identity.presentedLeaseId || lineage.campaign_id, authority.leaseId);
+    } catch (e) {
+      log(`workspace head to ${authority.leaseId}: ${e.message || e}`);
+    }
+  }
+
   function clearTurnLease() {
     identity.turnLeaseId = null;
     identity.catalogAdmit = null;
@@ -1287,20 +1379,31 @@ export function createUnifiedGateway({
     }
     if (!asksLess(turn)) endAside(turn);
     else if (identity.turnLeaseId === grant.lease_id) setAside();
-    const same = needsConfirmation ? null : keepTo(turn);
+    const kept = needsConfirmation ? null : keepTo(turn);
+    const back = kept || needsConfirmation ? null : takeBackTurn(turn);
+    const same = kept ?? back;
     if (same) {
-      // The turn's lease is kept; each sibling is kept only for a row this
-      // turn asks for with the same grant, and the others are set aside.
+      // The turn's lease is kept, or taken back once the turn before this one
+      // has ended; each sibling is kept only for a row this turn asks for
+      // with the same grant, and the others are set aside.
       const prev = lastMintedTurn;
-      const { retire: ending } = setAsideRows(prev, siblingsOf(identity.catalogAdmit));
-      const { revoked } = retireTurnLease(null, ending, { over: true });
+      let revoked = [];
+      if (back) {
+        if (identity.turnLeaseId) endTurn(turn);
+        resumeTurnLease(back);
+      } else {
+        const { retire: ending } = setAsideRows(prev, siblingsOf(identity.catalogAdmit));
+        revoked = retireTurnLease(null, ending, { over: true }).revoked;
+      }
       lastMintedTurn = turn;
       turnTrace = infProxy.traceState.ensure();
       const cls = turnState.get(identity.session, turn);
       const lease = sink.leases?.()?.get?.(identity.turnLeaseId);
       if (cls?.decisions && lease) admitTurnCatalog(cls, cls.decisions, { lease, held: false }, { keep: takeBackRow });
       else void syncLeaseChannels();
-      const setAsideIds = [...asideRows.values()].filter((a) => a.turn === prev).map((a) => a.entry.lease_id);
+      if (back) noteTurnTrace(turn, turnTrace);
+      // For a lease taken back, the turn before named these in its axis.turn_end.
+      const setAsideIds = back ? [] : [...asideRows.values()].filter((a) => a.turn === prev).map((a) => a.entry.lease_id);
       emitDurable({
         sqliteSink: sink,
         fallbackSink: fallback,
@@ -1315,7 +1418,7 @@ export function createUnifiedGateway({
           ...(revoked.length ? { revoked } : {}),
         }),
       });
-      log(`turn ${turn}: asks for turn ${same.turn}'s authority; keeps lease ${identity.turnLeaseId}`);
+      log(`turn ${turn}: asks for turn ${same.turn}'s authority; ${back ? "takes back" : "keeps"} lease ${identity.turnLeaseId}`);
       return;
     }
     if (identity.turnLeaseId) endTurn(turn);
@@ -1413,8 +1516,12 @@ export function createUnifiedGateway({
       egress: list(cls.egress),
       plan_first: cls.plan_first === true,
       decisions,
-      taint: isTainted() ? taintSeen(taintSummary(identity.taint)) : null,
+      taint: taintNow(),
     });
+  }
+
+  function taintNow() {
+    return isTainted() ? taintSeen(taintSummary(identity.taint)) : null;
   }
 
   // A new turn that asks for exactly the authority the current turn's lease
@@ -2181,8 +2288,9 @@ export function createUnifiedGateway({
     grant = null;
     clearTimeout(aside?.timer);
     aside = null;
-    for (const a of asideRows.values()) clearTimeout(a.timer);
+    for (const a of [...asideRows.values(), ...asideTurns.values()]) clearTimeout(a.timer);
     asideRows.clear();
+    asideTurns.clear();
     holdDecision = null;
     approvedHold = null;
     answer({ held: true, revoked: revoked.length });
@@ -4986,7 +5094,7 @@ export function createUnifiedGateway({
     stopExpiryWatcher();
     // What retireTurnLease kept ACTIVE for an export ends with the session,
     // as do the current turn's siblings, a set-aside grant with its siblings,
-    // and every set-aside sibling. The work root stays, to resume.
+    // and every other set-aside lease. The work root stays, to resume.
     for (const s of siblingsOf(identity.catalogAdmit)) retire(s.lease_id, { turnEnd: true, over: true });
     if (aside) {
       clearTimeout(aside.timer);
@@ -4999,6 +5107,11 @@ export function createUnifiedGateway({
       retire(a.entry.lease_id, { turnEnd: true, over: true });
     }
     asideRows.clear();
+    for (const a of asideTurns.values()) {
+      clearTimeout(a.timer);
+      retire(a.leaseId, { turnEnd: true, over: true });
+    }
+    asideTurns.clear();
     for (const leaseId of keptTurns) retire(leaseId, { turnEnd: true, over: true });
     keptTurns.clear();
     exported.clear();

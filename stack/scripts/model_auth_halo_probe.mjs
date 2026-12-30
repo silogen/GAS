@@ -282,8 +282,8 @@ async function main() {
     const end = ends[0]?.turn_end;
     check(ends.length === 1 && end?.lease_id === turn && end?.reason === "next_turn" && ends[0].lease_id === turn,
       "axis.turn_end names the ended turn and its lease", JSON.stringify(end));
-    check(Array.isArray(end?.revoked) && end.revoked.includes(turn) && end.revoked.includes(subLease),
-      "its revoked list has the turn and the subagent's lease", JSON.stringify(end?.revoked));
+    check(end?.revoked?.includes(subLease) && [...end.revoked, ...(end.aside ?? [])].includes(turn),
+      "it names the subagent's lease as revoked, and the turn's as revoked or set aside", JSON.stringify(end));
     check(lease(subLease)?.state === "DRAINING", "the subagent's lease is revoked", lease(subLease)?.state);
 
     console.log("\n== 6. Upstream and ledger");

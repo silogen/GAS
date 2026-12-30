@@ -25,6 +25,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import {
+  asideEndId,
   authorityRevokeId,
   coneEndId,
   endCommandId,
@@ -1550,10 +1551,13 @@ export function retireLeaseCone(sink, lease_id, { end = null } = {}) {
  * Nothing is kept on a path with a subagent's lease on it, whose run would go on.
  * `over` says the turn itself is over, rather than its lease replaced or narrowed
  * while it goes on: a mail a person confirmed may still be sent (broker/checks.js).
+ * With `aside`, the turn is over but its lease waits for a later turn, so only
+ * what is under it ends, each as work that is over (asideEndId): the end of a
+ * cone counts as one only once its top has ended (endedNormally).
  */
-export function retireTurnCone(sink, lease_id, keep = [], { over = false } = {}) {
+export function retireTurnCone(sink, lease_id, keep = [], { over = false, aside = false } = {}) {
   const none = { revoked: [], kept: [] };
-  if (sink?.brokerRemote) return lease_id ? sink.brokerRemote.retireTurnCone(lease_id, keep, { over }) : none;
+  if (sink?.brokerRemote) return lease_id ? sink.brokerRemote.retireTurnCone(lease_id, keep, { over, aside }) : none;
   if (!lease_id || typeof sink?.applyLeaseCommand !== "function") return none;
   const store = typeof sink.leases === "function" ? sink.leases() : null;
   const ids = typeof store?.cone === "function" ? store.cone(lease_id) : [lease_id];
@@ -1574,11 +1578,11 @@ export function retireTurnCone(sink, lease_id, keep = [], { over = false } = {})
   }
   const revoked = [];
   for (const id of ids) {
-    if (kept.has(id)) continue;
+    if (kept.has(id) || (aside && id === lease_id)) continue;
     const r = sink.applyLeaseCommand({
       // Only this turn (or a sibling ended as a turn) may leave staging
       // for recovery. Descendants and explicit stops never get this mark.
-      command_id: id === lease_id ? `${over ? "turn-over" : "turn-end"}:${id}` : coneEndId(lease_id, id),
+      command_id: id === lease_id ? `${over ? "turn-over" : "turn-end"}:${id}` : aside ? asideEndId(lease_id, id) : coneEndId(lease_id, id),
       op: LEASE_OP.revoke,
       lease_id: id,
     });

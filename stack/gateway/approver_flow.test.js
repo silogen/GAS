@@ -1299,9 +1299,11 @@ test("approved Publish, a ReadOnly follow-up with no category acts on a ReadOnly
         [held.approval_id, "approved", first.turn, again.turn, approved.event.lease_id],
       );
       const db = new Database(env.AUDIT_DB, { readonly: true });
-      const state = db.prepare("SELECT state FROM leases WHERE lease_id = ?").get(read.event.lease_id)?.state;
+      const ended = db.prepare("SELECT data FROM events WHERE event = 'axis.turn_end' ORDER BY id").all().map((r) => JSON.parse(r.data).turn_end);
       db.close();
-      assert.notEqual(state, "ACTIVE", "the question's own lease ended with its turn");
+      assert.deepEqual(ended.map((t) => [t.lease_id, t.revoked, t.aside]), [[read.event.lease_id, [], [read.event.lease_id]]], "the question's turn ended, and its own lease waits for another question");
+      const late = await gw.runTool("echo nope", undefined, null, undefined, read.event.lease_id);
+      assert.equal(late.ran, false, "no call reaches it");
     },
     { prepare: (dir) => publishSetup(dir, { scores: { Publish: 0.99 } }) },
   );

@@ -340,6 +340,48 @@ test("host AXIS: a later turn carries on the unreleased staging, and release lan
   }, { sandbox: false });
 });
 
+for (const sandbox of [true, false]) {
+  test(`${sandbox ? "sandbox" : "host AXIS"}, with the broker: a lease taken back runs on the other lease's newer change, before and after a release`, { skip: !PYTHON_BIN && "no python" }, async (t) => {
+    await world(async ({ gw, env, call, headFile }) => {
+      const ask = (label) => writeFile(env.AXIS_JEV_REPLAY, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(CATALOG.rows.map((r) => [r.label, { noul: r.label === label ? 0.95 : 0.1 }])) }));
+      const turnOf = async (label, words) => {
+        await ask(label);
+        await gw.classifyRequest(newTurn(words));
+        return gw.identity.turnLeaseId;
+      };
+      const ran = async (command) => {
+        const out = await gw.runTool(command);
+        assert.equal(out.ran, true, out.mcpText);
+        return out.mcpText;
+      };
+      const state = (id) => gw.sink.leases().get(id)?.state;
+      const dev = await turnOf("Development", "fix the bug");
+      await ran("write app.py one");
+      const testing = await turnOf("Testing", "run the tests");
+      assert.deepEqual([state(dev), testing === dev], ["ACTIVE", false]);
+      const reads = async (text) => {
+        const out = await ran("read app.py");
+        assert.ok(out.includes(text) || out.includes(sha256(`${text}\n`)), out);
+      };
+      await reads("one");
+      for (const n of ["two", "three"]) {
+        assert.equal(await turnOf("Development", `fix it again, ${n}`), dev);
+        await ran(`write app.py ${n}`);
+        assert.equal(await turnOf("Testing", `rerun the tests, ${n}`), testing);
+        await reads(n);
+      }
+      assert.match(await call("release"), /^released: 1 file/);
+      assert.equal(headFile("app.py"), "three\n");
+      assert.equal(await turnOf("Development", "one more fix"), dev);
+      await reads("three");
+      await ran("write app.py four");
+      assert.match(await call("release"), /^released: 1 file/);
+      assert.equal(await turnOf("Testing", "a last test run"), testing);
+      await reads("four");
+    }, { sandbox, brokerTest: t });
+  });
+}
+
 test("host AXIS: once the work is revoked, the agent's release is refused and the head does not move", async () => {
   await world(async ({ gw, call, events, headFile }) => {
     await gw.classifyRequest(newTurn("fix the bug and run the tests"));

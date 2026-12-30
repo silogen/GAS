@@ -746,7 +746,8 @@ for is set aside, out of reach of every call, for up to `GAS_LEASE_ASIDE_S`
 its row with the same grant takes it back with what the work built in it,
 if its lease still fits beside the new turn's: under the same parent, within
 the same caps as a new sibling, `WriteCapable` only beside a `WriteCapable`
-turn lease. One that does not fit ends.
+turn lease. One that does not fit ends. With staging, a turn's own lease
+waits the same way for a later turn that asks for exactly its authority.
 `authority_boundary`, which folded a row into its turn's lease, is deprecated:
 a catalog row that still has it loads, the field is ignored (a row with
 `false` gets a lease of its own like any other), and the first catalog that

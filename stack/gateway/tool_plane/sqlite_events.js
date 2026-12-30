@@ -832,8 +832,8 @@ export function buildApprovalEvent(identity, kind, approval, links = null) {
   };
 }
 
-/** axis.turn_end: the next turn revoked this turn's lease and everything under
- *  it (catalog children, subagents and their turns). On the ended turn's trace
+/** axis.turn_end: the next turn revoked this turn's lease, or set it aside
+ *  (`aside`), and revoked everything under it (subagents and their turns). On the ended turn's trace
  *  and lineage; `turn_end` names the turn, its lease, the next turn, and every
  *  lease the revoke reached. */
 export function buildTurnEnd(identity, trace, turnEnd) {
@@ -851,7 +851,7 @@ export function buildTurnEnd(identity, trace, turnEnd) {
 }
 
 /** axis.turn_lease_kept: a new turn asked for the authority the current
- *  turn's lease was minted under, and kept that lease instead of ending it.
+ *  turn's lease, or one set aside, was minted under, and acts on that lease.
  *  On the new turn's trace; `kept` names the turn, the turn that minted the
  *  lease, the lease, its envelope and category, the siblings the new turn
  *  has (`catalog`), those set aside (`aside`) and those that ended

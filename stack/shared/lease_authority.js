@@ -102,6 +102,10 @@ export const endCommandId = (end, lease_id) => `${end}:${lease_id}`;
  *  it: ending a lease ends its whole cone. `retire:<id>` is a stop, so a
  *  stop of a lease after its cone's end is a command of its own. */
 export const coneEndId = (top, lease_id) => `cascade:${top}:${lease_id}`;
+/** The revoke of `lease_id`, under `top`, a turn's lease set aside for a later
+ *  turn: its turn is over, and `top` itself still waits. Not `turn-over:`,
+ *  which is a turn's own lease and lets a confirmed mail out (broker/checks.js). */
+export const asideEndId = (top, lease_id) => `aside:${top}:${lease_id}`;
 
 const STAGING_COMMIT_ID = /^[a-z0-9-]{1,64}$/;
 const MAX_DEPENDENCY_COMMITS = 16;
@@ -1220,8 +1224,9 @@ export class LeaseAuthority {
    * (authorityRevokeId), replaced (LEASE_END.replaced, only once the log has
    * a mint that succeeds it), as a sub-agent that answered
    * (LEASE_END.subagent, only on a sub-agent's lease), or withdrawn
-   * (LEASE_END.withdrawn), or with the end of a lease above it (coneEndId),
-   * whose own end dependencyStanding judges as it walks up. An expiry before
+   * (LEASE_END.withdrawn), with the end of a lease above it (coneEndId),
+   * whose own end dependencyStanding judges as it walks up, or under a turn's
+   * lease set aside for a later turn (asideEndId), which it judges the same way. An expiry before
    * that end is a stop, and so is any revoke of it, before or after, that is
    * none of these: an operator's `retire:` is always a stop.
    */
@@ -1247,16 +1252,21 @@ export class LeaseAuthority {
       }
       return above;
     };
-    const prefix = "cascade:";
-    const suffix = `:${lease_id}`;
+    // The lease above it that `prefix:<top>:<id>` names, if it is one.
+    const under = (id, prefix) => {
+      const suffix = `:${lease_id}`;
+      if (!id.startsWith(prefix) || !id.endsWith(suffix) || id.length <= prefix.length + suffix.length) return null;
+      return ancestors().get(id.slice(prefix.length, -suffix.length)) ?? null;
+    };
     const cascaded = (id) => {
-      if (!id.startsWith(prefix) || !id.endsWith(suffix) || id.length <= prefix.length + suffix.length) return false;
-      const top = ancestors().get(id.slice(prefix.length, -suffix.length));
+      const top = under(id, "cascade:");
       return Boolean(top) && top.state !== LEASE_STATE.ACTIVE;
     };
+    const aside = (id) => Boolean(under(id, "aside:"));
     const normal = (id, before) =>
       id === `turn-end:${lease_id}` ||
       id === `turn-over:${lease_id}` ||
+      aside(id) ||
       id === authorityRevokeId(lease_id) ||
       id === endCommandId(LEASE_END.withdrawn, lease_id) ||
       (id === endCommandId(LEASE_END.subagent, lease_id) && row.subagent_depth != null) ||

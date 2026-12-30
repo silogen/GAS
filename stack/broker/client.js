@@ -278,8 +278,8 @@ export class BrokerRemote {
     return Array.isArray(r?.result) ? r.result : [];
   }
 
-  retireTurnCone(lease_id, keep = [], { over = false } = {}) {
-    const r = this.#write("retireTurnCone", { lease_id, keep, over });
+  retireTurnCone(lease_id, keep = [], { over = false, aside = false } = {}) {
+    const r = this.#write("retireTurnCone", { lease_id, keep, over, ...(aside ? { aside: true } : {}) });
     return {
       revoked: Array.isArray(r?.result?.revoked) ? r.result.revoked : [],
       kept: Array.isArray(r?.result?.kept) ? r.result.kept : [],
