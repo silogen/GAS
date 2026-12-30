@@ -1993,6 +1993,7 @@ What happened **after** admission.
 | `principal_mismatch` | The presented lease is another account's work (§3.3.3): its owner the kernel named as another uid than the session acts as, or (a session the kernel named) an asserted owner of another name. Recorded as `axis.lineage.principal_mismatch`. |
 | `lease_revoked` | The lease, or any lease above it, is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
 | `dependency_not_active` | The lease is `ACTIVE`, but it holds work it received from a lease that was stopped (§12, dependencies): a staging bring-up, a seed or carry, or a subagent's delivered changes. `admission.decision=refuse`, `admission.reason=dependency_not_active`. The refusal names the stopped lease: `dependency` on the `axis.toolcall` row, and in what the agent is told. AXIS never ran, and nothing runs on the lease again. |
+| `dependency_limit` | The lease is `ACTIVE` and no lease whose work it holds was found stopped, but that work reaches more than 1024 leases (§12, dependencies), more than a check walks. `admission.decision=refuse`, `admission.reason=dependency_limit`, and no `dependency`. New work (`AXIS_NEW_WORK`) starts without them. AXIS never ran. |
 | `authority_changed` | The lease, or one above it, no longer fits what is in force (§17, lease stamp): its catalog row was removed or narrowed, now needs an approval it was not minted on, or an outside tool is offered that the turn's lease was not granted with. The writer revoked it (`axis.authority.changed`). The gateway admits again only what no longer fits, under what is in force now, which may ask for approval, and runs the call again once. Leases that still fit carry on. |
 | `unknown_lease` | Presented lease id is not in STATE. Not a mint. Never upsert. `lease_id` on the refused toolcall is that presented id. `campaign_id` is **NULL** (no derived root). Not `campaign_mismatch`. |
 | `stale_epoch` | G2 fencing: last-granted `expected_epoch` ≠ this node's ledger epoch. Parent revoke is `lease_revoked`, not this. |
@@ -2007,7 +2008,7 @@ What happened **after** admission.
 | `receipt_unbound` | A native Bash call (`GAS_NATIVE_FILE_TOOLS=staged`, §6.11) whose admission came back without a receipt bound to its `tool_use_id` and argv (no ledger, or a broker that does not bind). AXIS never ran. |
 
 Precedence: `audit_unavailable` > `ledger_state_mismatch` > `guard_unavailable` >
-`lease_revoked` > `dependency_not_active` > `cross_lease_state` > `workspace_not_seeded` > `require_approval` > `policy`.
+`lease_revoked` > `dependency_not_active` > `dependency_limit` > `cross_lease_state` > `workspace_not_seeded` > `require_approval` > `policy`.
 
 **Fallback sink.** A `block_reason=audit_unavailable` event cannot be written to
 the SQLite file that just failed. Producers also append to `AUDIT_FALLBACK`
@@ -3204,7 +3205,10 @@ staging release) walks the leases it and every lease above it depend on, the
 leases above those, and what those depend on in turn, with a cycle ending the
 walk. Each must be `ACTIVE` (and not past its deadline) or have ended as work
 ends. The first one that was stopped refuses with `dependency_not_active`,
-naming it as `dependency`. A revoke of a lease never affects the leases it
+naming it as `dependency`. A lease whose work reaches more than 1024 leases
+is refused with `dependency_limit`, which names none: ended leases stay in the
+walk, because a stop of one still counts. A handoff that would pass that
+limit is refused like one that cannot be recorded, and says so. A revoke of a lease never affects the leases it
 depends on. Once a lease is stopped, every lease that received its work is
 refused from then on. With staging, the developer can discard the staging
 that holds that work at the session door; without it, an operator starts new

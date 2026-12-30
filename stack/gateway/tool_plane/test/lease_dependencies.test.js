@@ -20,8 +20,9 @@ import { SessionIdentity } from "../identity.js";
 import { handleRun } from "../run_handler.js";
 import { recordLeaseDependencies, retireLeaseCone, retireTurnCone, stagingAuthority } from "../broker.js";
 import { BLOCK_REASON, ADMISSION_DECISION } from "../disposition.js";
+import { unseededReason } from "../workspace_seed.js";
 import { liveLease, redeemReceipt } from "../../../broker/checks.js";
-import { LEASE_END, LEASE_OP, authorityRevokeId } from "../../../shared/lease_authority.js";
+import { LEASE_END, LEASE_OP, MAX_DEPENDENCIES, authorityRevokeId } from "../../../shared/lease_authority.js";
 import { AuthorityFold, DEPENDS_KIND, L4_TYPE, bindAuthorityLog, verifyAuthorityRows } from "../../../shared/authority_log.js";
 import { ENVELOPE } from "../../../shared/envelope_policy.js";
 
@@ -239,6 +240,35 @@ test("dependencies are followed transitively, through the leases above a source,
     assert.deepEqual([liveLease(sink, "TST").reason, liveLease(sink, "TST").dependency], ["dependency_not_active", "REM"], "the lease that was stopped is named");
     assert.equal(liveLease(sink, "RES").reason, "dependency_not_active", "through Testing to Remediation's cone");
     assert.equal(liveLease(sink, "TURN").ok, true);
+  });
+});
+
+test("work handed on through hundreds of leases that ended normally stands; a late stop of the first still refuses it, and past the limit the refusal blames none", async () => {
+  await withSink(async (sink, _dbPath, dir) => {
+    mint(sink, "W");
+    mint(sink, "T0", "W");
+    // Edges written straight to the log's writer: a check at each of the thousand steps is not what is tested.
+    const chain = (from, to) => sink.runInWriteTx(() => {
+      for (let i = from; i <= to; i += 1) assert.equal(sink.leases().recordDependencyNested(`T${i}`, `T${i - 1}`).ok, true);
+      return true;
+    });
+    for (let i = 1; i <= MAX_DEPENDENCIES + 1; i += 1) mint(sink, `T${i}`, "W");
+    chain(1, MAX_DEPENDENCIES + 1);
+    for (let i = 0; i < MAX_DEPENDENCIES; i += 1) retireTurnCone(sink, `T${i}`);
+    const last = `T${MAX_DEPENDENCIES}`;
+    const over = `T${MAX_DEPENDENCIES + 1}`;
+    assert.equal(liveLease(sink, last).ok, true, `${MAX_DEPENDENCIES} leases back, all ended normally`);
+    assert.deepEqual([liveLease(sink, over).reason, liveLease(sink, over).dependency ?? null], ["dependency_limit", null]);
+    const { out, ran } = await run(sink, dir, over);
+    assert.deepEqual([ran, out.event.block_reason, out.event.dependency], [0, "dependency_limit", undefined]);
+    assert.match(out.mcpText, /dependency limit.*no lease was found stopped.*AXIS_NEW_WORK/s);
+    mint(sink, "NEXT", "W");
+    const handed = depend(sink, "NEXT", over);
+    assert.deepEqual([handed.ok, handed.reason, sink.leases().dependenciesOf("NEXT")], [false, "dependency_limit", []]);
+    assert.match(unseededReason({ refused: "dependency_not_recorded", sync_error: handed.reason }), /links more than 1024 leases.*AXIS_NEW_WORK/);
+
+    retireLeaseCone(sink, "T0");
+    assert.deepEqual([liveLease(sink, last).reason, liveLease(sink, last).dependency], ["dependency_not_active", "T0"]);
   });
 });
 

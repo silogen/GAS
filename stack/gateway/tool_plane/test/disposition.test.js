@@ -53,6 +53,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
     "authority_changed",
     "conflicting_intent",
     "cross_lease_state",
+    "dependency_limit",
     "dependency_not_active",
     "egress_refused",
     "export_escape",

@@ -105,7 +105,12 @@ export const coneEndId = (top, lease_id) => `cascade:${top}:${lease_id}`;
 
 const STAGING_COMMIT_ID = /^[a-z0-9-]{1,64}$/;
 const MAX_DEPENDENCY_COMMITS = 16;
-const MAX_DEPENDENCIES = 256;
+/** How many leases one lease's work may reach: a check walks them all. */
+export const MAX_DEPENDENCIES = 1024;
+/** What a refusal for that limit (dependency_limit) tells the agent. */
+export const DEPENDENCY_LIMIT_WHY =
+  `this work links more than ${MAX_DEPENDENCIES} leases, more than each check follows; no lease was found stopped, ` +
+  "and an operator can start new work (AXIS_NEW_WORK)";
 const MAX_DEPENDENCY_CHAIN = 32;
 
 /** Root-only sliding TTL. Override with AXIS_LEASE_TTL_SEC. */
@@ -1278,7 +1283,8 @@ export class LeaseAuthority {
    * `now`, not past its deadline) or have ended normally (endedNormally). The
    * first one that was stopped refuses: dependency_not_active, naming it in
    * `dependency`. Edges run one way, so a lease's dependents never affect it;
-   * a cycle ends the walk, and a walk too long refuses. `sources` are walked
+   * a cycle ends the walk. A walk past MAX_DEPENDENCIES leases refuses as
+   * dependency_limit and names none: nothing was found stopped. `sources` are walked
    * as if they were recorded too: whether the lease may receive their work.
    */
   dependencyStanding(lease_id, { now = null, sources = [] } = {}) {
@@ -1302,7 +1308,7 @@ export class LeaseAuthority {
       const id = pending.shift();
       if (seen.has(id) || checked.has(id)) continue;
       seen.add(id);
-      if (seen.size > MAX_DEPENDENCIES) return stopped(id);
+      if (seen.size > MAX_DEPENDENCIES) return { ok: false, reason: "dependency_limit", dependency: null };
       let row = this.getVerified(id);
       for (let depth = 0; ; depth += 1) {
         if (!row || depth > MAX_DEPENDENCY_CHAIN) return stopped(row?.lease_id ?? id);

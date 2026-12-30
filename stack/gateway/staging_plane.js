@@ -75,6 +75,7 @@ import { copyFileSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { join } from "node:path";
 
 import { canonicalJson } from "../shared/canonical_json.js";
+import { DEPENDENCY_LIMIT_WHY } from "../shared/lease_authority.js";
 import { workspacePath } from "../shared/state_namespace.js";
 import { changedPaths, createStagingStore, pathsDigest, scanSelected } from "../shared/turn_staging.js";
 import { COMMAND_MAX_BYTES, PYTHON } from "./tool_plane/file_tools.js";
@@ -510,7 +511,7 @@ export function createStagingPlane({
           emit("bring_up", { lease_id: leaseId, refused: reason, ...(d.dependency ? { dependency: d.dependency } : {}) });
           return reason === "dependency_not_active"
             ? { refused: reason, dependency: d.dependency, why: `this turn's staging holds work of lease ${d.dependency}, which was stopped` }
-            : { refused: "staging_not_brought_up", why: `this lease's dependency on the work in this turn's staging could not be recorded (${reason})` };
+            : { refused: "staging_not_brought_up", why: reason === "dependency_limit" ? DEPENDENCY_LIMIT_WHY : `this lease's dependency on the work in this turn's staging could not be recorded (${reason})` };
         }
       }
       const dependsOn = sources.length ? { depends_on: sources.map((s) => s.lease_id) } : {};

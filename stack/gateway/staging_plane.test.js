@@ -1089,6 +1089,13 @@ test("a lease is brought up to another lease's work only once it depends on it, 
   assert.equal(seen.length, 1, "a lease's own work makes no dependency");
 });
 
+test("a bring-up past the dependency limit says so, and names no lease as stopped", async (t) => {
+  const w = await committedWorld(t, { leases: { D: DEV, T: TEST }, depend: () => ({ ok: false, reason: "dependency_limit", dependency: null }) });
+  const out = await w.plane.beforeCall("T");
+  assert.deepEqual([out.refused, out.dependency], ["staging_not_brought_up", undefined]);
+  assert.match(out.why, /links more than 1024 leases.*AXIS_NEW_WORK/);
+});
+
 test("a bring-up to a stopped lease's work is refused before any of it is written, until the developer discards that staging", async (t) => {
   const w = await committedWorld(t, { leases: { D: DEV, T: TEST, R: READ } });
   w.write("T", "a.txt", "a\n");

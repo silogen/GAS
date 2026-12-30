@@ -89,7 +89,8 @@ depends on: once one of those leases is stopped (`scripts/revoke_lease.mjs`,
 an approver's stop), the lease is refused with `dependency_not_active`,
 naming it. Its siblings that received nothing carry on, and a lease that
 ended as work ends (with its turn, replaced, or a subagent that answered)
-leaves what others received from it standing (TELEMETRY_CONTRACT §12).
+leaves what others received from it standing (TELEMETRY_CONTRACT §12). Work
+that links more than 1024 leases is refused as `dependency_limit`.
 
 ### Reusing a single plane standalone (two-process)
 

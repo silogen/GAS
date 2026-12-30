@@ -28,7 +28,7 @@ import {
 import { resolveChokepoint } from "./chokepoint.js";
 import { emitDurable } from "./fallback_sink.js";
 import { commitLineageStart, commitRunAdmit, commitPublishGrant, consumePublishGrant, commitPublishExport, freezePublishExport, campaignPublishExport } from "./broker.js";
-import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
+import { DEPENDENCY_LIMIT_WHY, LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 import { killInFlight, registerInFlight, unregisterInFlight } from "../../shared/in_flight.js";
 import { ENVELOPE, normalizeEnvelope } from "../../shared/envelope_policy.js";
 import { describeTaint } from "../../shared/ingress.js";
@@ -294,6 +294,9 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
     return say("[blocked] dependency not active", {
       why: `this lease holds work from a lease that was stopped${extra.dependency ? ` (${extra.dependency})` : ""}, so nothing runs on it again; a staging that holds that work can be discarded at the session door, and without staging an operator can start new work (AXIS_NEW_WORK)`,
     });
+  }
+  if (blockReason === BLOCK_REASON.dependency_limit) {
+    return say("[blocked] dependency limit", { why: DEPENDENCY_LIMIT_WHY });
   }
   if (blockReason === BLOCK_REASON.authority_changed) {
     return say("[blocked] authority changed", {

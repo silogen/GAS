@@ -77,6 +77,7 @@ export const PACK_BLOCK_REASONS = new Set(["export_escape", "export_symlink", "e
 export const RELEASE_ON = new Set([
   "lease_revoked",
   "dependency_not_active",
+  "dependency_limit",
   "authority_changed",
   "lease_expired",
   "lease_completed",

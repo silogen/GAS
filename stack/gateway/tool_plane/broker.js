@@ -33,6 +33,7 @@ import {
   LEASE_END,
   LEASE_OP,
   LEASE_STATE,
+  MAX_DEPENDENCIES,
 } from "../../shared/lease_authority.js";
 import {
   HARNESS_RECEIPT_PREFIX,
@@ -125,6 +126,7 @@ function blockedAdmit(env, extra = {}) {
       extra.requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
     leaseRevoked: extra.leaseRevoked === true,
     dependencyNotActive: extra.dependencyNotActive === true,
+    dependencyLimit: extra.dependencyLimit === true,
     authorityChanged: extra.authorityChanged === true,
     leaseExpired: extra.leaseExpired === true,
     leaseCompleted: extra.leaseCompleted === true,
@@ -636,7 +638,7 @@ export function commitRunAdmit(sink, args) {
         staleEpoch: false,
         crossLeaseState: false,
         receipt: null,
-        admission: blockedAdmit(env, standing.reason === LEASE_CODE.store_unavailable ? { ...flags, sinkOk: false } : { ...flags, dependencyNotActive: true }),
+        admission: blockedAdmit(env, standing.reason === LEASE_CODE.store_unavailable ? { ...flags, sinkOk: false } : { ...flags, [standing.reason === "dependency_limit" ? "dependencyLimit" : "dependencyNotActive"]: true }),
       };
     }
 
@@ -1301,7 +1303,7 @@ export function recordLeaseDependencies(sink, { lease_id, sources = [] } = {}) {
   if (sink?.brokerRemote) return sink.brokerRemote.recordLeaseDependencies({ lease_id, sources });
   const refused = (reason, dependency = null) => ({ ok: false, reason, dependency, recorded: [] });
   if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") return refused(LEASE_CODE.store_unavailable);
-  if (!lease_id || safeLeaseId(lease_id) !== lease_id || !Array.isArray(sources) || sources.length > 256) {
+  if (!lease_id || safeLeaseId(lease_id) !== lease_id || !Array.isArray(sources) || sources.length > MAX_DEPENDENCIES) {
     return refused(LEASE_CODE.invalid_op);
   }
   const ids = [];

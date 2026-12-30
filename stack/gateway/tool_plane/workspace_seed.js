@@ -75,7 +75,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 
-import { LEASE_STATE } from "../../shared/lease_authority.js";
+import { DEPENDENCY_LIMIT_WHY, LEASE_STATE } from "../../shared/lease_authority.js";
 import { safeLeaseId, workspacePath } from "../../shared/state_namespace.js";
 import { recordLeaseDependencies } from "./broker.js";
 import { inSandboxDir, SANDBOX_LOST } from "./session_sandbox.js";
@@ -100,9 +100,11 @@ const UNSEEDED_WHY = {
   source_busy: () => "commands of the work's last turn are still running, so its files may still change",
   copy_failed: () => "the work's files could not be copied",
   dependency_not_recorded: (seed) =>
-    `the work's files are another lease's, and this lease's dependency on them could not be recorded (${seed.sync_error ?? "no reason given"}); ` +
-    "after a stop of a lease they hold work from, no later turn starts from them: " +
-    "an operator can recover what is not that lease's by hand, or start new work (AXIS_NEW_WORK)",
+    seed.sync_error === "dependency_limit"
+      ? DEPENDENCY_LIMIT_WHY
+      : `the work's files are another lease's, and this lease's dependency on them could not be recorded (${seed.sync_error ?? "no reason given"}); ` +
+        "after a stop of a lease they hold work from, no later turn starts from them: " +
+        "an operator can recover what is not that lease's by hand, or start new work (AXIS_NEW_WORK)",
 };
 
 /** The refusal for a head the executor's settle found not current. */
