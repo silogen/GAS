@@ -1338,8 +1338,11 @@ export function recordLeaseDependencies(sink, { lease_id, sources = [] } = {}) {
 }
 
 /** The leases a built-in web request may route over, from one writer
- *  snapshot. A sibling never suffices without its live turn. Use the
- *  lease's actual (possibly narrowed) egress, never the row's full list. */
+ *  snapshot. A sibling never suffices without its live turn. A turn whose
+ *  own lease only holds work that was stopped since is still going on: that
+ *  lease grants nothing, and a sibling that received none of the work keeps
+ *  its web item. Use the lease's actual (possibly narrowed) egress, never the
+ *  row's full list. */
 export function webAuthority(sink, { turn_id, siblings = [], tools = [], env = process.env }) {
   if (sink?.brokerRemote) return sink.brokerRemote.webAuthority({ turn_id, siblings, tools });
   if (!turn_id || !sink?.ok?.() || !sink.runInWriteTx) return null;
@@ -1348,19 +1351,22 @@ export function webAuthority(sink, { turn_id, siblings = [], tools = [], env = p
     const catalog = sink.authorityCatalog?.current?.()?.catalog;
     if (!catalog) return null;
     const now = Date.now() / 1000;
-    const live = (id, kind) => {
-      const { ok, row } = liveLease(sink, id, { now });
+    // liveLease judges the received work last: refused for it, the lease and
+    // every one above it are ACTIVE and within their deadlines.
+    const fitting = (id, kind) => {
+      const { ok, reason, row } = liveLease(sink, id, { now });
+      const stands = ok || reason === "dependency_not_active" || reason === "dependency_limit";
       const stamp = parseStamp(row?.authority_epoch);
-      if (!ok || stamp?.kind !== kind || !leaseFits(row, stamp, catalog).ok) return null;
-      return { row, stamp };
+      if (!stands || stamp?.kind !== kind || !leaseFits(row, stamp, catalog).ok) return null;
+      return { row, stamp, ok };
     };
-    const primary = live(turn_id, STAMP_KIND.turn);
+    const primary = fitting(turn_id, STAMP_KIND.turn);
     if (!primary || toolsAdded(primary.stamp, tools).length) return null;
     const grants = [];
     for (const id of [turn_id, ...siblings]) {
       const turn = id === turn_id;
-      const candidate = turn ? primary : live(id, STAMP_KIND.child);
-      if (!candidate || candidate.row.parent_lease_id !== primary.row.parent_lease_id) continue;
+      const candidate = turn ? primary : fitting(id, STAMP_KIND.child);
+      if (!candidate?.ok || candidate.row.parent_lease_id !== primary.row.parent_lease_id) continue;
       const { row, stamp: { label } } = candidate;
       const policy = catalogRow(catalog, label);
       if (!policy) continue;
@@ -1379,7 +1385,9 @@ export function webAuthority(sink, { turn_id, siblings = [], tools = [], env = p
 /** One writer-side read for an outside send. Repeated at dispatch, after any
  *  approval or consult. The caller supplies candidate lease ids, never their
  *  rows, their liveness, or a copy of the catalog. A proposed extension is
- *  not a grant: only the gateway's separate outside decision can release it. */
+ *  not a grant: only the gateway's separate outside decision can release it.
+ *  Unlike a web request, it also needs the work the turn's own lease received
+ *  to stand: the model may have read that work, and a send can carry it out. */
 export function outsideAuthority(sink, { turn_id, siblings = [], offered, tool, tools = [], env = process.env }) {
   if (sink?.brokerRemote) return sink.brokerRemote.outsideAuthority({ turn_id, siblings, offered, tool, tools });
   if (!sink?.ok?.() || !turn_id || !offered || !tool?.startsWith(`${offered}@`)) return null;

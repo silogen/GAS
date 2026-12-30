@@ -3231,7 +3231,10 @@ naming it as `dependency`. A lease whose work reaches more than 1024 leases
 is refused with `dependency_limit`, which names none: ended leases stay in the
 walk, because a stop of one still counts. A handoff that would pass that
 limit is refused like one that cannot be recorded, and says so. A revoke of a lease never affects the leases it
-depends on. Once a lease is stopped, every lease that received its work is
+depends on. A web fetch or search needs the turn's own lease to be in force,
+but not the work that lease received to stand: a sibling that received none of
+the stopped work keeps its `web` and `search` items, while the turn's own
+grants nothing. An outside call (`axis.outside_call`) needs both. Once a lease is stopped, every lease that received its work is
 refused from then on, and no later turn keeps it or takes it back. With
 staging, the developer discards the staging that holds that work at the
 session door, and the next message works from what was released (§3.9);

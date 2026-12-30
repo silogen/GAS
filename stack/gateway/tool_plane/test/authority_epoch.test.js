@@ -27,9 +27,11 @@ import {
   commitRunAdmit,
   commitTurnChild,
   currentAuthority,
+  outsideAuthority,
   recordLeaseDependencies,
   retireLeaseCone,
   sweepAuthority,
+  webAuthority,
 } from "../broker.js";
 import { liveLease, redeemReceipt } from "../../../broker/checks.js";
 import {
@@ -454,6 +456,37 @@ test("work received from leases an edit replaced still stands once the turn is r
 
     retireLeaseCone(sink, children.Investigation);
     assert.deepEqual([liveLease(sink, sibling).reason, liveLease(sink, sibling).dependency], ["dependency_not_active", children.Investigation]);
+  });
+});
+
+test("a turn whose own lease holds stopped work: a sibling that received none keeps its web grant, and no lease of the turn sends to an outside tool", () => {
+  withWriter((w) => {
+    const sink = w.sink();
+    const { turnLease } = turn(sink, w, { labels: [] });
+    const root = sink.leases().get(turnLease).parent_lease_id;
+    const minted = commitCatalogChildren(sink, {
+      parent_lease_id: root,
+      turn_lease_id: turnLease,
+      decisions: w.loaded.rows.filter((r) => ["Investigation", "Testing"].includes(r.label)).map(decision),
+      env: w.env,
+    });
+    const ids = Object.fromEntries(minted.filter((m) => m.mint).map((m) => [m.label, m.lease_id]));
+    const siblings = Object.values(ids);
+    assert.equal(siblings.length, 2);
+    const web = () => webAuthority(sink, { turn_id: turnLease, siblings, tools: [QA], env: w.env })?.map((g) => g.lease_id) ?? null;
+    const outside = () =>
+      outsideAuthority(sink, { turn_id: turnLease, siblings, offered: "qa__ask", tool: QA, tools: [QA], env: w.env })?.grants.map((g) => g.lease_id) ?? null;
+    assert.deepEqual(web(), [turnLease, ...siblings]);
+    assert.deepEqual(outside(), [turnLease, ...siblings]);
+
+    assert.equal(recordLeaseDependencies(sink, { lease_id: turnLease, sources: [{ lease_id: ids.Testing, commits: [] }] }).ok, true);
+    retireLeaseCone(sink, ids.Testing);
+    assert.equal(liveLease(sink, turnLease).reason, "dependency_not_active");
+    assert.deepEqual(web(), [ids.Investigation], "neither the turn's own lease nor the one stopped");
+    assert.equal(outside(), null);
+
+    retireLeaseCone(sink, turnLease);
+    assert.equal(web(), null, "the turn itself is stopped");
   });
 });
 
