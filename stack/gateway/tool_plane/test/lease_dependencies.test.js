@@ -257,6 +257,12 @@ test("a source that ended as work ends leaves its dependents; a stop, before or 
 
     mint(sink, "TE", "W");
     expect("TE", true, "ended with its turn");
+    mint(sink, "TO", "W");
+    expect("TO", true, "ended because its turn was simply over");
+    mint(sink, "TX", "W");
+    expect("TX", false, "a stop after its turn was over");
+    mint(sink, "TW", "W");
+    expect("TW", false, "another lease's turn being over ends nothing of this one normally");
     mint(sink, "AU", "W");
     expect("AU", true, "revoked because the catalog no longer grants it");
     mint(sink, "RP", "W");
@@ -285,6 +291,10 @@ test("a source that ended as work ends leaves its dependents; a stop, before or 
     expect("WS", false, "a stop after it was withdrawn");
 
     retireTurnCone(sink, "TE");
+    for (const [id, of] of [["TO", "TO"], ["TX", "TX"], ["TW", "TE"]]) {
+      sink.applyLeaseCommand({ command_id: `turn-over:${of}`, op: LEASE_OP.revoke, lease_id: id });
+    }
+    retireLeaseCone(sink, "TX");
     sink.applyLeaseCommand({ command_id: authorityRevokeId("AU"), op: LEASE_OP.revoke, lease_id: "AU" });
     mint(sink, "RP2", "W", { succeeds: "RP" });
     retireLeaseCone(sink, "RP", { end: LEASE_END.replaced });

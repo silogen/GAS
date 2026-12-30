@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import Database from "better-sqlite3";
 
@@ -283,9 +283,14 @@ test("a subagent starts from the delegating turn's files, and the files it chang
   );
 });
 
+/** The lease whose files a delegate call delivered: the one that wrote them, under the subagent's own. */
+const writerOf = (env, turn, out) =>
+  JSON.parse(readFileSync(join(env.AXIS_STATE_ROOT, turn, out.changes.delivered, "CHANGES.json"), "utf8")).from_lease_id;
+const stopLease = (sink, lease_id) => sink.applyLeaseCommand({ command_id: `retire:${lease_id}`, op: LEASE_OP.revoke, lease_id }).ok;
+
 test("the turn that receives a subagent's changes depends on its lease: the answered subagent's end leaves the turn, a stop of it afterwards refuses it", async () => {
   await withDelegation(
-    async ({ gw, post }) => {
+    async ({ gw, env, post }) => {
       await post(conversation("run the tests"));
       await gw.runTool("write app.py v1");
       const turn = gw.identity.turnLeaseId;
@@ -293,7 +298,7 @@ test("the turn that receives a subagent's changes depends on its lease: the answ
       assert.equal(out.outcome, "answered", out.text);
       assert.ok(out.changes?.delivered, "its changes were delivered");
       const leases = gw.sink.leases();
-      assert.deepEqual(leases.dependenciesOf(turn), [out.lease]);
+      assert.deepEqual(leases.dependenciesOf(turn), [out.lease, writerOf(env, turn, out)], "the subagent's lease, and the one under it that wrote the files");
       assert.equal(leases.endedNormally(out.lease), true, "a subagent that answered ended as work ends");
       assert.equal((await gw.runTool("write after.txt ok")).ran, true);
 
@@ -304,6 +309,65 @@ test("the turn that receives a subagent's changes depends on its lease: the answ
     },
     { exec: fileExec },
   );
+});
+
+test("the lease that wrote a subagent's changes stopped while it runs: nothing is delivered", async () => {
+  const at = {};
+  const exec = async (command, opts) => {
+    if (command !== "stop the writer") return fileExec(command, opts);
+    const writer = basename(opts.cwd);
+    const sub = at.sink.leases().get(writer).parent_lease_id;
+    Object.assign(at, { writer, sub });
+    return done(`stopped ${stopLease(at.sink, writer)}`);
+  };
+  await withDelegation(
+    async ({ gw, env, post, rows }) => {
+      await post(conversation("run the tests"));
+      await gw.runTool("write app.py v1");
+      at.sink = gw.sink;
+      const turn = gw.identity.turnLeaseId;
+      const out = await gw.delegate("run the tests RUN<<write app.py v2>> RUN<<stop the writer>>");
+      assert.match(JSON.parse(out.answer).runs[1].text, /stopped true/, "the subagent answered after the stop committed");
+      assert.equal(at.sub, out.lease, "the lease stopped is one under the subagent's, which is still live");
+      assert.deepEqual([out.outcome, out.changes], ["revoked", null], out.text);
+      assert.ok(out.text.includes(at.writer), `it names the lease that was stopped: ${out.text}`);
+      assert.equal(rows("axis.subagent.end")[0].subagent.outcome, "revoked");
+      const inbox = join(env.AXIS_STATE_ROOT, turn, "inbox");
+      assert.deepEqual(existsSync(inbox) ? readdirSync(inbox) : [], []);
+      assert.deepEqual(gw.sink.leases().dependenciesOf(turn), [], "it received nothing, so it depends on nothing");
+      assert.equal((await gw.runTool("write after.txt ok")).ran, true, "and carries on");
+    },
+    { exec },
+  );
+});
+
+test("the lease that wrote a subagent's changes stopped after delivery refuses the turn, one or two levels down", async () => {
+  for (const [task, levels] of [
+    ["run the tests RUN<<write deep.txt x>>", 1],
+    ["run the tests DELEGATE[[run the tests RUN<<write deep.txt x>>]] TAKE", 2],
+  ]) {
+    await withDelegation(
+      async ({ gw, env, post }) => {
+        await post(conversation("run the tests"));
+        await gw.runTool("write app.py v1");
+        const turn = gw.identity.turnLeaseId;
+        const out = await gw.delegate(task);
+        assert.equal(out.outcome, "answered", out.text);
+        const leases = gw.sink.leases();
+        let writer = writerOf(env, turn, out);
+        if (levels === 2) {
+          const box = join(env.AXIS_STATE_ROOT, writer, "inbox");
+          writer = JSON.parse(readFileSync(join(box, readdirSync(box)[0], "CHANGES.json"), "utf8")).from_lease_id;
+        }
+        assert.equal(leases.endedNormally(writer), true, "it ended with the subagent's turn");
+        assert.equal((await gw.runTool("write before.txt ok")).ran, true);
+        assert.equal(stopLease(gw.sink, writer), true);
+        const refused = await gw.runTool("write later.txt no");
+        assert.deepEqual([refused.ran, refused.event.block_reason, refused.event.dependency], [false, "dependency_not_active", writer], `level ${levels}`);
+      },
+      { exec: fileExec },
+    );
+  }
 });
 
 test("the delegating turn revoked after the subagent's last call, before it answers: none of its changes come back", async () => {

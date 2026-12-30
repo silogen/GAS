@@ -1209,8 +1209,8 @@ export class LeaseAuthority {
 
   /**
    * Whether a lease that is no longer ACTIVE ended as work ends rather than
-   * being stopped, by the revoke that ended it: with its turn (`turn-end:`
-   * while it goes on, `turn-over:` once it is over),
+   * being stopped, by the revoke that ended it: with its turn (`turn-end:`, or
+   * `turn-over:` when the turn was simply over),
    * by the writer because it no longer fit what is in force
    * (authorityRevokeId), replaced (LEASE_END.replaced, only once the log has
    * a mint that succeeds it), as a sub-agent that answered

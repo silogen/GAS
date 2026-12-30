@@ -3171,7 +3171,8 @@ A failed renew uses the existing refuse: `admission.decision=refuse`,
   first D3 renew replays instead of treating the row as a mint conflict.
 
 **How a lease ends** (the `command_id` of its `revoke`). A lease ends as work
-ends with its turn (`turn-end:<id>`), when the writer revokes it because what
+ends with its turn (`turn-end:<id>`, or `turn-over:<id>` when the turn was
+simply over), when the writer revokes it because what
 is in force no longer grants it (`revoke:authority:<id>`), when it is
 replaced (`replaced:<id>`, counted only once a mint that `succeeds` it is in
 the log: a carried child, a re-admitted turn), withdrawn because what is in
@@ -3187,7 +3188,8 @@ its own.
 **Dependencies.** When one lease receives another lease's output through a
 handoff the gateway controls (a staging bring-up, §3.9.6; a seed from another
 lease's copy or a carried child's handover, §3.9; a subagent's changes
-delivered to its turn, §3.8), it first records that it depends on that lease,
+delivered to its turn, §3.8: on its lease, and on the one under it whose files
+they are), it first records that it depends on that lease,
 as a `lease.depends` admission record in the authority log (§17), in the same
 write transaction that checks the receiving lease is live, the source is a
 lease of the same work, and the source's work still stands. Nothing is

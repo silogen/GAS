@@ -4316,6 +4316,7 @@ export function createUnifiedGateway({
     let changes = null;
     let delivered = null;
     let changedHere = [];
+    let stoppedLease = null;
     if (outcome === "answered" && before) {
       try {
         const last = readHead(stateRoot, lease);
@@ -4330,9 +4331,14 @@ export function createUnifiedGateway({
         }
         if (hasChanges(changes)) {
           // Before the turn's lease holds anything the sub-agent made: a stop
-          // of it after this refuses the turn's lease too.
-          const d = recordLeaseDependencies(sink, { lease_id: parentLease, sources: [{ lease_id: lease, commits: [] }] });
+          // of it after this refuses the turn's lease too, and so does a stop
+          // of the lease under it that the files come from (`last`), or of
+          // any that one received work from. One already stopped delivers
+          // nothing.
+          const sources = [...new Set([lease, last])].map((lease_id) => ({ lease_id, commits: [] }));
+          const d = recordLeaseDependencies(sink, { lease_id: parentLease, sources });
           if (!d.ok) {
+            stoppedLease = d.dependency ?? null;
             log(`delegate: ${session}'s changes were not delivered: ${d.reason}${d.dependency ? ` (${d.dependency})` : ""}`);
             outcome = d.reason === LEASE_CODE.store_unavailable ? "failed" : "revoked";
             changes = null;
@@ -4401,7 +4407,10 @@ export function createUnifiedGateway({
         (ran.truncated ? `\n\n[answer cut at ${delegation.answerChars} characters]` : ""),
       timed_out: () =>
         `Sub-agent ${session} did not answer within ${Math.round(timeoutMs / 1000)} s (${how}); it was stopped and its work revoked.`,
-      revoked: () => `Sub-agent ${session} was stopped: its lease was revoked (${how}).`,
+      revoked: () =>
+        stoppedLease && stoppedLease !== lease
+          ? `Sub-agent ${session} answered, but nothing it did is delivered: lease ${stoppedLease}, whose work its changes hold, was stopped (${how}).`
+          : `Sub-agent ${session} was stopped: its lease was revoked (${how}).`,
       cancelled: () => `Sub-agent ${session} was stopped: the delegate call was cancelled (${how}); its work was revoked.`,
       stopped: () => `Sub-agent ${session} was stopped: this session is ending (${how}).`,
       harness_failed: () => `Sub-agent could not be started: ${ran?.error}`,
