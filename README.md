@@ -6,24 +6,47 @@ SPDX-License-Identifier: MIT
 
 # AMD Deskside Agent Gateway
 
-A self-contained, **fully open-source** secure gateway for coding agents that
-runs entirely on **one machine** — no orchestrator, no rack control plane, no
-third-party SaaS. It governs an agent (e.g. Claude Code) on **two planes** so
-that every action it takes is sandboxed and audited:
+A self-contained, **fully open-source** gateway that runs a coding agent
+(e.g. Claude Code) on **one machine** and treats the agent as untrusted: the
+agent can only propose actions, the gateway decides and carries them out
+under a lease a person can revoke, and every step is recorded. No
+orchestrator, no rack control plane, no third-party SaaS.
+
+![Trust boundaries in GAS: the agent and its tool calls run untrusted in a session microVM; the enforcement plane on the host admits, records and performs every call; the model and the witness are external.](./stack/assets/trust-boundaries.svg)
+
+- **Untrusted:** the agent harness runs unmodified in a per-session
+  Firecracker microVM with no network interface and no host mount. Its only
+  channel out is the gateway, over vsock. Each tool call runs fresh in an
+  **AXIS** sandbox (Landlock, seccomp, network namespace) inside that microVM.
+- **Trusted:** the enforcement plane on the host. The gateway classifies the
+  turn and routes calls. The broker mints each turn's lease within a signed
+  catalog, checks every call against that lease, records it in a hash-chained
+  **SQLite ledger** and returns a one-use receipt. The sandbox helper redeems
+  that receipt before it starts the call in the microVM. The credential proxy
+  and appliers, never the agent, hold the credentials and perform the effects.
+  Changes reach your checkout only through a checked release from staging.
+- **Declared exceptions:** the model (Lemonade on this machine, or a frontier
+  API you opt into) sees the prompts, and an off-machine witness cosigns
+  ledger checkpoints signed with this machine's TPM key, so rewriting
+  checkpointed history is caught.
+
+This describes the default `--harness vm` install, except the mail and SQL
+appliers, which the installer does not set up. Assets, adversaries and
+residual risks are in [`THREAT_MODEL.md`](./THREAT_MODEL.md).
+
+The agent is governed on **two planes**:
 
 - **Tool / audit plane** — the agent's built-in tools are disabled; the *only*
-  way it can touch the machine is a single MCP `run` tool. Every call flows
-  through an **AXIS** sandbox (Landlock + seccomp + netns) → a **SQLite audit
-  event**. Nothing runs unrecorded.
+  way it can touch the machine is the gateway's own MCP tools, and every call is
+  admitted, sandboxed and recorded. Nothing runs unrecorded.
 - **Inference plane** — completions flow through a transparent **Lemonade
   proxy** that optionally consults a **semantic router** to keep cheap prompts
   on a local model and escalate hard ones to a frontier model, and emits an
   `llm.request` audit event that shares a `trace_id` with the tool calls of
   the same turn.
 
-All audit events land in a local, hash-chained **SQLite ledger**; nothing
-external is needed. The ledger can also be copied to Splunk. The event schema
-is [`stack/TELEMETRY_CONTRACT.md`](./stack/TELEMETRY_CONTRACT.md).
+The ledger can also be copied to Splunk. The event schema is
+[`stack/TELEMETRY_CONTRACT.md`](./stack/TELEMETRY_CONTRACT.md).
 
 **Supported agents:** Claude Code, and any MCP host ([gaia](https://github.com/amd/gaia) is the second example).
 
@@ -58,6 +81,14 @@ cloud Devin can send its model calls through a gateway on this machine:
 
 > **AXIS *contains* every call at execution time. SQLite records *what
 > happened*.**
+
+## Architecture
+
+![GAS architecture: the harness in the session microVM reaches the gateway only through the sandbox helper; the broker mints each turn's lease from the signed catalog, admits each call, writes it to the SQLite ledger and returns a receipt that the helper redeems before the runner starts the call under AXIS; the credential proxy and appliers perform effects; the witness cosigns ledger checkpoints.](./stack/assets/architecture.png)
+
+Each host service runs under its own account. The lettered steps happen once
+per turn, the numbered steps for each tool call. Each component is described
+in [`stack/README.md`](./stack/README.md).
 
 ## What's in it
 
