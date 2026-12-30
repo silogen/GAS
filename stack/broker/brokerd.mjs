@@ -8,7 +8,7 @@
 //   BROKER_AUDIT_DB        /var/lib/gas-broker/audit.db   the ledger; only this process writes it
 //   BROKER_GATEWAY_SOCKET  /run/gas-broker/gateway.sock   (group: the gateway's)
 //   BROKER_HELPER_SOCKET   /run/gas-broker/helper.sock    (group: the sandbox helper's)
-//   BROKER_PROXY_SOCKET    /run/gas-broker/proxy.sock     (group: the credential proxy's and the file, SQL and mail appliers')
+//   BROKER_PROXY_SOCKET    /run/gas-broker/proxy.sock     (group: the credential proxy's; under GAS_LAYOUT=user also the file, SQL and mail appliers')
 //   BROKER_APPROVER_SOCKET (unset)  e.g. /run/gas-broker/approver.sock (group: the approver's).
 //                          The approver records the turns it approves here; with
 //                          it, or in production, a turn or catalog lease needing

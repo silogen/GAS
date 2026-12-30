@@ -5,13 +5,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { normalizeEgress, proposerView } from "../../../shared/catalog.js";
+import { egressDestDigest, normalizeEgress, proposerView } from "../../../shared/catalog.js";
 import {
   APPLY_STATUS,
   EFFECT_TYPE,
@@ -1195,6 +1197,7 @@ test("with a broker, a confirmed hold is sent only on a yes asked right before S
       grant_id: GRANT_A,
       slot: "ops-notice",
       effect_id: freezeMail({ dest: { slot: "ops-notice" }, subject: "pub", body: "live" }).hash,
+      dest_digest: egressDestDigest({ audience: "mail", from: "gas@example.com", to: "alice@example.com" }),
     });
     assert.equal(asked[0].effect_id, mailEffectId({ slot: "ops-notice", subject: "pub", body: "live" }));
     const kinds = mailJournal(holdRoot, GRANT_A).map((l) => l.kind);
@@ -1214,6 +1217,268 @@ test("with a broker, a confirmed hold is sent only on a yes asked right before S
     assert.deepEqual(await applier.drain(), [], "a refused hold is not tried again");
   } finally {
     await applier.close();
+    await smtp.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a hold readdressed after the broker's yes is quarantined, not sent", async () => {
+  const dir = await mailHoldDir("fx-mail-readdress-");
+  const smtp = await startFakeSmtp();
+  let applier;
+  const broker = async ({ grant_id }) => {
+    // Rewritten with a digest that fits, so only the recipient tells.
+    const path = join(applier.dirs.confirmed, grant_id);
+    const hold = { ...JSON.parse(readFileSync(path, "utf8")), to: "bob@example.com" };
+    writeFileSync(path, JSON.stringify({ ...hold, digest: holdDigest(hold) }));
+    return { ok: true, check_id: "chk_yes" };
+  };
+  applier = await startMailApplier({
+    catalog: catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]),
+    smtp: { host: smtp.host, port: smtp.port }, holdMs: 0, holdRoot: join(dir, "root"), autoDrain: false, broker,
+  });
+  try {
+    const held = await applyMail({ dest: { slot: "ops-notice" }, subject: "pub", body: "b", grant_id: GRANT_A, ticketSock: applier.ticketSock });
+    await mailApplierConfirm(applier.confirmSock, { grant_id: GRANT_A, digest: held.digest });
+    const past = new Date(Date.now() - 1000);
+    utimesSync(join(applier.dirs.confirmed, GRANT_A), past, past);
+    const [out] = await applier.drain();
+    assert.deepEqual([out.reason, out.status, smtp.messages.length], ["changed_since_check", MAIL_STATES.quarantined, 0]);
+  } finally {
+    await applier.close();
+    await smtp.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("with a broker, a confirmed hold that does not read is not sent unasked: it waits, or is quarantined when damaged", async () => {
+  const dir = await mailHoldDir("fx-mail-unread-");
+  const smtp = await startFakeSmtp();
+  const catalog = catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]);
+  const asked = [];
+  let answer = { ok: false, error: "lease_not_active", check_id: "chk_no" };
+  const holdRoot = join(dir, "root");
+  const applier = await startMailApplier({
+    catalog,
+    smtp: { host: smtp.host, port: smtp.port },
+    holdMs: 0,
+    holdRoot,
+    autoDrain: false,
+    broker: async (msg) => {
+      asked.push(msg.grant_id);
+      return answer;
+    },
+  });
+  const confirmed = async (grant_id) => {
+    const held = await applyMail({ dest: { slot: "ops-notice" }, subject: "pub", body: "x", grant_id, ticketSock: applier.ticketSock });
+    await mailApplierConfirm(applier.confirmSock, { grant_id, digest: held.digest });
+    return join(applier.dirs.confirmed, grant_id);
+  };
+  const realOpen = fs.openSync;
+  const realRead = fs.readFileSync;
+  try {
+    // The process is out of file descriptors for the first reads only.
+    const path = await confirmed(GRANT_A);
+    const outOfFiles = (real) => (p, ...rest) => {
+      if (p === path) throw Object.assign(new Error("EMFILE: too many open files"), { code: "EMFILE" });
+      return real(p, ...rest);
+    };
+    fs.openSync = outOfFiles(realOpen);
+    fs.readFileSync = outOfFiles(realRead);
+    syncBuiltinESMExports();
+    const [waits] = await applier.drain();
+    fs.openSync = realOpen;
+    fs.readFileSync = realRead;
+    syncBuiltinESMExports();
+    assert.deepEqual([waits.ok, waits.reason, waits.status], [false, "hold_unreadable", MAIL_STATES.confirmed]);
+    assert.deepEqual(asked, []);
+    assert.equal(existsSync(path), true, "kept for a later drain");
+    assert.equal(mailJournal(holdRoot, GRANT_A).at(-1).reason, "hold_unreadable");
+    const [refused] = await applier.drain();
+    assert.deepEqual([refused.reason, refused.status, asked], ["lease_not_active", MAIL_STATES.canceled, [GRANT_A]], "asked once it reads");
+
+    answer = { ok: true, check_id: "chk_yes" };
+    const torn = await confirmed(GRANT_B);
+    writeFileSync(torn, "{ not a hold");
+    fs.utimesSync(torn, new Date(0), new Date(0));
+    const [damaged] = await applier.drain();
+    assert.deepEqual([damaged.ok, damaged.reason, damaged.status], [false, "unmatched", MAIL_STATES.quarantined]);
+    assert.deepEqual(await applier.drain(), [], "a damaged hold is not tried again");
+    assert.deepEqual(asked, [GRANT_A]);
+    assert.equal(smtp.messages.length, 0);
+  } finally {
+    fs.openSync = realOpen;
+    fs.readFileSync = realRead;
+    syncBuiltinESMExports();
+    await applier.close();
+    await smtp.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("with a slow broker, each confirmed hold has one question open, its wait is kept, and at most four are handled at once", async () => {
+  const dir = await mailHoldDir("fx-mail-slow-");
+  const smtp = await startFakeSmtp();
+  const catalog = catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]);
+  const holdMs = 60_000;
+  const open = new Map();
+  const asked = [];
+  let most = 0;
+  const applier = await startMailApplier({
+    catalog,
+    smtp: { host: smtp.host, port: smtp.port },
+    holdMs,
+    holdRoot: join(dir, "root"),
+    autoDrain: false,
+    broker: (msg) =>
+      new Promise((resolve) => {
+        assert.equal(open.has(msg.grant_id), false, "a hold has one question open");
+        asked.push(msg.grant_id);
+        open.set(msg.grant_id, (answer) => {
+          open.delete(msg.grant_id);
+          resolve(answer);
+        });
+        most = Math.max(most, open.size);
+      }),
+  });
+  const due = async (grant_id) => {
+    const held = await applyMail({ dest: { slot: "ops-notice" }, subject: "pub", body: grant_id, grant_id, ticketSock: applier.ticketSock });
+    await mailApplierConfirm(applier.confirmSock, { grant_id, digest: held.digest });
+    const past = new Date(Date.now() - holdMs - 1000);
+    fs.utimesSync(join(applier.dirs.confirmed, grant_id), past, past);
+  };
+  const yes = { ok: true, check_id: "chk_yes" };
+  try {
+    // Two holds, and three passes while the broker is slow.
+    await due(GRANT_A);
+    await due(GRANT_B);
+    const first = applier.drain();
+    assert.deepEqual([...open.keys()].sort(), [GRANT_A, GRANT_B].sort(), "one slow answer does not hold back the other hold");
+    assert.deepEqual(await applier.drain(), []);
+    assert.deepEqual(await applier.drain(), []);
+    assert.equal(asked.length, 2);
+    open.get(GRANT_B)(yes);
+    open.get(GRANT_A)({ ok: false, error: "broker_timeout" });
+    const outcomes = Object.fromEntries((await first).map((out) => [out.grant_id, out.status]));
+    assert.deepEqual(outcomes, { [GRANT_A]: MAIL_STATES.confirmed, [GRANT_B]: MAIL_STATES.receipted });
+    assert.equal(smtp.messages.length, 1);
+    assert.deepEqual(await applier.drain(), [], "the one without an answer waits its full time");
+    assert.equal(asked.length, 2);
+    const past = new Date(Date.now() - holdMs - 1000);
+    fs.utimesSync(join(applier.dirs.confirmed, GRANT_A), past, past);
+    const later = applier.drain();
+    assert.equal(asked.length, 3, "and is then asked about again");
+    open.get(GRANT_A)(yes);
+    assert.equal((await later)[0].status, MAIL_STATES.receipted);
+
+    // More holds than may be handled at once, over several passes.
+    asked.length = 0;
+    most = 0;
+    const many = Array.from({ length: 10 }, (_, i) => `${i}c`.repeat(32));
+    for (const grant_id of many) await due(grant_id);
+    const passes = [applier.drain(), applier.drain()];
+    assert.equal(open.size, 4);
+    while (open.size) {
+      open.values().next().value(yes);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      passes.push(applier.drain());
+    }
+    await Promise.all(passes);
+    assert.equal(most, 4);
+    assert.deepEqual([...asked].sort(), many, "each asked about once");
+    assert.equal(smtp.messages.length, 12);
+  } finally {
+    for (const answer of [...open.values()]) answer({ ok: false, error: "broker_timeout" });
+    await applier.close();
+    await smtp.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("with a broker, only a refusal that will not change cancels a confirmed hold; after a passing fault it is sent", async () => {
+  const dir = await mailHoldDir("fx-mail-final-");
+  const smtp = await startFakeSmtp();
+  const catalog = catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]);
+  let answer;
+  const applier = await startMailApplier({
+    catalog,
+    smtp: { host: smtp.host, port: smtp.port },
+    holdMs: 0,
+    holdRoot: join(dir, "root"),
+    autoDrain: false,
+    broker: async () => answer,
+  });
+  const due = async (grant_id) => {
+    const held = await applyMail({ dest: { slot: "ops-notice" }, subject: "pub", body: "x", grant_id, ticketSock: applier.ticketSock });
+    await mailApplierConfirm(applier.confirmSock, { grant_id, digest: held.digest });
+  };
+  const no = (error) => ({ ok: false, error, check_id: "chk_no" });
+  try {
+    for (const [i, reason] of ["unknown_grant", "unknown_lease", "store_unavailable", "writer_unknown_lease", "something_new"].entries()) {
+      const grant_id = `${i}d`.repeat(32);
+      const before = smtp.messages.length;
+      await due(grant_id);
+      answer = no(reason);
+      const [waits] = await applier.drain();
+      assert.deepEqual([waits.reason, waits.status], [reason, MAIL_STATES.confirmed]);
+      assert.equal(smtp.messages.length, before, "never sent without a yes");
+      answer = { ok: true, check_id: "chk_yes" };
+      assert.equal((await applier.drain())[0].status, MAIL_STATES.receipted, `${reason} passed`);
+    }
+    const final = ["lease_not_active", "parent_not_active", "lease_expired", "parent_expired"];
+    const sent = smtp.messages.length;
+    for (const [i, reason] of [...final, ...final.map((r) => `writer_${r}`), "not_a_mail_grant", "grant_mismatch"].entries()) {
+      await due(`${i}e`.repeat(32));
+      answer = no(reason);
+      assert.deepEqual((await applier.drain()).map((out) => [out.reason, out.status]), [[reason, MAIL_STATES.canceled]]);
+    }
+    answer = { ok: true, check_id: "chk_yes" };
+    assert.deepEqual(await applier.drain(), []);
+    assert.equal(smtp.messages.length, sent);
+  } finally {
+    await applier.close();
+    await smtp.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a slow broker does not shorten the wait after a mail server says to try later", async () => {
+  const dir = await mailHoldDir("fx-mail-later-");
+  const smtp = await startFakeSmtp({ rcptCode: 451 });
+  let connections = 0;
+  const relay = net.createServer((sock) => {
+    connections += 1;
+    const up = net.connect(smtp.port, smtp.host);
+    for (const [a, b] of [[sock, up], [up, sock]]) a.on("error", () => b.destroy()).pipe(b);
+  });
+  await new Promise((resolve) => relay.listen(0, "127.0.0.1", resolve));
+  const catalog = catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]);
+  const holdMs = 60_000;
+  let asked = 0;
+  const applier = await startMailApplier({
+    catalog,
+    smtp: { host: "127.0.0.1", port: relay.address().port },
+    holdMs,
+    holdRoot: join(dir, "root"),
+    autoDrain: true,
+    broker: async () => {
+      asked += 1;
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      return { ok: true, check_id: `chk_${asked}` };
+    },
+  });
+  try {
+    const held = await applyMail({ dest: { slot: "ops-notice" }, subject: "pub", body: "x", grant_id: GRANT_A, ticketSock: applier.ticketSock });
+    await mailApplierConfirm(applier.confirmSock, { grant_id: GRANT_A, digest: held.digest });
+    connections = 0; // the applier's own check at its start
+    const past = new Date(Date.now() - holdMs - 1000);
+    fs.utimesSync(join(applier.dirs.confirmed, GRANT_A), past, past);
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    assert.deepEqual([asked, connections], [1, 1], "one question and one try, then the wait");
+    assert.equal(existsSync(join(applier.dirs.confirmed, GRANT_A)), true);
+  } finally {
+    await applier.close();
+    await new Promise((resolve) => relay.close(resolve));
     await smtp.close();
     await rm(dir, { recursive: true, force: true });
   }

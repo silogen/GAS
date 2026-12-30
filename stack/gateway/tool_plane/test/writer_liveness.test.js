@@ -348,6 +348,15 @@ test("only ordinary retirement of the turn itself can preserve staging; a stop w
     sink.applyLeaseCommand({ command_id: "operator-stop", op: LEASE_OP.revoke, lease_id: "T3" });
     retireTurnCone(sink, "T3");
     assert.equal(leases.endedWithTurn("T3"), false, "successful no-op retirement is not evidence of the transition");
+    mint(sink, "T4", "R");
+    mint(sink, "C4", "T4");
+    retireTurnCone(sink, "T4", [], { over: true });
+    assert.deepEqual([leases.endedWithTurn("T4"), leases.endedWithTurn("T4", { over: true })], [true, true]);
+    assert.equal(leases.endedWithTurn("C4", { over: true }), false, "not descendants");
+    mint(sink, "T5", "R");
+    retireTurnCone(sink, "T5");
+    retireTurnCone(sink, "T5", [], { over: true });
+    assert.deepEqual([leases.endedWithTurn("T5"), leases.endedWithTurn("T5", { over: true })], [true, false], "one narrowed first is not over later");
   });
 });
 

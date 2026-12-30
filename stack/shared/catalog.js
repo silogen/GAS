@@ -5,6 +5,7 @@
 // Authored catalog. Governance fields stay here. The proposer sees
 // label names and descriptions only.
 
+import { createHash } from "node:crypto";
 import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -740,6 +741,35 @@ export function slotOnLease(egress, audience, slot) {
   if (!aud || !SLOT_NAME.test(want)) return false;
   try {
     return normalizeEgress(egress).some((item) => item.audience === aud && item.slot === want);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What an sql or mail slot stands for: the database, statement and parameters,
+ * or the sender and recipient. An applier computes it from what it is about to
+ * run or send, the broker from the lease; a slot is only a name, and the two
+ * read their own catalogs.
+ */
+export function egressDestDigest(item) {
+  let dest = null;
+  if (item?.audience === "sql") {
+    const params = item.params.map((p) => [p.name, p.source, p.type]);
+    dest = ["sql", item.dest_root, item.db, item.statement, params];
+  } else if (item?.audience === "mail") {
+    dest = ["mail", item.from, item.to];
+  }
+  if (!dest) throw new Error(`no destination digest for egress ${item?.audience || "?"}`);
+  return `sha256:${createHash("sha256").update(JSON.stringify(dest)).digest("hex")}`;
+}
+
+/** Whether the lease's item for this slot has exactly this destination. */
+export function destOnLease(egress, audience, slot, digest) {
+  try {
+    return normalizeEgress(egress).some(
+      (item) => item.audience === audience && item.slot === slot && egressDestDigest(item) === digest,
+    );
   } catch {
     return false;
   }

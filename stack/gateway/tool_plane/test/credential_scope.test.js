@@ -181,12 +181,15 @@ test("with a broker, every send upstream is asked again; a revoke after the tick
   };
   const upstream = [];
   let firstAnswer = 200;
+  const logged = [];
   const proxy = await startCredentialProxy({
     secret: "ghs_installation",
+    log: (line) => logged.push(line),
     broker,
     minter: { mint: async () => ({ ok: true, token: "ghs_reminted" }) },
     requestUpstream: async (spec) => {
       upstream.push(spec);
+      assert.match(logged.at(-1), / sending$/, "recorded before it is sent");
       const status = upstream.length === 1 ? firstAnswer : 200;
       return { status, headers: {}, body: Buffer.from("ok") };
     },
@@ -211,6 +214,7 @@ test("with a broker, every send upstream is asked again; a revoke after the tick
     const refusedFetch = await hop(proxy, fetch.ticket, { path: "/amd/foo.git/info/refs?service=git-upload-pack" });
     assert.equal(refusedFetch.status, 403);
     assert.equal(upstream.length, 0);
+    assert.deepEqual(logged, [], "nothing was sent, so no send is recorded");
     assert.deepEqual(asked.at(-2), { op: "ticket.check", stage: "effect", purpose: "push", command_id: PUSH.command_id, campaign_id: null });
     assert.deepEqual(asked.at(-1), { op: "ticket.check", stage: "effect", purpose: "fetch", command_id: FETCH.command_id, campaign_id: "C1" });
 
@@ -222,6 +226,12 @@ test("with a broker, every send upstream is asked again; a revoke after the tick
     assert.equal(sent.status, 200);
     assert.equal(upstream.length, 2);
     assert.equal(asked.length - before, 2, "one check per send, the retry included");
+    const line = (n) => `credential proxy: check_id=chk_${n} push ${PUSH.command_id} POST git-receive-pack amd/foo`;
+    assert.deepEqual(
+      logged,
+      [`${line(before + 1)} sending`, `${line(before + 1)} -> 401`, `${line(before + 2)} sending`, `${line(before + 2)} -> 200`],
+      "each send names the broker's own decision, and no token",
+    );
   } finally {
     await proxy.close();
   }

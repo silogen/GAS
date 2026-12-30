@@ -1091,10 +1091,10 @@ export function createUnifiedGateway({
   }
 
   // Revoking a lease also ends whatever its commands still run (lease_cgroups.js).
-  function retire(leaseId, { turnEnd = false } = {}) {
+  function retire(leaseId, { turnEnd = false, over = false } = {}) {
     // Ordinary replacement/close ends all commands too, but, unlike an
     // explicit stop, can leave already-staged versions for a later turn.
-    const revoked = turnEnd ? retireTurnCone(sink, leaseId).revoked : retireLeaseCone(sink, leaseId);
+    const revoked = turnEnd ? retireTurnCone(sink, leaseId, [], { over }).revoked : retireLeaseCone(sink, leaseId);
     for (const id of revoked) {
       hostCalls.end(id);
       void leaseCgroups?.release(id);
@@ -1121,11 +1121,12 @@ export function createUnifiedGateway({
   // (retireTurnCone): the push, in a later turn, is granted only while its
   // writer and the writer's ancestors are ACTIVE (walkForPublish). The kept
   // leases' commands still end with the turn, and no call can claim one after it.
-  function retireTurnLease(leaseId, siblings = siblingsOf(identity.catalogAdmit)) {
+  // `over`: the turn itself is over (retireTurnCone).
+  function retireTurnLease(leaseId, siblings = siblingsOf(identity.catalogAdmit), { over = false } = {}) {
     const revoked = [];
     const kept = [];
     for (const id of [leaseId, ...siblings.map((s) => s.lease_id)].filter(Boolean)) {
-      const r = retireTurnCone(sink, id, [...exported]);
+      const r = retireTurnCone(sink, id, [...exported], { over });
       revoked.push(...r.revoked);
       kept.push(...r.kept);
       if (r.kept.length) keptTurns.add(id);
@@ -1155,7 +1156,7 @@ export function createUnifiedGateway({
     const leaseId = identity.turnLeaseId;
     endedHere.add(leaseId);
     const { aside: setAsideIds, retire: ending } = setAsideRows(lastMintedTurn, siblingsOf(identity.catalogAdmit));
-    const { revoked, kept } = retireTurnLease(leaseId, ending);
+    const { revoked, kept } = retireTurnLease(leaseId, ending, { over: true });
     seeder.retired(leaseId);
     emitDurable({
       sqliteSink: sink,
@@ -1234,7 +1235,7 @@ export function createUnifiedGateway({
     if (!a || a.entry.lease_id !== leaseId) return;
     asideRows.delete(label);
     clearTimeout(a.timer);
-    retireTurnLease(leaseId, []);
+    retireTurnLease(leaseId, [], { over: true });
     log(`turn ${a.turn}: set-aside sibling ${leaseId} (${label}) ended`);
   }
 
@@ -1288,7 +1289,7 @@ export function createUnifiedGateway({
       // turn asks for with the same grant, and the others are set aside.
       const prev = lastMintedTurn;
       const { retire: ending } = setAsideRows(prev, siblingsOf(identity.catalogAdmit));
-      const { revoked } = retireTurnLease(null, ending);
+      const { revoked } = retireTurnLease(null, ending, { over: true });
       lastMintedTurn = turn;
       turnTrace = infProxy.traceState.ensure();
       const cls = turnState.get(identity.session, turn);
@@ -1491,7 +1492,7 @@ export function createUnifiedGateway({
     aside = null;
     clearTimeout(a.timer);
     endedHere.add(a.lease_id);
-    const { revoked, kept } = retireTurnLease(a.lease_id, siblingsOf(a.catalogAdmit));
+    const { revoked, kept } = retireTurnLease(a.lease_id, siblingsOf(a.catalogAdmit), { over: true });
     seeder.retired(a.lease_id);
     const view = identity.forCall();
     Object.assign(view.lineage, a.lineage);
@@ -4960,19 +4961,19 @@ export function createUnifiedGateway({
     // What retireTurnLease kept ACTIVE for an export ends with the session,
     // as do the current turn's siblings, a set-aside grant with its siblings,
     // and every set-aside sibling. The work root stays, to resume.
-    for (const s of siblingsOf(identity.catalogAdmit)) retire(s.lease_id, { turnEnd: true });
+    for (const s of siblingsOf(identity.catalogAdmit)) retire(s.lease_id, { turnEnd: true, over: true });
     if (aside) {
       clearTimeout(aside.timer);
-      retire(aside.lease_id, { turnEnd: true });
-      for (const s of siblingsOf(aside.catalogAdmit)) retire(s.lease_id, { turnEnd: true });
+      retire(aside.lease_id, { turnEnd: true, over: true });
+      for (const s of siblingsOf(aside.catalogAdmit)) retire(s.lease_id, { turnEnd: true, over: true });
       aside = null;
     }
     for (const a of asideRows.values()) {
       clearTimeout(a.timer);
-      retire(a.entry.lease_id, { turnEnd: true });
+      retire(a.entry.lease_id, { turnEnd: true, over: true });
     }
     asideRows.clear();
-    for (const leaseId of keptTurns) retire(leaseId, { turnEnd: true });
+    for (const leaseId of keptTurns) retire(leaseId, { turnEnd: true, over: true });
     keptTurns.clear();
     exported.clear();
     try {

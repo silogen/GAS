@@ -365,7 +365,8 @@ function hopRefuse(reason) {
 
 /** Ticketed 401 remints once, then refuse. Anonymous 401 does not remint.
  *  `beforeSend`, when given, is asked before every send upstream; a no
- *  refuses the hop and nothing is sent. */
+ *  refuses the hop and nothing is sent. `onSend` is called with its answer
+ *  right before the send, and what it returns with the status after it. */
 export async function hopWithRemint({
   vault,
   handle,
@@ -376,6 +377,7 @@ export async function hopWithRemint({
   authorizationHeader,
   streamTo,
   beforeSend = null,
+  onSend = null,
 } = {}) {
   let authorization = swapAuthHeader(authorizationHeader, vault);
   if (authorizationHeader && !authorization) {
@@ -384,12 +386,15 @@ export async function hopWithRemint({
   const upstream = requestUpstream || gitHttpsUpstream;
   let reminted = false;
   for (;;) {
+    let answered = null;
+    const headers = hopSafeHeaders(spec.headers, { host: spec.hostname, authorization });
     if (beforeSend) {
       const asked = await beforeSend();
       if (!asked?.ok) return hopRefuse(asked?.reason);
+      answered = onSend?.(asked) ?? null;
     }
-    const headers = hopSafeHeaders(spec.headers, { host: spec.hostname, authorization });
     const out = await upstream({ ...spec, headers, body, method: spec.method, streamTo });
+    answered?.(out?.status || 0);
     if (out?.streamed) return out;
     const status = out?.status || 0;
     if (status !== 401 || reminted || !minter || !authorization) return out;
@@ -498,7 +503,24 @@ const SAFE_NWO = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
  * and contents:read, nothing else. Without a broker nothing vouches for the approval, so it
  * is refused. Answers {ok, number, html_url} or {ok: false, reason}.
  */
-async function handlePullRequest(req, res, minter, broker) {
+/** One value of a log line: the broker's and the request's text cannot start another line or field. */
+function logField(value) {
+  return String(value ?? "-").replace(/[^\x21-\x7e]/g, "?").slice(0, 200) || "-";
+}
+
+/**
+ * The proxy's record of an effect the broker allowed: a line right before the
+ * send, and the returned function's line with what the git host answered. Both
+ * name the broker's `check_id`, so a send can be matched to its
+ * axis.ticket.checked row; a send cut off midway has only the first.
+ */
+function logSend(log, { check_id, what }) {
+  const line = `credential proxy: check_id=${logField(check_id)} ${what.map(logField).join(" ")}`;
+  log(`${line} sending`);
+  return (status) => log(`${line} -> ${status || "no answer"}`);
+}
+
+async function handlePullRequest(req, res, minter, broker, log) {
   if (req.method !== "POST") return sendJson(res, 405, { ok: false, reason: "method" });
   if (!broker) return sendJson(res, 403, { ok: false, reason: "pull_request_needs_broker" });
   if (typeof minter?.withToken !== "function") return sendJson(res, 404, { ok: false, reason: "not_found" });
@@ -546,11 +568,13 @@ async function handlePullRequest(req, res, minter, broker) {
     if (at !== scope.head_sha) {
       return { refused: "head_moved", detail: at ? `${scope.head} is at ${at.slice(0, 12)}` : `GitHub has no branch ${scope.head} (${ref?.status ?? 0})` };
     }
+    const answered = logSend(log, { check_id: checked.check_id, what: ["pull_request", ask.approval_id, "POST", scope.repo] });
     const created = await call({
       method: "POST",
       path: `/repos/${scope.repo}/pulls`,
       body: { title: pr.title, body: pr.body, head: scope.head, base: scope.base },
     });
+    answered(created?.status);
     const number = created?.json?.number;
     if (created?.status === 201 && Number.isInteger(number) && created.json?.head?.sha !== scope.head_sha) {
       const closed = await call({ method: "PATCH", path: `/repos/${scope.repo}/pulls/${number}`, body: { state: "closed" } });
@@ -739,6 +763,10 @@ async function scopedHop(req, res, vault, hop, spec, scope) {
     authorizationHeader: req.headers.authorization,
     streamTo: hop.requestUpstream ? null : res,
     beforeSend: hop.broker ? () => askBrokerAtHop(hop.broker, scope) : null,
+    onSend: ({ check_id }) => {
+      const { service, repo } = gitEndpoint(req.method, spec.path) ?? {};
+      return logSend(hop.log, { check_id, what: [scope.purpose, scope.command_id, req.method, service, repo] });
+    },
   });
   if (out?.streamed) return;
   writeHop(res, out);
@@ -851,7 +879,7 @@ function closeSocket(held) {
   });
 }
 
-function listenTicket(vault, { minter, broker = null, path: fixedPath = null, gid = null, person = null, desk = null } = {}) {
+function listenTicket(vault, { minter, log, broker = null, path: fixedPath = null, gid = null, person = null, desk = null } = {}) {
   const path = fixedPath || ticketSockPath();
   const server = http.createServer((req, res) => {
     const url = String(req.url || "");
@@ -887,7 +915,7 @@ function listenTicket(vault, { minter, broker = null, path: fixedPath = null, gi
       return;
     }
     if (url === PULL_REQUEST_PATH) {
-      handlePullRequest(req, res, minter, broker).catch(() => {
+      handlePullRequest(req, res, minter, broker, log).catch(() => {
         if (!res.headersSent) sendJson(res, 500, { ok: false, reason: "proxy_failed" });
       });
       return;
@@ -993,6 +1021,7 @@ export async function startCredentialProxy({
   ticketSockPath: fixedTicketSock = null,
   ticketSockGid = null,
   person = null,
+  log = (m) => console.error(m),
 } = {}) {
   const vault = new CredentialVault({ ttlMs });
   const gitHop = secret !== null || !person;
@@ -1000,7 +1029,7 @@ export async function startCredentialProxy({
     const put = vault.put(handle, secret);
     if (!put.ok) throw new Error(put.reason || "invalid_handle");
   }
-  const gitServer = gitHop ? gitHopServer(vault, { minter, handle, requestUpstream, broker, pipeUpstreamFn }) : null;
+  const gitServer = gitHop ? gitHopServer(vault, { minter, handle, requestUpstream, broker, pipeUpstreamFn, log }) : null;
   if (gitServer) {
     await new Promise((resolve, reject) => {
       gitServer.once("error", reject);
@@ -1015,7 +1044,7 @@ export async function startCredentialProxy({
   };
   try {
     held.push(
-      await listenTicket(vault, { minter, broker, path: fixedTicketSock, gid: ticketSockGid, person: person?.signin ?? null, desk: person?.desk ?? null }),
+      await listenTicket(vault, { minter, log, broker, path: fixedTicketSock, gid: ticketSockGid, person: person?.signin ?? null, desk: person?.desk ?? null }),
     );
     if (person) {
       const server = signinServer(person.signin, person);
@@ -1039,10 +1068,10 @@ function signinSockPath() {
   return join(tmpdir(), `gas-signin-${randomBytes(8).toString("hex")}.sock`);
 }
 
-function gitHopServer(vault, { minter, handle, requestUpstream, broker, pipeUpstreamFn }) {
+function gitHopServer(vault, { minter, handle, requestUpstream, broker, pipeUpstreamFn, log }) {
   // With a broker every ticket carries a scope, the hop requires one, and
   // the broker is asked again before each send.
-  const hop = { minter, handle, requestUpstream, broker, requireScope: Boolean(broker) };
+  const hop = { minter, handle, requestUpstream, broker, log, requireScope: Boolean(broker) };
   return http.createServer((req, res) => {
     if (req.method === "CONNECT") {
       res.writeHead(405);

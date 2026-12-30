@@ -141,9 +141,10 @@ test("a turn that asks for the same authority keeps the lease, and says so in th
 });
 
 test("a turn that asks for less ends the turn and mints a narrower lease", async () => {
-  await withGateway({}, async ({ turn, rows, state }) => {
+  await withGateway({}, async ({ gw, turn, rows, state }) => {
     const first = await turn(TEST);
     const second = await turn(INVESTIGATE);
+    assert.equal(gw.sink.leases().endedWithTurn(first, { over: true }), true, "the turn is over: a confirmed mail outlives it");
     const [a, b] = classified(rows);
     assert.notDeepEqual(a, b, "the prompts classify differently");
     assert.notEqual(second, first);

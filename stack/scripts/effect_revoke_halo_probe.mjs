@@ -294,9 +294,11 @@ async function main() {
     await git(work, ["-c", "user.name=probe", "-c", "user.email=probe@example.com", "commit", "-q", "-m", "probe"]);
     const sha = (await git(work, ["rev-parse", "HEAD"])).out;
     const seen = [];
+    const proxyLog = [];
     const proxy = await startCredentialProxy({
       secret: "ghs_probe_placeholder",
       broker,
+      log: (line) => proxyLog.push(line),
       requestUpstream: httpBackend(projectRoot, seen),
       // Git's first request carries no ticket; the git host asks for one.
       pipeUpstream: (req, res) => {
@@ -484,6 +486,18 @@ async function main() {
     }
     for (const [key, t] of Object.entries(tally)) {
       console.log(`  ${key.padEnd(14)} landed ${t.landed}/${t.n}  refusal recorded after the revoke ${t.refused_in_ledger}/${t.n}`);
+    }
+    if (EXPECT === "refused") {
+      // The auditor's match: each send in the proxy's log, by its check_id.
+      const sends = proxyLog.map((l) => /check_id=(\S+) (\S+) (\S+) .* sending$/.exec(l)).filter(Boolean);
+      const yes = rows.filter((r) => r.kind === "ticket" && r.stage === "effect" && r.ok === true);
+      const known = sends.filter(([, id, purpose, command]) => yes.some((r) => r.check_id === id && r.purpose === purpose && r.command_id === command));
+      check(
+        sends.length > 0 && sends.length === seen.length && known.length === sends.length && yes.length === sends.length,
+        "each send to the git host is in the proxy's log under the broker's own yes, and each yes has its send",
+        JSON.stringify({ sends: sends.length, upstream: seen.length, matched: known.length, yes: yes.length }),
+      );
+      writeFileSync(join(dir, "proxy.log"), `${proxyLog.join("\n")}\n`);
     }
     for (const c of cases) {
       if (!c.target) {

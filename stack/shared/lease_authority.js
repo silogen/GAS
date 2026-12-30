@@ -1168,18 +1168,23 @@ export class LeaseAuthority {
 
   /** Evidence for recovering staged versions, never for admitting a call.
    *  A successful revoke can be a no-op: check the actual transition, and
-   *  let any separate stop (including one after the turn ended) veto it. */
-  endedWithTurn(lease_id) {
+   *  let any separate stop (including one after the turn ended) veto it.
+   *  `over`: only when the turn itself was over, not when its lease was
+   *  replaced or narrowed (for taint) while the turn went on. */
+  endedWithTurn(lease_id, { over = false } = {}) {
     const row = this.getVerified(lease_id);
     if (!row || ![LEASE_STATE.DRAINING, LEASE_STATE.REVOKED].includes(row.state)) return false;
     const end = this.#db.prepare(
       "SELECT time, payload FROM authority_log WHERE lease_id = ? AND type = ? AND state = ? ORDER BY seq DESC LIMIT 1",
     ).get(lease_id, L4_TYPE.revoke, LEASE_STATE.DRAINING);
-    const command = `turn-end:${lease_id}`;
-    if (!end || (row.expiry != null && row.expiry <= end.time) || JSON.parse(end.payload).command_id !== command) return false;
+    const ended = `turn-end:${lease_id}`;
+    const turnOver = `turn-over:${lease_id}`;
+    if (!end || (row.expiry != null && row.expiry <= end.time)) return false;
+    const command = JSON.parse(end.payload).command_id;
+    if (command !== turnOver && (over || command !== ended)) return false;
     return !this.#db.prepare(
-      "SELECT 1 FROM lease_commands WHERE lease_id = ? AND op = 'revoke' AND ok = 1 AND command_id <> ? LIMIT 1",
-    ).get(lease_id, command);
+      "SELECT 1 FROM lease_commands WHERE lease_id = ? AND op = 'revoke' AND ok = 1 AND command_id NOT IN (?, ?) LIMIT 1",
+    ).get(lease_id, ended, turnOver);
   }
 
   apply(cmd) {

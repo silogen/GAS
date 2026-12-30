@@ -8,15 +8,18 @@
 
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
+import { checkMailGrant, checkSqlGrant, checkTicket } from "./checks.js";
 import { brokerChecker } from "./client.js";
 import { requestOnce } from "./protocol.js";
 import { startBroker } from "./server.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
+import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
 import {
   commitLineageStart,
   commitPublishExport,
@@ -26,17 +29,22 @@ import {
   consumePublishGrant,
   freezePublishExport,
   retireLeaseCone,
+  retireTurnCone,
 } from "../gateway/tool_plane/broker.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
-import { mailEffectId } from "../shared/mail_applier.js";
-import { sqlEffectId } from "../shared/sql_applier.js";
+import { egressDestDigest } from "../shared/catalog.js";
+import { applyMail } from "../shared/effect_mail.js";
+import { applySql } from "../shared/effect_sql.js";
+import { MAIL_STATES, mailApplierConfirm, mailEffectId, startFakeSmtp, startMailApplier } from "../shared/mail_applier.js";
+import { provisionSqlDest, sqlEffectId, startSqlApplier } from "../shared/sql_applier.js";
 
 const SQL_SLOT = "approve-order";
 const MAIL_SLOT = "ops-notice";
 const SQL = {
   audience: "sql",
   slot: SQL_SLOT,
-  dest_root: "/tmp/gas-sql",
+  dest_root: mkdtempSync(join(tmpdir(), "gas-effect-sql-")),
+  db: "effects.sqlite",
   statement: "UPDATE gas_effect SET body = ?, last_lease_id = ?, version = version + 1 WHERE resource = ? AND version = ?",
   params: [
     { name: "body", source: "caller", type: "text" },
@@ -50,7 +58,10 @@ const MAIL = { audience: "mail", slot: MAIL_SLOT, from: "gas@example.com", to: "
 const GITHUB = [{ audience: "github", scopes: ["repo.push"] }];
 
 const CATALOG_DIR = mkdtempSync(join(tmpdir(), "gas-effect-check-"));
-after(() => rmSync(CATALOG_DIR, { recursive: true, force: true }));
+after(() => {
+  rmSync(CATALOG_DIR, { recursive: true, force: true });
+  rmSync(SQL.dest_root, { recursive: true, force: true });
+});
 const CATALOG = join(CATALOG_DIR, "catalog.json");
 const role = (role_id, label, envelope, approval, egress) =>
   ({ role_id, label, description: label, envelope, project: "local", approval, egress });
@@ -141,7 +152,7 @@ function sqlGrant(sink, session) {
     effect_id,
   });
   assert.equal(minted.ok, true, minted.reason);
-  return { ...s, grant: minted.grant, ask: { grant_id: minted.grant.grant_id, slot: SQL_SLOT, resource, from, effect_id } };
+  return { ...s, grant: minted.grant, ask: { grant_id: minted.grant.grant_id, slot: SQL_SLOT, resource, from, effect_id, dest_digest: egressDestDigest(SQL) } };
 }
 
 function mailGrant(sink, session) {
@@ -160,7 +171,7 @@ function mailGrant(sink, session) {
     effect_id,
   });
   assert.equal(minted.ok, true, minted.reason);
-  return { ...s, grant: minted.grant, ask: { grant_id: minted.grant.grant_id, slot: MAIL_SLOT, effect_id } };
+  return { ...s, grant: minted.grant, ask: { grant_id: minted.grant.grant_id, slot: MAIL_SLOT, effect_id, dest_digest: egressDestDigest(MAIL) } };
 }
 
 test("the SQL hop's apply needs a matching, unspent sql grant whose leases are live now", async (t) => {
@@ -189,6 +200,120 @@ test("the SQL hop's apply needs a matching, unspent sql grant whose leases are l
     ["effect", false, "lease_not_active", g.ask.grant_id, g.publisher.lease_id, g.writer.lease_id, no.check_id],
   );
   assert.equal(rows[0].check_id, yes.check_id);
+});
+
+test("the check refuses a destination that is not the publish lease's, and one the applier did not name", async (t) => {
+  const b = await brokerHere(t);
+  const cases = [
+    ["sql.check", sqlGrant(b.sink, "s-sql-dest"), SQL, {
+      dest_root: "/tmp/gas-other",
+      db: "other.sqlite",
+      statement: SQL.statement.replace("body = ?", "body = upper(?)"),
+      params: [SQL.params[0], SQL.params[1], SQL.params[3], SQL.params[2]],
+    }],
+    ["mail.check", mailGrant(b.sink, "s-mail-dest"), MAIL, { from: "other@example.com", to: "bob@example.com" }],
+  ];
+  for (const [op, g, item, changes] of cases) {
+    const check = (over) => b.proxy({ op, ...g.ask, ...over });
+    assert.equal((await check({})).ok, true);
+    for (const [field, value] of Object.entries(changes)) {
+      const no = await check({ dest_digest: egressDestDigest({ ...item, [field]: value }) });
+      assert.equal(no.error, "dest_mismatch", `${op} ${field}`);
+      assert.match(no.check_id, /^chk_/);
+    }
+    for (const dest_digest of [undefined, null, "", 7]) assert.equal((await check({ dest_digest })).error, "dest_missing");
+    const row = b.checked().at(-1);
+    assert.deepEqual([row.ok, row.reason, row.lease_id], [false, "dest_missing", g.publisher.lease_id]);
+    retireLeaseCone(b.sink, g.publisher.lease_id);
+    assert.equal((await check({ dest_digest: "sha256:0" })).error, "lease_not_active", "a stopped lease is the reason given first");
+  }
+});
+
+/** An sql and a mail applier on their own catalog, each asking `socketPath`. */
+async function appliersHere(t, { socketPath, sql, mail }) {
+  const dir = mkdtempSync(join(tmpdir(), "gas-effect-appliers-"));
+  const catalog = { source: "t", rows: [
+    role(0, "ShipSql", ENVELOPE.WriteCapable, "require_approval", [sql]),
+    role(1, "ShipMail", ENVELOPE.WriteCapable, "require_approval", [mail]),
+  ] };
+  const broker = brokerChecker({ socketPath });
+  const smtp = await startFakeSmtp();
+  const sqlApplier = await startSqlApplier({ catalog, broker });
+  const mailApplier = await startMailApplier({
+    catalog, broker, smtp: { host: smtp.host, port: smtp.port }, holdMs: 0, holdRoot: join(dir, "holds"),
+    confirmPeerUid: process.getuid(),
+  });
+  t.after(async () => {
+    await mailApplier.close();
+    await sqlApplier.close();
+    await smtp.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return {
+    smtp,
+    update: (g) => applySql({
+      dest: { slot: SQL_SLOT, resource: g.ask.resource }, body: "approved", precondition: g.ask.from,
+      grant_id: g.ask.grant_id, ticketSock: sqlApplier.ticketSock,
+    }),
+    send: async (g) => {
+      const grant_id = g.ask.grant_id;
+      const held = await applyMail({ dest: { slot: MAIL_SLOT }, subject: "halo", body: "halo-mail-hop", grant_id, ticketSock: mailApplier.ticketSock });
+      assert.equal(held.status, MAIL_STATES.held, held.reason);
+      await mailApplierConfirm(mailApplier.confirmSock, { grant_id, digest: held.digest });
+      const past = new Date(Date.now() - 1000);
+      utimesSync(join(mailApplier.dirs.confirmed, grant_id), past, past);
+      return (await mailApplier.drain())[0];
+    },
+  };
+}
+
+/** A database whose order-7 is at version 3. */
+function orderDb(root) {
+  provisionSqlDest(root);
+  const open = (fn) => {
+    const db = new Database(join(root, "effects.sqlite"));
+    try {
+      return fn(db);
+    } finally {
+      db.close();
+    }
+  };
+  open((db) => db.prepare("INSERT INTO gas_effect (resource, body, version) VALUES ('order-7', 'old', 3)").run());
+  return { body: () => open((db) => db.prepare("SELECT body FROM gas_effect").get().body) };
+}
+
+test("an applier acts when its catalog is the broker's; where they differ it changes nothing and mails no one", async (t) => {
+  const b = await brokerHere(t);
+  const db = orderDb(SQL.dest_root);
+  const otherRoot = mkdtempSync(join(tmpdir(), "gas-effect-sql-"));
+  t.after(() => rmSync(otherRoot, { recursive: true, force: true }));
+  const otherDb = orderDb(otherRoot);
+
+  const stale = await appliersHere(t, { socketPath: b.proxySocket, sql: { ...SQL, dest_root: otherRoot }, mail: { ...MAIL, to: "bob@example.com" } });
+  assert.equal((await stale.update(sqlGrant(b.sink, "s-sql-stale"))).reason, "dest_mismatch");
+  const mail = await stale.send(mailGrant(b.sink, "s-mail-stale"));
+  assert.deepEqual([mail.reason, mail.status], ["dest_mismatch", MAIL_STATES.canceled], "the hold keeps bob, so asking again cannot help");
+  assert.deepEqual([db.body(), otherDb.body(), stale.smtp.messages.length], ["old", "old", 0]);
+
+  const same = await appliersHere(t, { socketPath: b.proxySocket, sql: SQL, mail: MAIL });
+  assert.equal((await same.update(sqlGrant(b.sink, "s-sql-same"))).status, "applied");
+  assert.equal((await same.send(mailGrant(b.sink, "s-mail-same"))).status, MAIL_STATES.receipted);
+  assert.deepEqual([db.body(), otherDb.body(), same.smtp.messages.map((m) => m.to)], ["approved", "old", [["alice@example.com"]]]);
+});
+
+test("an applier does nothing with an older broker, which has no such question; the mail waits", async (t) => {
+  const b = await brokerHere(t);
+  const older = join(CATALOG_DIR, "older.sock");
+  const server = net.createServer((conn) => {
+    conn.on("error", () => {});
+    conn.once("data", (d) => conn.end(`${JSON.stringify({ id: JSON.parse(d).id, ok: false, error: "op_not_allowed" })}\n`));
+  });
+  await new Promise((resolve) => server.listen(older, resolve));
+  t.after(() => server.close());
+  const a = await appliersHere(t, { socketPath: older, sql: SQL, mail: MAIL });
+  assert.equal((await a.update(sqlGrant(b.sink, "s-sql-older"))).reason, "op_not_allowed");
+  const mail = await a.send(mailGrant(b.sink, "s-mail-older"));
+  assert.deepEqual([mail.reason, mail.status, a.smtp.messages.length], ["op_not_allowed", MAIL_STATES.confirmed, 0]);
 });
 
 test("an sql check walks the ancestry and the writer, and refuses a spent grant", async (t) => {
@@ -235,6 +360,52 @@ test("the mail hop's send needs a matching mail grant whose leases are live now,
   assert.equal((await b.proxy({ op: "mail.check", ...w.ask })).error, "writer_lease_not_active");
 });
 
+test("a confirmed mail outlives a turn that is simply over, and nothing else that stops its leases", async (t) => {
+  const b = await brokerHere(t);
+  const over = (g) => {
+    for (const lease of [g.publisher, g.writer]) retireTurnCone(b.sink, lease.lease_id, [], { over: true });
+  };
+  const ask = (g) => b.proxy({ op: "mail.check", ...g.ask });
+
+  const g = mailGrant(b.sink, "s-over");
+  over(g);
+  assert.equal((await ask(g)).ok, true, "the person's next message is not a no");
+  const row = b.checked().at(-1);
+  assert.deepEqual([row.ok, row.turn_over], [true, [g.publisher.lease_id, g.writer.lease_id]], "the ledger says why");
+  const expiry = Number(b.sink.leases().get(g.publisher.lease_id).expiry);
+  assert.equal(checkMailGrant(b.sink, g.ask, { now: expiry - 1 }).ok, true);
+  assert.equal(checkMailGrant(b.sink, g.ask, { now: expiry + 1 }).ok, false, "never past the lease's own deadline");
+
+  const stops = {
+    "the turn's lease was narrowed or replaced while it went on": (s) => retireTurnCone(b.sink, s.publisher.lease_id),
+    "stopped before the turn was over": (s) => (retireLeaseCone(b.sink, s.publisher.lease_id), over(s)),
+    "stopped after the turn was over": (s) => (over(s), retireLeaseCone(b.sink, s.publisher.lease_id)),
+    "the writer stopped": (s) => (over(s), retireLeaseCone(b.sink, s.writer.lease_id)),
+    "the session stopped": (s) => (over(s), retireLeaseCone(b.sink, s.root)),
+  };
+  let n = 0;
+  for (const [what, stop] of Object.entries(stops)) {
+    const s = mailGrant(b.sink, `s-stop-${n++}`);
+    stop(s);
+    const no = await ask(s);
+    assert.equal(no.ok, false, what);
+    assert.match(no.error, /^(writer_)?lease_not_active$/, what);
+    assert.equal(b.checked().at(-1).turn_over, undefined, what);
+  }
+
+  // Only the hop a person confirms at has a wait the turn may end in.
+  const sql = sqlGrant(b.sink, "s-over-sql");
+  over(sql);
+  assert.equal((await b.proxy({ op: "sql.check", ...sql.ask })).error, "lease_not_active");
+
+  // A sweep stops only leases in force, so the catalog is asked here.
+  const catalog = b.sink.authorityCatalog;
+  const now = catalog.current();
+  b.sink.authorityCatalog = { current: () => ({ ...now, digest: "changed", catalog: { ...now.catalog, rows: now.catalog.rows.filter((r) => r.label !== "ShipMail") } }) };
+  assert.equal((await ask(g)).error, "lease_not_active", "the row was withdrawn since");
+  b.sink.authorityCatalog = catalog;
+});
+
 test("a push ticket checked again at the hop sees a lease revoked since it was issued", async (t) => {
   const b = await brokerHere(t);
   const s = publishSetup(b.sink, "s-push", "Ship", GITHUB);
@@ -264,6 +435,72 @@ test("a push ticket checked again at the hop sees a lease revoked since it was i
       ["effect", false, "lease_not_active", s.publisher.lease_id, s.writer.lease_id],
     ],
   );
+});
+
+/** A ledger whose leases run out 10 s from the real now; `late` is 1 s after that. */
+function expiringSink(t) {
+  const dir = mkdtempSync(join(tmpdir(), "gas-effect-expiry-"));
+  const real = Date.now() / 1000;
+  let at = real - 3590;
+  const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db"), ttlSec: 3600, clock: () => at });
+  t.after(() => {
+    sink.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return { sink, late: real + 11, pass: () => (at = real + 11), state: (id) => sink.leases().get(id).state };
+}
+
+function pushGrant(sink, session) {
+  const s = publishSetup(sink, session, "Ship", GITHUB);
+  const minted = commitPublishGrant(sink, {
+    command_id: s.pub.command_id,
+    publish_lease_id: s.publisher.lease_id,
+    writer_lease_id: s.writer.lease_id,
+    repo: "amd/foo",
+    remote: "origin",
+    ref: "agent/fix",
+    approval: "approved",
+    manifest: [{ path: "out.txt", hash: `sha256:${"a".repeat(64)}` }],
+    commit_sha: "b".repeat(40),
+    precondition: "0".repeat(40),
+  });
+  assert.equal(minted.ok, true, minted.reason);
+  return { ...s, ask: { purpose: "push", command_id: s.pub.command_id } };
+}
+
+test("a lease past its expiry is refused before each effect though its row still says ACTIVE, and is then marked EXPIRED", async (t) => {
+  const cases = {
+    push: [pushGrant, checkTicket],
+    fetch: [pushGrant, (sink, ask, opts) => checkTicket(sink, { ...ask, purpose: "fetch" }, opts)],
+    sql: [sqlGrant, checkSqlGrant],
+    mail: [mailGrant, checkMailGrant],
+  };
+  for (const [name, [grant, check]] of Object.entries(cases)) {
+    await t.test(name, (t) => {
+      const b = expiringSink(t);
+      const g = grant(b.sink, `s-exp-${name}`);
+      assert.equal(check(b.sink, g.ask).ok, true, "live before the deadline");
+      b.pass();
+      const ids = [g.root, g.writer.lease_id, g.publisher.lease_id];
+      assert.deepEqual(ids.map(b.state), ["ACTIVE", "ACTIVE", "ACTIVE"], "nothing marks them at the deadline");
+      const no = check(b.sink, g.ask, { now: b.late });
+      assert.deepEqual([no.ok, no.reason, no.lease_id], [false, "lease_expired", g.publisher.lease_id]);
+      assert.deepEqual(ids.map(b.state), ["EXPIRED", "EXPIRED", "EXPIRED"], "the check marks what it found, and the leases under it");
+      assert.equal(check(b.sink, g.ask, { now: b.late }).reason, "lease_expired", "asked again, the same reason");
+    });
+  }
+});
+
+test("an expired lease is refused even when it cannot be marked", (t) => {
+  const b = expiringSink(t);
+  const g = sqlGrant(b.sink, "s-exp-unmarked");
+  b.pass();
+  const store = b.sink.leases();
+  store.evaluateExpiry = () => {
+    throw new Error("database is locked");
+  };
+  assert.equal(checkSqlGrant(b.sink, g.ask, { now: b.late }).reason, "lease_expired");
+  delete store.evaluateExpiry;
 });
 
 test("an answer the ledger did not take is a refusal, a yes included", async (t) => {

@@ -23,10 +23,13 @@
 // the gateway never receives. Apply-socket /confirm is operator_only.
 // With a broker (GAS_BROKER_PROXY_SOCKET), a confirmed hold is sent only
 // when the broker, asked immediately before the hold moves to attempting,
-// says its grant's publish and writer leases are live. A refusal the
-// broker recorded cancels the hold for good (journal "refused"); a person's
-// confirm does not stand for a lease that has stopped. No answer leaves
-// the hold confirmed, mtime touched, for a later drain.
+// says its grant's publish and writer leases are live, or ended only because
+// their turn was over, and that the hold's own sender and recipient are the
+// ones the publish lease holds. A recorded refusal that will not change (a
+// lease was stopped or expired, or the grant or lease is for something else) cancels the hold
+// for good (journal "refused"); a person's confirm does not stand for a lease
+// that was stopped. Any other refusal, or no answer, leaves the hold
+// confirmed, mtime touched, for a later drain.
 //
 // Six directories, rename the only transition. Send path:
 //   held → confirmed → attempting → receipted
@@ -82,6 +85,7 @@ import {
   fstatSync,
   fsyncSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -95,7 +99,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 
-import { assertCatalog, normalizeEgress } from "./catalog.js";
+import { assertCatalog, egressDestDigest, normalizeEgress } from "./catalog.js";
 import { MAIL_APPLY_STATUS, MAIL_SEND_DESCRIPTOR } from "./effect_grant.js";
 import { PEERCRED_SRC, compilePeercred, readPeerCred } from "./peercred.js";
 export { mailSlotOnLease } from "./catalog.js";
@@ -103,6 +107,7 @@ export { PEERCRED_SRC };
 
 export const MAIL_TICKET_TTL_MS = 60 * 1000;
 export const MAIL_HOLD_MS = 30 * 1000;
+const MAIL_DRAIN_MAX = 4;
 export const MAIL_SMTP_TIMEOUT_MS = 10_000;
 export const MAIL_STATES = MAIL_APPLY_STATUS;
 const TMPFS_MAGIC = 0x01021994;
@@ -190,6 +195,11 @@ function pinConfirmPeerUid(raw) {
 export function mailEffectId({ slot, subject, body }) {
   const canonical = JSON.stringify({ slot: String(slot), subject: String(subject), body: String(body) });
   return `sha256:${createHash("sha256").update(canonical).digest("hex")}`;
+}
+
+/** The sender and recipient a hold will be sent with, as the broker compares them. */
+function mailDestDigest({ from, to }) {
+  return egressDestDigest({ audience: "mail", from, to });
 }
 
 /** Pin of the held bytes, including the grant's valid_until ceiling. */
@@ -950,33 +960,87 @@ function eligibleConfirmed(ctx, grant_id) {
   }
 }
 
-// Refusals that say nothing about the grant's leases: the hold waits.
-const BROKER_TRANSIENT = new Set(["store_unavailable"]);
+// The refusals that do not change: a lease that was stopped or expired, a
+// grant read and found to be for something else, or a hold whose sender or
+// recipient is not the lease's (both are fixed when made). After any other, such as a
+// grant the broker could not read this time, the hold waits and is asked about
+// again.
+const LEASE_STOPPED = ["lease_not_active", "parent_not_active", "lease_expired", "parent_expired"];
+const BROKER_FINAL = new Set([...LEASE_STOPPED, ...LEASE_STOPPED.map((r) => `writer_${r}`), "not_a_mail_grant", "grant_mismatch", "dest_mismatch"]);
+
+/**
+ * Why a hold that did not read never will: not a regular file, or its bytes
+ * are not a hold. Null when the read itself failed (too many open files, an
+ * I/O error), which says nothing about the hold.
+ */
+function damagedHold(path) {
+  try {
+    if (!isRegularHold(lstatSync(path))) return "not_a_file";
+    const text = readFileSync(path, "utf8");
+    try {
+      const json = JSON.parse(text);
+      return json?.kind === "hold" && json.grant_id ? null : "unmatched";
+    } catch {
+      return "unmatched";
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A confirmed hold the broker cannot be asked about, because it did not read.
+ * It is never sent: a later read can succeed, and would send it unasked. A
+ * damaged one is quarantined; any other stays confirmed and touched, and the
+ * broker is asked once it reads.
+ */
+function unreadHold(ctx, src, grant_id) {
+  const damaged = damagedHold(src);
+  if (damaged) {
+    try {
+      exclusiveRename(src, join(ctx.dirs[MAIL_STATES.quarantined], grant_id));
+    } catch (e) {
+      return { ok: false, reason: e?.reason || "busy", grant_id };
+    }
+    fsyncDir(ctx.dirs[MAIL_STATES.quarantined]);
+    appendJournal(ctx.holdRoot, { kind: "quarantined", grant_id, digest: null, reason: damaged });
+    return { ok: false, reason: damaged, status: MAIL_STATES.quarantined, grant_id };
+  }
+  const now = new Date();
+  try {
+    utimesSync(src, now, now);
+    appendJournal(ctx.holdRoot, { kind: "not_sent", grant_id, digest: null, reason: "hold_unreadable" });
+  } catch {
+    /* what stopped the read can stop these too; the hold stays confirmed */
+  }
+  return { ok: false, reason: "hold_unreadable", status: MAIL_STATES.confirmed, grant_id };
+}
 
 /**
  * Without a broker, yes. With one, its answer for this confirmed hold. A
- * refusal the broker recorded cancels the hold; any other no (unreachable,
- * timed out, not recorded) leaves it confirmed and touched, so the drain
- * waits before it asks again. Either way nothing is sent.
+ * recorded refusal that will not change (BROKER_FINAL) cancels the hold; any
+ * other no (unreachable, timed out, not recorded, a fault) leaves it confirmed
+ * and touched, so the drain waits before it asks again. Either way nothing is
+ * sent.
  */
 async function sendAllowed(ctx, src, grant_id) {
-  if (!ctx.broker) return { ok: true, check_id: null, effect_id: null };
+  if (!ctx.broker) return { ok: true, check_id: null, effect_id: null, dest_digest: null };
   const row = loadHold(src).row;
-  // An unreadable hold is quarantined after the move, and never sent.
-  if (!row) return { ok: true, check_id: null, effect_id: null };
+  if (!row) return { ok: false, out: unreadHold(ctx, src, grant_id) };
   const effect_id = mailEffectId(row);
+  const dest_digest = mailDestDigest(row);
   let answer;
   try {
-    answer = await ctx.broker({ op: "mail.check", grant_id, slot: row.slot, effect_id });
+    answer = await ctx.broker({ op: "mail.check", grant_id, slot: row.slot, effect_id, dest_digest });
   } catch {
     answer = { ok: false, error: "broker_unavailable" };
   }
   if (answer?.ok) {
     appendJournal(ctx.holdRoot, { kind: "send_checked", grant_id, digest: row.digest, check_id: answer.check_id ?? null });
-    return { ok: true, check_id: answer.check_id ?? null, effect_id };
+    return { ok: true, check_id: answer.check_id ?? null, effect_id, dest_digest };
   }
   const reason = answer?.error || "broker_refused";
-  if (answer?.check_id && !BROKER_TRANSIENT.has(reason)) {
+  if (answer?.check_id && BROKER_FINAL.has(reason)) {
     try {
       exclusiveRename(src, join(ctx.dirs[MAIL_STATES.canceled], grant_id));
     } catch (e) {
@@ -1041,7 +1105,7 @@ async function sendOne(ctx, grant_id) {
     });
     return { ok: false, reason: "digest_mismatch", status: MAIL_STATES.quarantined, grant_id };
   }
-  if (allowed.effect_id && mailEffectId(row) !== allowed.effect_id) {
+  if (allowed.effect_id && (mailEffectId(row) !== allowed.effect_id || mailDestDigest(row) !== allowed.dest_digest)) {
     try {
       exclusiveRename(attempting, join(ctx.dirs[MAIL_STATES.quarantined], grant_id));
     } catch {
@@ -1121,14 +1185,35 @@ async function sendOne(ctx, grant_id) {
   return { ok: false, reason: out.reason, status: MAIL_STATES.quarantined, grant_id };
 }
 
+/**
+ * Handle every confirmed hold whose wait is over, up to MAIL_DRAIN_MAX at once
+ * over all passes, so one slow answer does not keep the others waiting. A pass
+ * starts while an earlier one still waits on the broker or the relay: a hold
+ * is in `ctx.handling` from before its question until its outcome is on disk,
+ * so it has one question open at a time and its wait after a no is kept. The
+ * set needs no recovery: one applier serves a hold root, and a hold still
+ * being asked about is in confirmed. A pass that finds no room leaves the rest
+ * to the next.
+ */
 export async function drainMail(ctx) {
   const names = readdirSync(ctx.dirs[MAIL_STATES.confirmed]).filter((n) => GRANT_ID.test(n));
   const results = [];
-  for (const grant_id of names) {
-    if (!eligibleConfirmed(ctx, grant_id)) continue;
-    results.push(await sendOne(ctx, grant_id));
-  }
-  return results;
+  let next = 0;
+  const work = async () => {
+    while (next < names.length && ctx.handling.size < MAIL_DRAIN_MAX) {
+      const at = next++;
+      const grant_id = names[at];
+      if (ctx.handling.has(grant_id) || !eligibleConfirmed(ctx, grant_id)) continue;
+      ctx.handling.add(grant_id);
+      try {
+        results[at] = await sendOne(ctx, grant_id);
+      } finally {
+        ctx.handling.delete(grant_id);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: MAIL_DRAIN_MAX }, work));
+  return results.filter(Boolean);
 }
 
 function uniqueForwardDest(a, b) {
@@ -1559,6 +1644,7 @@ export async function startMailApplier({
   ctx.dirs = dirs;
   ctx.catalog_id = catalog_id;
   ctx.tickets = tickets;
+  ctx.handling = new Set();
   ctx.peercredBin = peercredBin;
   repairTwoNames(ctx);
   rescanAttempting(ctx);

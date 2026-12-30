@@ -1469,10 +1469,12 @@ export function retireLeaseCone(sink, lease_id) {
  * an export, and the leases between those and the turn's: the push, in a later
  * turn, needs its writer and the writer's ancestors ACTIVE (walkForPublish).
  * Nothing is kept on a path with a subagent's lease on it, whose run would go on.
+ * `over` says the turn itself is over, rather than its lease replaced or narrowed
+ * while it goes on: a mail a person confirmed may still be sent (broker/checks.js).
  */
-export function retireTurnCone(sink, lease_id, keep = []) {
+export function retireTurnCone(sink, lease_id, keep = [], { over = false } = {}) {
   const none = { revoked: [], kept: [] };
-  if (sink?.brokerRemote) return lease_id ? sink.brokerRemote.retireTurnCone(lease_id, keep) : none;
+  if (sink?.brokerRemote) return lease_id ? sink.brokerRemote.retireTurnCone(lease_id, keep, { over }) : none;
   if (!lease_id || typeof sink?.applyLeaseCommand !== "function") return none;
   const store = typeof sink.leases === "function" ? sink.leases() : null;
   const ids = typeof store?.cone === "function" ? store.cone(lease_id) : [lease_id];
@@ -1497,7 +1499,7 @@ export function retireTurnCone(sink, lease_id, keep = []) {
     const r = sink.applyLeaseCommand({
       // Only this turn (or a sibling ended as a turn) may leave staging
       // for recovery. Descendants and explicit stops never get this mark.
-      command_id: id === lease_id ? `turn-end:${id}` : `retire:${id}`,
+      command_id: id === lease_id ? `${over ? "turn-over" : "turn-end"}:${id}` : `retire:${id}`,
       op: LEASE_OP.revoke,
       lease_id: id,
     });

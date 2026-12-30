@@ -148,7 +148,10 @@ test("flag on: in a turn wider than a tainted session may hold, the call that co
     await gw.classifyRequest(newTurn("fix the bug and apply the patch"));
     const first = await gw.runTool(DOWNLOAD);
     assert.equal(first.event.envelope, "WriteCapable");
+    const wide = gw.identity.turnLeaseId;
     const second = await gw.runTool(EXECUTE);
+    const leases = gw.sink.leases();
+    assert.deepEqual([leases.endedWithTurn(wide), leases.endedWithTurn(wide, { over: true })], [true, false], "narrowed, not over: a confirmed mail is not sent");
     assert.deepEqual(second.event.admission.engine.rule_ids, [FAKE_CHAIN.id]);
     assert.equal(second.ran, false, "the chain's last step did not run");
     assert.equal(second.event.block_reason, "lease_revoked", "its WriteCapable lease was retired by the taint");

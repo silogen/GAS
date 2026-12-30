@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { brokerChecker } from "../../../broker/client.js";
-import { assertCatalog, heldDirContains, holdDestDir, normalizeEgress, proposerView, slotOnLease } from "../../../shared/catalog.js";
+import { assertCatalog, egressDestDigest, heldDirContains, holdDestDir, normalizeEgress, proposerView, slotOnLease } from "../../../shared/catalog.js";
 import { APPLY_STATUS, EFFECT_TYPE, PRECONDITION_SOURCE, canonicalDest } from "../../../shared/effect_grant.js";
 import { applySql, canonicalSql, executeSqlGrant, freezeSql, sqlPrecondition } from "../../../shared/effect_sql.js";
 import {
@@ -1542,6 +1542,7 @@ test("with a broker, an sql apply runs only on a yes asked right before the stat
         resource: "orders",
         from: "0",
         effect_id: freezeSql({ dest: { resource: "orders", slot: "seed-order" }, body: "s" }).hash,
+        dest_digest: egressDestDigest(normalizeEgress([insertEgress("seed-order", destA)])[0]),
       },
     ]);
     assert.equal(asked[0].effect_id, sqlEffectId({ slot: "seed-order", resource: "orders", body: "s" }));
@@ -1571,6 +1572,146 @@ test("with a broker, an sql apply runs only on a yes asked right before the stat
     const again = await sqlApplierApply(ticketSock, { ticket: tkt.ticket, resource: "orders", slot: "approve-order", from: "1", grant_id: grant, body: "one" });
     assert.equal(again.status, APPLY_STATUS.applied, "the ticket only routes; the broker's yes is what applies");
   } finally {
+    await applier.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("with a broker, a busy database is waited for before the broker is asked, never after its yes", { skip: !haveSqlite }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-sql-busy-"));
+  const destA = join(dir, "a");
+  const destB = join(dir, "b");
+  mkdirSync(destA);
+  mkdirSync(destB);
+  provisionSqlDest(destA);
+  provisionSqlDest(destB);
+  const asked = [];
+  let live = true;
+  let onAsk = () => {};
+  const broker = async (msg) => {
+    asked.push(msg.grant_id);
+    const answer = live ? { ok: true, check_id: `chk_${asked.length}` } : { ok: false, error: "lease_not_active", check_id: "chk_no" };
+    onAsk();
+    return answer;
+  };
+  const applier = await startSqlApplier({ catalog: catalogFor(destA, destB), broker });
+  const other = new (loadSqlNative())(join(destA, "effects.sqlite"));
+  const rows = () => other.prepare("SELECT COUNT(*) AS n FROM gas_effect").get().n;
+  const seed = (resource, grant_id) =>
+    applySql({ dest: { resource, slot: "seed-order" }, body: "s", precondition: "0", ticketSock: applier.ticketSock, grant_id });
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  try {
+    // Busy before the question, by a writer and by a reader: the lease stops meanwhile.
+    for (const hold of ["writer", "reader"]) {
+      const begun = asked.length;
+      live = true;
+      other.exec(hold === "writer" ? "BEGIN IMMEDIATE" : "BEGIN");
+      if (hold === "reader") rows();
+      const pending = seed("orders", "a1".repeat(32));
+      await pause(150);
+      assert.equal(asked.length, begun, `not asked while the database is busy (${hold})`);
+      live = false;
+      other.exec("ROLLBACK");
+      const out = await pending;
+      assert.deepEqual([out.ok, out.reason, asked.length - begun], [false, "lease_not_active", 1]);
+      assert.equal(rows(), 0);
+    }
+
+    // Taken between the yes and the statement: that yes is dropped, and the broker asked again.
+    live = true;
+    asked.length = 0;
+    onAsk = () => {
+      onAsk = () => {};
+      other.exec("BEGIN IMMEDIATE");
+      live = false;
+      setTimeout(() => other.exec("ROLLBACK"), 100);
+    };
+    const taken = await seed("orders", "b1".repeat(32));
+    assert.deepEqual([taken.ok, taken.reason, asked.length], [false, "lease_not_active", 2]);
+    assert.equal(rows(), 0);
+
+    live = true;
+    assert.equal((await seed("orders", "c1".repeat(32))).status, APPLY_STATUS.applied);
+    assert.equal(rows(), 1);
+
+    // Nothing here blocks the event loop, so other requests and answers go on.
+    other.exec("BEGIN EXCLUSIVE");
+    const reads = sqlPrecondition({ ticketSock: applier.ticketSock, dest: { resource: "orders", slot: "seed-order" } });
+    const from = Date.now();
+    await pause(100);
+    assert.ok(Date.now() - from < SQL_BUSY_TIMEOUT_MS / 2, "the event loop kept running");
+    other.exec("ROLLBACK");
+    assert.equal((await reads).precondition, "1");
+
+    asked.length = 0;
+    other.exec("BEGIN IMMEDIATE");
+    const busy = await seed("others", "d1".repeat(32));
+    other.exec("ROLLBACK");
+    assert.deepEqual([busy.ok, busy.reason, asked.length], [false, "busy", 0], "a database that stays busy is not asked about");
+  } finally {
+    other.close();
+    await applier.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("with a broker, a retried apply whose reply was lost is reported as applied after its lease stopped, and only that apply", { skip: !haveSqlite }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-sql-retry-"));
+  const destA = join(dir, "a");
+  const destB = join(dir, "b");
+  mkdirSync(destA);
+  mkdirSync(destB);
+  provisionSqlDest(destA);
+  provisionSqlDest(destB);
+  const db = new (loadSqlNative())(join(destA, "effects.sqlite"));
+  // As a release before effect_id left it, with one receipt of its own.
+  const old = "0a".repeat(32);
+  db.exec("DROP TABLE gas_grant_receipt");
+  db.exec(
+    "CREATE TABLE gas_grant_receipt (grant_id TEXT PRIMARY KEY NOT NULL, resource TEXT NOT NULL, from_version TEXT NOT NULL, to_version TEXT NOT NULL)",
+  );
+  db.prepare("INSERT INTO gas_grant_receipt VALUES (?, 'older', '0', '1')").run(old);
+  let live = true;
+  let asked = 0;
+  const applier = await startSqlApplier({
+    catalog: catalogFor(destA, destB),
+    broker: async () => {
+      asked += 1;
+      return live ? { ok: true, check_id: `chk_${asked}` } : { ok: false, error: "lease_not_active", check_id: "chk_no" };
+    },
+  });
+  const grant_id = "a1".repeat(32);
+  const apply = async (over = {}) => {
+    const { resource = "orders", slot = "seed-order", ...rest } = over;
+    const out = await applySql({ dest: { resource, slot }, body: "s", precondition: "0", ticketSock: applier.ticketSock, grant_id, ...rest });
+    return [out.ok, out.status ?? out.reason];
+  };
+  try {
+    assert.deepEqual(await apply(), [true, APPLY_STATUS.applied]);
+    assert.equal(asked, 1);
+    live = false;
+    assert.deepEqual(await apply(), [true, APPLY_STATUS.applied], "it did happen");
+    assert.equal(asked, 1, "nothing is written, so nothing is asked");
+
+    const others = [
+      ["another body", { body: "other" }],
+      ["another resource", { resource: "invoices" }],
+      ["another slot", { slot: "approve-order" }],
+      ["another precondition", { precondition: "1" }],
+      ["another grant", { grant_id: "b1".repeat(32) }],
+      ["a receipt that does not say what was written", { resource: "older", grant_id: old }],
+    ];
+    for (const [what, over] of others) {
+      const before = asked;
+      assert.deepEqual(await apply(over), [false, "lease_not_active"], what);
+      assert.equal(asked, before + 1, `${what} is asked about`);
+    }
+    assert.deepEqual(
+      db.prepare("SELECT resource, body, version FROM gas_effect").all().map((row) => ({ ...row })),
+      [{ resource: "orders", body: "s", version: 1 }],
+    );
+  } finally {
+    db.close();
     await applier.close();
     await rm(dir, { recursive: true, force: true });
   }

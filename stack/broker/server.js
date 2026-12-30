@@ -443,9 +443,9 @@ export async function startBroker({
       return { ok: true, result };
     },
     retireLeaseCone: ({ lease_id }) => ({ ok: true, result: writers.retireLeaseCone(sink, str(lease_id)) }),
-    retireTurnCone: ({ lease_id, keep }) => ({
+    retireTurnCone: ({ lease_id, keep, over }) => ({
       ok: true,
-      result: writers.retireTurnCone(sink, str(lease_id), Array.isArray(keep) ? keep.map(str).filter(Boolean) : []),
+      result: writers.retireTurnCone(sink, str(lease_id), Array.isArray(keep) ? keep.map(str).filter(Boolean) : [], { over: over === true }),
     }),
     // The start gate's probe receipts; the policies are this process's own.
     commitPolicyProbe: ({ args = {} }) => ({
@@ -526,6 +526,7 @@ export async function startBroker({
       ...(str(msg.approval_id) ? { approval_id: str(msg.approval_id) } : {}),
       ...(kind === "person" ? { lease_id: str(msg.lease_id), server: str(msg.server), uid: out.uid ?? null } : {}),
       ...(out.lease_id !== undefined ? { lease_id: out.lease_id, writer_lease_id: out.writer_lease_id ?? null } : {}),
+      ...(out.turn_over?.length ? { turn_over: out.turn_over } : {}),
       ok: out.ok,
       reason: out.reason ?? null,
       // The leases a yes was given on: a fetch or a pull request has no grant to find them by.
