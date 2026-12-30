@@ -79,6 +79,7 @@ import { DEPENDENCY_LIMIT_WHY } from "../shared/lease_authority.js";
 import { workspacePath } from "../shared/state_namespace.js";
 import { changedPaths, createStagingStore, pathsDigest, scanSelected } from "../shared/turn_staging.js";
 import { COMMAND_MAX_BYTES, PYTHON } from "./tool_plane/file_tools.js";
+import { AUTO_CHECK } from "./exit_check.js";
 import { manifestChanges } from "./work_changes.js";
 
 // It must hold no single quote: it is passed in one.
@@ -264,6 +265,7 @@ export const STAGING_INSTRUCTIONS =
  *   askRelease?: ((ask: object, apply: (d: object) => object) => Promise<{ approval_id: string } | null>) | null,
  *   onApproved?: (entry: object) => { cleared: boolean } | null,
  *   developerDecides?: boolean,
+ *   autoCheck?: ((ask: { staging_id: string, by: string, changes: object }) => Promise<{ pass: boolean, why?: string, record: object } | null>) | null,
  *   record?: (kind: string, fields: object) => void,
  *   log?: (...a: unknown[]) => void,
  * }} opts
@@ -286,6 +288,12 @@ export const STAGING_INSTRUCTIONS =
  *   developerDecides (GAS_PROFILE=dev): a held release also waits for the
  *   session's developer at the session door (showRelease, decideRelease),
  *   with an approver or without one, where it would be refused no_approver.
+ *   autoCheck (the catalog's tainted_exits auto_check, exit_check.js): GAS's
+ *   own checks on a held release's changes before anyone is asked, except
+ *   under an approver's hold or for a row that keeps its approvals to
+ *   approvers. A pass lands it as an approval would, recorded with
+ *   approved_role auto_check, and calls no onApproved: it clears no taint.
+ *   What does not pass is asked as before.
  */
 export function createStagingPlane({
   stateRoot,
@@ -303,6 +311,7 @@ export function createStagingPlane({
   askRelease = null,
   onApproved = () => null,
   developerDecides = false,
+  autoCheck = null,
   record = () => {},
   log = () => {},
 }) {
@@ -776,6 +785,7 @@ export function createStagingPlane({
       ...(approval
         ? { approval_id: approval.approval_id, approved_by: approval.decided_by ?? null, approved_role: approval.decided_role ?? null, changes_digest: approval.digest }
         : {}),
+      ...(approval?.auto_check ? { auto_check: approval.auto_check } : {}),
       ...(r.cleared_mark ? { cleared_mark: true } : {}),
       ...(r.cleared_taint ? { cleared_taint: true } : {}),
       ...(r.reconciliation_pending ? { reconciliation_pending: true } : {}),
@@ -863,8 +873,23 @@ export function createStagingPlane({
     } catch (e) {
       return refuse("changes_unread", { why: String(e.message || e).slice(0, 200) });
     }
-    const entry = { approval_id: randomUUID(), set, digest: changes.digest, changes, by, work, asking, bound, hold_id: holdId, state: "pending", decided_by: null, decided_at: null, at: Date.now() };
+    let checked = null;
+    if (autoCheck && !holdId && bound.rule !== "approvers") {
+      try {
+        checked = await autoCheck({ staging_id: id, by, changes });
+      } catch (e) {
+        log(`staging: the automatic check of ${id} failed: ${e.message || e}`);
+        checked = { pass: false, record: { pass: false, why: "the automatic check failed" } };
+      }
+    }
+    const entry = {
+      approval_id: randomUUID(), set, digest: changes.digest, changes, by, work, asking, bound, hold_id: holdId,
+      state: "pending", decided_by: null, decided_at: null, at: Date.now(), auto_check: checked?.record ?? null,
+    };
     asks.set(id, entry);
+    if (checked?.pass === true) {
+      return decided(store, id, entry, { decision: "approved", approver: AUTO_CHECK, approver_role: AUTO_CHECK, decided_at: Date.now() / 1000 });
+    }
     let asked = null;
     try {
       asked = askRelease && await askRelease(
@@ -882,6 +907,7 @@ export function createStagingPlane({
           approver_rule: bound.rule,
           held: held.held,
           changes,
+          auto_check: entry.auto_check,
         },
         (d) => decided(store, id, entry, d),
       );
@@ -903,6 +929,7 @@ export function createStagingPlane({
       ...(held.marked ? { marked: true } : {}),
       ...(asked ? {} : { approver: "none" }),
       ...(holdId ? { hold_id: holdId } : {}),
+      ...(entry.auto_check ? { auto_check: entry.auto_check } : {}),
     });
     return { ...held, outcome: "awaiting_approval", approval_id: entry.approval_id, staging_id: id, at_door: atDoor };
   }
@@ -932,7 +959,7 @@ export function createStagingPlane({
         log(`staging: approved release of ${id} failed: ${e.message || e}`);
         r = { outcome: "release_failed", files: [] };
       }
-      if (r.outcome === "released") {
+      if (r.outcome === "released" && entry.decided_role !== AUTO_CHECK) {
         let c = null;
         try {
           c = onApproved(entry);
@@ -944,7 +971,8 @@ export function createStagingPlane({
     }
     entry.state = r.outcome;
     recordRelease(id, entry.by, r, entry);
-    if (entry.by === "agent") {
+    // An automatic pass answers the release call itself.
+    if (entry.by === "agent" && entry.decided_role !== AUTO_CHECK) {
       const text = (DECIDED_TEXT[r.outcome] ?? ((x, e) => `release ${e.approval_id}: ${x.outcome}.`))(r, entry);
       notes.push(`[staging] ${text}`);
     }

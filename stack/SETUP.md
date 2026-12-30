@@ -697,7 +697,25 @@ and the changes: a replacement request needs a fresh review even for
 identical bytes. For a clipped overview, `project show ID --all` reads all
 the file diffs; `--file PATH` reads one. Both pin the files to the review
 they started with and stop if it changes. Without an approver (`APPROVER_GATEWAY_SOCKET`) or that
-developer decision path, such a release is refused. Each release
+developer decision path, such a release is refused. A catalog at
+`schema_version` 3 may leave some of that to GAS's own checks instead:
+
+```json
+"tainted_exits": { "release": "auto_check", "pull": "approver", "review": "auto_check" }
+```
+
+Each of `release` (onto the head), `pull` (into the checkout) and `review`
+(`session_door.mjs project review --into DIR`, into a new empty directory)
+is `approver` or `auto_check`; left out, they are `approver`, `approver` and
+`auto_check`. With `auto_check`, that exit passes without a person when the
+publish scan finds nothing in what the changes add and DefenseClaw
+(`DEFENSECLAW_CONSULT=enforce`) answers, reads every added file and calls it
+clean. Anything else still goes to a person: what does not pass, a release
+under an approver's hold, or one whose rows say `approver: approvers`. A pass
+clears no taint. The checks do not find an encoded, split or short secret,
+or code that does harm without a known shape, and do not read deletions: set
+`pull` to `auto_check` only where an unattended tainted change in the
+developer's checkout is acceptable. Each release
 publishes a new generation that does not change afterwards, and a pull reads
 the files of the generation its manifest named, even if a release lands
 meanwhile. The agent releases, adopts and restores only with a live caller.

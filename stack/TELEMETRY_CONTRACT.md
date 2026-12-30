@@ -1005,8 +1005,13 @@ that is not known, or without staging, an operator starts new work
 A developer's checkout came into the work-root at the session door, or files
 of the work head went out to it (`gateway/project_door.js`). `lease_id` (the
 work-root for `in`, the head lease for `out`), `files`, `bytes`, `digest` (of
-the names, sizes and content hashes moved), and for `in` `skipped`. Lineage
-fields of the session. Never content.
+the names, sizes and content hashes moved), and for `in` `skipped`. An `out`
+to a new directory (`session_door.mjs project review --into DIR`) has
+`purpose` `review`; a pull has none. An `out` of a tainted work that GAS's
+automatic check let through (the catalog's `tainted_exits.pull` or `review`)
+has `auto_check`: what the release check records, with `generation` (the
+staged head checked) and `base_generation` (the head the tainted changes
+began on). Lineage fields of the session. Never content.
 
 ### 3.9.3 `axis.project_landed`
 
@@ -1109,7 +1114,11 @@ started with, at most 200, `unlisted` counting the rest.
   `cleared_mark: true` when it cleared the staging's mark, and
   `cleared_taint: true` when, under `GAS_PROFILE=dev`, it also cleared the
   session's taint (an `axis.taint` row with `cleared` naming the approval,
-  as `--clear-taint` writes).
+  as `--clear-taint` writes). One the catalog's `tainted_exits.release`
+  (`auto_check`) let through without a person has `approved_by` and
+  `approved_role` `auto_check`, no `cleared_taint`, and `auto_check`: `pass`,
+  `files`, `scan_findings`, `advice_class`, `flagged`, `unread`, `truncated`
+  (`gateway/exit_check.js`; counts, never names or content).
 - `axis.staging.release_held`: a release of a marked staging (one committed
   to while the session was tainted), any release while the session is
   tainted, or any release while an approver holds the work's releases, went
@@ -1119,8 +1128,11 @@ started with, at most 200, `unlisted` counting the rest.
   work is on hold, and `approver: "none"` when, under `GAS_PROFILE=dev`, no
   approver service took it and it waits for the developer at the session
   door alone (then there is no `axis.approval.pending`; never under a hold,
-  which only an approver decides). Its decision is applied when it comes: an
-  `axis.staging.release` as above, or an `axis.staging.release_refused`.
+  which only an approver decides). When the catalog's automatic check ran
+  and did not pass, it and its `axis.approval.pending` carry `auto_check` as
+  above, with `pass: false` and `why` (which names no rule and no path). Its
+  decision is applied when it comes: an `axis.staging.release` as above, or
+  an `axis.staging.release_refused`.
 - `axis.staging.release_refused`: `staging_id`, `by`, `reason` (`conflict`,
   `missing_content`, `lease_revoked` with `not_live`: `turn` when the agent's
   turn lease is no longer live, `work` when the work was revoked or authority

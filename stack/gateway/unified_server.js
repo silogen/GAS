@@ -70,6 +70,7 @@ import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
 import { createLandingNotes } from "./landing_notes.js";
 import { createProjectDoor } from "./project_door.js";
 import { changesPages, listedFiles, screenChanges } from "./work_changes.js";
+import { AUTO_CHECK, checkExit } from "./exit_check.js";
 import { createDoorTerminal } from "./door_terminal.js";
 import {
   PLAN_NEEDS,
@@ -199,7 +200,7 @@ import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { AUTHORITY_MISMATCH_REASON, catalogSessionView, claimedRow } from "../shared/run_authority.js";
 import { leastPrivileged } from "../shared/route.js";
-import { approverRuleFor, catalogRoleHelp, catalogScopesTools, rowApprover, rowEnvelopeFor, stagingCatalogRefusal } from "../shared/catalog.js";
+import { approverRuleFor, catalogRoleHelp, catalogScopesTools, rowApprover, rowEnvelopeFor, stagingCatalogRefusal, taintedExit } from "../shared/catalog.js";
 import { destinationCheck, destinationKey, embeddedDestinationsOn, ownRecordValues } from "../shared/destinations.js";
 import { capMintForPlan, capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
 import { workTaint } from "../shared/work_taint.js";
@@ -469,6 +470,8 @@ export function createUnifiedGateway({
   // Every turn, session admit, and run in this process uses this one copy.
   const gatewayCatalog = loadPinnedCatalog(env, { log });
   const catalogPath = catalogPathFromEnv(env);
+  // The catalog's tainted_exits, by exit (gateway/exit_check.js).
+  const autoExit = (exit) => taintedExit(gatewayCatalog, exit) === AUTO_CHECK;
   // Without a broker this process is the ledger's writer: it grants under the
   // catalog it verified, narrowed by any later edit of the file, and checks
   // the leases it finds against it first (shared/authority_epoch.js).
@@ -598,6 +601,7 @@ export function createUnifiedGateway({
           // Under dev the session's developer is its release's approver too,
           // at the session door, with an approver service or without one.
           developerDecides: !isProduction(env),
+          autoCheck: (ask) => (autoExit("release") ? checkExit(ask.changes.added, { consult: changesConsult, env }) : null),
           // Under dev, a release approved by its changes' digest is the
           // review --clear-taint stands for, so the developer can pull it.
           onApproved: (e) =>
@@ -2624,7 +2628,8 @@ export function createUnifiedGateway({
   const CLEAR_HINT =
     (staging && !isProduction(env) ? "approving this session's held release clears it (session_door.mjs project show ID, then project approve ID DIGEST); or, " : "") +
     "to clear it, ask this session for a change that needs more than ExecuteLocal (to edit or write the work's files): " +
-    "while tainted that turn is held for an approver, who reviews it with gas-approve list and clears it with --clear-taint";
+    "while tainted that turn is held for an approver, who reviews it with gas-approve list and clears it with --clear-taint" +
+    (staging && autoExit("review") ? "; to read it meanwhile, session_door.mjs project review --into DIR writes it into a new, empty directory once GAS's checks of it pass" : "");
   // The taints that keep the work's files tainted: this session's own once it
   // wrote, and earlier sessions' carried by files (null when the work's taint
   // cannot be read, which counts as all of them).
@@ -2711,6 +2716,25 @@ export function createUnifiedGateway({
     }
   }
 
+  // tainted_exits auto_check for `exit` (pull or review): GAS's own check
+  // (gateway/exit_check.js) of what staged head `generation` brings since the
+  // head generation the taint's changes began on (changesGeneration), the
+  // same changes an approver would be shown. Null when the catalog leaves
+  // that exit to an approver.
+  async function pullCheck(work, generation, exit) {
+    if (!autoExit(exit) || !staging) return null;
+    const failed = (why) => ({ pass: false, why, record: { pass: false, why } });
+    const taint = filesTaint();
+    if (!taint.sources) return failed("the work's taint could not be read from the ledger");
+    const g = changesGeneration(taint);
+    if (g === null) return failed("the head generation the tainted changes began on is not recorded");
+    const c = await staging.headChanges(work, g);
+    if (!c || c.head_generation !== generation) return failed("the work's head moved during the check");
+    const r = await checkExit(c.added, { consult: changesConsult, env });
+    log(`project: automatic ${exit} check of generation ${generation} since ${g}: ${r.pass ? "passed" : `did not pass (${r.why})`}`);
+    return { ...r, record: { ...r.record, base_generation: g } };
+  }
+
   // The ledger keeps what the approver was shown of the changes by digest and
   // counts, never names or content: the lease directories, or the staged
   // head's generations, it names hold them.
@@ -2766,7 +2790,7 @@ export function createUnifiedGateway({
       changes: { ...shown, files: listedFiles(entries, advice), files_total: entries.length, advice: advice ? overall : null },
       requested_at: Date.now() / 1000,
     };
-    emitApproval("pending", { ...approval, changes: ledgerChanges(approval.changes) });
+    emitApproval("pending", { ...approval, changes: ledgerChanges(approval.changes), ...(ask.auto_check ? { auto_check: ask.auto_check } : {}) });
     log(`staging ${ask.staging_id}: release approval ${approval.approval_id} requested (${entries.length} file(s), by ${ask.by})`);
     const settled = approver
       .request(approval, { pages: changesPages(entries, advice) })
@@ -3344,6 +3368,7 @@ export function createUnifiedGateway({
         log,
         env,
         outTainted: pullTainted,
+        outChecked: pullCheck,
         onReceived: (work, dir) => sessionRegistryTool?.pinStart(work, dir),
         onOffered: (files) => landing.offered(files),
         onKept: (kept) => {

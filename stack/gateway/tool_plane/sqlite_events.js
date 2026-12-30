@@ -600,6 +600,8 @@ export function buildProjectTransfer(identity, direction, moved) {
     bytes: moved.bytes ?? 0,
     digest: moved.digest ?? null,
     ...(direction === "in" ? { skipped: moved.skipped ?? [] } : {}),
+    ...(direction === "out" && moved.purpose ? { purpose: moved.purpose } : {}),
+    ...(direction === "out" && moved.auto_check ? { auto_check: moved.auto_check } : {}),
   };
 }
 
