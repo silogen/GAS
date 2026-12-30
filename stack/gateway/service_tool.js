@@ -18,15 +18,17 @@
 //
 // It stays open until close_service, or until its lease is no longer live at
 // the epoch it opened under (the turn ended, a revoke, an authority change,
-// an expiry), its lease leaves the sandbox, the session is tainted, no
-// request came for GAS_SERVICE_IDLE_S, or the gateway closes. A rebuilt lease
-// does not bring it back. axis.service_traffic records its counts while they
+// an expiry) or holds work from a lease that was stopped, its turn's lease is
+// set aside for a later turn, its lease leaves the sandbox, the session is tainted, no
+// request came for GAS_SERVICE_IDLE_S, or the gateway closes. A rebuilt lease,
+// or one taken back, does not bring it back. axis.service_traffic records its counts while they
 // change, and axis.service_close how and why it ended.
 
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
 import { egressHasAudience } from "../shared/catalog.js";
+import { liveLease } from "../broker/checks.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
 import { execArgv, serviceDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
 import { redactCommand } from "./tool_plane/axis.js";
@@ -68,6 +70,7 @@ const REFUSED = {
   already_open: "a service with this id is open; close_service it first",
   too_many: `a session has at most ${SERVICE_LIMITS.services} services open`,
   no_services_lease: "this turn's lease does not carry the catalog's services route (the catalog row was not admitted for this request)",
+  lease_ended: "the turn's lease ended, was set aside, or holds work from a lease that was stopped while the approver decided",
   policy_unavailable: "the turn's lease has no verified AXIS policy to run a service under",
   no_approver: "opening a service needs an approver, and no approver service is set",
   not_approved: "the approver did not approve it",
@@ -104,9 +107,12 @@ export function serviceRequestFault({ service_id, command, env = {}, ready_s } =
  *   requester?: () => object|null, taintSummary?: (taint: object) => object|null,
  *   isTainted: () => boolean, ownerKnown: () => boolean, currentTurn: () => number|null,
  *   prepare: () => Promise<{ call?: object, policyPath?: string|null, policyVerified?: boolean, limits?: object|null, reason?: string|null }>,
+ *   usable?: (leaseId: string) => boolean,
  *   createPort?: typeof createServicePort, log?: (...a: unknown[]) => void,
  *   checkMs?: number, trafficMs?: number, now?: () => number,
  * }} opts
+ *   usable() says whether a call could run on a lease now: with a broker only
+ *   its writer sees whether the work the lease holds was stopped.
  *   prepare() readies the turn's lease for a call (session, turn lease, its
  *   seeded directory) and returns that call's identity, the lease's policy
  *   file and whether it verified, and its limits; or a reason it cannot.
@@ -126,6 +132,7 @@ export function createServiceTool({
   ownerKnown,
   currentTurn,
   prepare,
+  usable = (leaseId) => liveLease(sink, leaseId, { now: Date.now() / 1000 }).ok,
   createPort = createServicePort,
   log = () => {},
   checkMs = CHECK_MS,
@@ -155,12 +162,13 @@ export function createServiceTool({
     }
   }
 
-  /** The lease is live at the epoch the service opened under. */
+  /** The lease is live at the epoch the service opened under, and a call
+   *  could run on it now. */
   function stillLive(svc) {
     const lease = leaseRow(svc.lease_id);
     if (!lease || lease.state !== LEASE_STATE.ACTIVE) return false;
     if (lease.expiry && Number(lease.expiry) <= now() / 1000) return false;
-    return Number(lease.lease_epoch) === svc.lease_epoch;
+    return Number(lease.lease_epoch) === svc.lease_epoch && usable(svc.lease_id);
   }
 
   async function approve(service, call) {
@@ -266,6 +274,7 @@ export function createServiceTool({
     const decided = await approve(service, call);
     if (decided.decision !== "approved") return refused("not_approved", decided.decision);
     if (isTainted()) return refused("tainted");
+    if (!usable(leaseId)) return refused("lease_ended");
     if (open.has(id) || open.size >= SERVICE_LIMITS.services) return refused(open.has(id) ? "already_open" : "too_many");
 
     const argv = execArgv(service.command);
@@ -358,7 +367,7 @@ export function createServiceTool({
   return {
     openService,
     closeService,
-    /** `leaseId` left the sandbox: its services are closed. */
+    /** `leaseId` left the sandbox, or was set aside: its services are closed. */
     released(leaseId, reason = "release") {
       for (const svc of [...open.values()]) if (svc.lease_id === leaseId) void close(svc.service_id, `lease_released:${reason}`);
     },

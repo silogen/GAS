@@ -102,6 +102,8 @@ function emulatedHelper(stateRoot) {
         renameSync(fresh, host);
         return { files: 1, bytes: 0, skipped: [] };
       },
+      startService: async ({ serviceId, lease }) => ({ service_id: serviceId, lease, uid: 10100 }),
+      stopService: async (serviceId) => calls.push({ op: "stop_service", serviceId }),
       close: async () => rmSync(disk, { recursive: true, force: true }),
     };
   };
@@ -118,7 +120,7 @@ const CATALOG = {
   ],
 };
 
-async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, approver = false, brokerTest = null, perTurn = false, afterClose = null, door = false, exec = async (command, ctx) => run(command, ctx.cwd), noul = { Investigation: 0.1, Testing: 0.9, Development: 0.95 } } = {}) {
+async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, approver = false, brokerTest = null, perTurn = false, afterClose = null, door = false, extraEnv = {}, exec = async (command, ctx) => run(command, ctx.cwd), noul = { Investigation: 0.1, Testing: 0.9, Development: 0.95 } } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "uni-staging-"));
   const ipc = (name) => (process.platform === "win32" ? `\\\\.\\pipe\\gas-staging-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`));
   const sockets = { gateway: ipc("gw"), admin: ipc("admin") };
@@ -151,6 +153,7 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, ap
     ...(staging === "default" ? {} : { GAS_TURN_STAGING: staging ? "on" : "off" }),
     ...(sandbox ? { SANDBOX_SOCKET: "/nonexistent/helper.sock" } : {}),
     ...(approver ? { APPROVER_GATEWAY_SOCKET: sockets.gateway } : {}),
+    ...extraEnv,
   };
   const helper = emulatedHelper(env.AXIS_STATE_ROOT);
   const sessionDoor = { readPeer: () => ({ uid: 1001, gid: 1001, pid: 4242 }), lookupAccount: (uid) => ({ uid, name: "alice" }) };
@@ -450,6 +453,48 @@ for (const sandbox of [true, false]) {
     });
   }
 }
+
+test("sandbox, with the broker: an open service ends when the work its lease holds is stopped, and when its turn's lease is set aside", { skip: !PYTHON_BIN && "no python" }, async (t) => {
+  const catalog = { ...CATALOG, rows: CATALOG.rows.map((r) => (r.label === "Testing" ? { ...r, egress: [{ audience: "services", scopes: [] }] } : r)) };
+  await world(async ({ gw, env, call, events, admin, helper }) => {
+    const turnOf = async (words, label) => {
+      await writeFile(env.AXIS_JEV_REPLAY, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(catalog.rows.map((r) => [r.label, { noul: r.label === label ? 0.95 : 0.1 }])) }));
+      await gw.classifyRequest(newTurn(words));
+      return gw.identity.turnLeaseId;
+    };
+    const until = async (what, ms = 10_000) => {
+      for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) {
+        const got = await what();
+        if (got) return got;
+      }
+      return null;
+    };
+    const open = async () => {
+      const answer = call("open_service", { service_id: "web", command: "serve" });
+      const asked = await until(async () => (await admin({ op: "list" })).pending.find((p) => p.kind === "service"));
+      assert.ok(asked, "the approver is asked");
+      assert.equal((await admin({ op: "approve", approval_id: asked.approval_id })).type, "ok");
+      assert.match(await answer, /^Service web is running/);
+    };
+    const closed = () => events("axis.service_close").map((e) => [e.service.lease_id, e.service.reason]);
+    const dev = await turnOf("fix the bug", "Development");
+    await gw.runTool("write app.py one");
+    const testing = await turnOf("run the tests", "Testing");
+    await open();
+    await turnOf("fix it again", "Development");
+    assert.ok(await until(() => closed().length === 1, 2000), "at once, before any call of the new turn");
+    assert.deepEqual(closed(), [[testing, "lease_released:set_aside"]]);
+
+    assert.equal(await turnOf("run the tests again", "Testing"), testing);
+    assert.equal(closed().length, 1);
+    await open();
+    assert.ok(retireLeaseCone(gw.sink, dev).includes(dev));
+    assert.equal(gw.sink.leases().get(testing).state, "ACTIVE");
+    assert.ok(await until(() => closed().length === 2), "at the service's next check");
+    assert.deepEqual(closed()[1], [testing, "lease_ended"]);
+    assert.equal(helper.calls.filter((c) => c.op === "stop_service").length, 2);
+  }, { brokerTest: t, door: true, approver: true, catalog, extraEnv: { GAS_SERVICE_PORTS: "on" } });
+});
 
 test("host AXIS: once the work is revoked, the agent's release is refused and the head does not move", async () => {
   await world(async ({ gw, call, events, headFile }) => {

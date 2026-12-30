@@ -159,6 +159,7 @@ export function createRegistryTool({
   runTool,
   fresh = () => false,
   route = null,
+  usable = (leaseId) => liveLease(sink, leaseId, { now: Date.now() / 1000 }).ok,
   fetchImpl = undefined,
   log = () => {},
 }) {
@@ -431,12 +432,13 @@ export function createRegistryTool({
     const { fetcher, index, quarantine } = toolsFor(registry);
     const run = (registry.ecosystem ?? "pypi") === "npm" ? runNpmHop : runRegistryHop;
     // An approval can wait for minutes: a lease revoked or expired meanwhile,
-    // or any lease above it, stops the hop before it fetches and again before
+    // or any lease above it, one whose work was stopped, or one set aside for
+    // a later turn, stops the hop before it fetches and again before
     // anything reaches the turn's workspace.
     const stillLive = () => {
       for (const id of new Set([found.leaseId, turn.leaseId])) {
-        if (!liveLease(sink, id, { now: Date.now() / 1000 }).ok) {
-          throw refuse("lease_revoked", "a lease this install runs under was revoked or expired while it waited, so nothing is fetched or delivered");
+        if (!usable(id)) {
+          throw refuse("lease_revoked", "a lease this install runs under ended, was revoked or expired while it waited, or holds work from a lease that was stopped, so nothing is fetched or delivered");
         }
       }
     };

@@ -1924,8 +1924,9 @@ from), and:
   `bytes_out` and `status` (by class, `2xx`, `4xx`, ...). Counts since it
   opened.
 - `axis.service_close`: `reason` (`closed`, `lease_ended`: no longer live
-  at the epoch it opened under, `lease_released:<why>`: its lease left the
-  sandbox, as at a turn's end, `tainted`, `idle`, `gateway_closing`),
+  at the epoch it opened under, or holding work from a lease that was stopped
+  (§12), `lease_released:<why>`: its lease left the sandbox, as at a turn's
+  end, or was set aside for a later turn (`set_aside`, §3.16), `tainted`, `idle`, `gateway_closing`),
   `stopped` (the helper stopped it), `opened_at`, `duration_s` and the
   counts.
 

@@ -1203,6 +1203,14 @@ export function createUnifiedGateway({
     return Boolean(id) && recordLeaseDependencies(sink, { lease_id: id, sources: [] }).ok === true;
   }
 
+  // Whether what runs beside the calls, an open service or an install that
+  // waited for an approval, may go on under lease `id`: as a call would, so
+  // not on a lease set aside for a later turn.
+  function leaseUsable(id) {
+    const waits = [...asideTurns.values()].some((a) => a.leaseId === id) || [...asideRows.values()].some((a) => a.entry.lease_id === id);
+    return !waits && workStands(id);
+  }
+
   // Whether a later turn may act on lease `id`: also only once it was given
   // the work's files.
   function leaseLive(id) {
@@ -1302,6 +1310,7 @@ export function createUnifiedGateway({
     });
     turnAuthority = null;
     void leaseCgroups?.release(leaseId);
+    serviceTool?.released(leaseId, "set_aside");
     log(`turn ${lastMintedTurn}: lease ${leaseId} set aside for up to ${asideMs / 1000}s`);
     return { waits: true, under, held: kept.filter((id) => id !== leaseId) };
   }
@@ -3674,6 +3683,7 @@ export function createUnifiedGateway({
         runTool,
         fresh: (leaseId) => sandboxing.executor?.fresh?.(leaseId) ?? false,
         route: (itemOf, authority) => routeTool(itemOf, authority),
+        usable: leaseUsable,
         fetchImpl: registryFetch,
         log,
       });
@@ -3699,6 +3709,7 @@ export function createUnifiedGateway({
         isTainted,
         ownerKnown: () => Boolean(door?.isBound()) && identity.userSource === "kernel",
         currentTurn: () => currentTurn,
+        usable: leaseUsable,
         // The turn's lease as a run call would have it: the session, the turn's lease, its seeded directory.
         prepare: async () => {
           await ensureSession();

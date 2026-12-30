@@ -16,7 +16,7 @@ import { SessionIdentity } from "./tool_plane/identity.js";
 const SERVICES = [{ audience: "services", scopes: [] }];
 const URL_WITH_TOKEN = "http://127.0.0.1:41234/?gas_service_token=secret-token";
 
-function world({ egress = SERVICES, tainted = false, owner = true, approve = "approved", receipt = { ok: true, command_id: "service:s1:r1" }, start = { ok: true, report: { uid: 10100 } }, policyVerified = true, approver = true, recorded = true, now = () => Date.now() } = {}) {
+function world({ egress = SERVICES, tainted = false, owner = true, approve = "approved", receipt = { ok: true, command_id: "service:s1:r1" }, start = { ok: true, report: { uid: 10100 } }, policyVerified = true, approver = true, recorded = true, now = () => Date.now(), usable = undefined } = {}) {
   const leases = new Map([["L-turn", { lease_id: "L-turn", state: "ACTIVE", lease_epoch: 1, egress }]]);
   const identity = new SessionIdentity({ AXIS_SESSION: "s1", AXIS_USER: "alice" });
   identity.lineage = { lease_id: "L-turn", campaign_id: "root1", lease_epoch: 1, policy_digest: "sha256:p" };
@@ -73,6 +73,7 @@ function world({ egress = SERVICES, tainted = false, owner = true, approve = "ap
     ownerKnown: () => owner,
     currentTurn: () => 3,
     prepare: async () => ({ call: identity.forCall(), policyPath: "/policies/execute_local.yaml", policyVerified, limits: null }),
+    ...(usable ? { usable } : {}),
     createPort: () => {
       const port = { closed: false, active: now() };
       ports.push(port);
@@ -246,6 +247,21 @@ test("a service closes when its lease leaves the sandbox, is no longer live, the
   clock += 1800 * 1000;
   await wait(50);
   assert.equal(idle.rows("close")[0]?.reason, "idle");
+});
+
+test("a service closes when its lease holds work that was stopped, and none opens on a lease no call could run on any more", async () => {
+  let usable = true;
+  const w = world({ usable: () => usable });
+  await w.tool.openService(WEB);
+  await wait(50);
+  assert.equal(w.tool.view().length, 1);
+  usable = false;
+  await wait(50);
+  assert.deepEqual([w.rows("close")[0]?.reason, w.stopped, w.ports[0].closed], ["lease_ended", ["web"], true], "its own lease is still ACTIVE");
+
+  const waited = world({ usable: () => false });
+  assert.match(await waited.tool.openService(WEB), /holds work from a lease that was stopped while the approver decided/);
+  assert.deepEqual([waited.approvals.length > 0, waited.receipts, waited.started], [true, [], []]);
 });
 
 test("a service whose open the ledger does not take is stopped, and the model is told", async () => {
