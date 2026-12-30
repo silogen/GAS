@@ -270,8 +270,9 @@ test("broker: intent and receipt name the authority log position the admit saw",
     assert.deepEqual(intents[0].authority, before);
     assert.equal(atRow.head, before.head);
     assert.ok(revoke.seq > intents[0].authority.seq, "the admitted call was decided before the revoke");
-    // No witness here: the order holds, the proof is not yet witnessed.
-    assert.equal(proof.verdict, VERDICT.notWitnessed);
+    // No witness here: the order holds, but nothing outside the desk shows it.
+    assert.equal(proof.verdict, VERDICT.notProven);
+    assert.deepEqual(proof.gaps.map((g) => g.condition), ["witness_key", "witness_latest", "revoke_witnessed", "checks_witnessed"]);
     assert.equal(proof.effects.checked, 1);
     assert.equal(proof.effects.unstamped, 0);
     assert.deepEqual(proof.effects.violations, []);

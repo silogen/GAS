@@ -35,6 +35,7 @@ import {
   SERVICE_RECEIPT_PREFIX,
   SERVICES_AUDIENCE,
   attachTerminal as attachTerminalChecked,
+  authorityAt,
   checkTerminal as checkTerminalChecked,
   detachTerminal as detachTerminalChecked,
   liveLease,
@@ -797,6 +798,7 @@ export function commitHarnessStart(sink, { identity, harness_sha256 } = {}) {
       lease_epoch,
       identity: identity.identityBlock(),
       harness_sha256: digest,
+      ...authorityAt(sink),
     });
     return { ok: true, reason: null, command_id };
   });
@@ -845,6 +847,7 @@ export function commitServiceStart(sink, { identity, service_sha256 } = {}) {
       lease_epoch,
       identity: identity.identityBlock(),
       service_sha256: digest,
+      ...authorityAt(sink),
     });
     return { ok: true, reason: null, command_id };
   });

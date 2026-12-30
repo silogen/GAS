@@ -67,6 +67,16 @@ export function liveLease(sink, lease_id, { now = null } = {}) {
 }
 
 /**
+ * `{authority: {seq, head}}`, the authority log position a check is taken at,
+ * for the event that records it. Read in the check's own write transaction.
+ * shared/revocation_proof.js orders the check against a revoke by it.
+ */
+export function authorityAt(sink) {
+  const authority = sink.leases?.()?.authorityTip?.() ?? null;
+  return authority ? { authority } : {};
+}
+
+/**
  * The policy digests a lease may run under: the policy its envelope selects
  * now, with and without its AXIS capabilities, and the ReadOnly floor every
  * call may fall back to. Not the digest minted on the lease: a policy that
@@ -129,7 +139,6 @@ export function redeemReceipt(
     if (!sink.redeemReceiptNested({ command_id: cid, policy_digest: digest, at: now })) {
       return refuse("receipt_spent");
     }
-    const authority = sink.leases()?.authorityTip?.() ?? null;
     sink.insertEvent({
       event: "axis.receipt.redeemed",
       time: now,
@@ -140,7 +149,7 @@ export function redeemReceipt(
       lease_epoch: handle.lease_epoch,
       policy_digest: digest,
       ...(bound ? { argv_sha256: bound } : {}),
-      ...(authority ? { authority } : {}),
+      ...authorityAt(sink),
     });
     return { ok: true, reason: null, lease_id: lid, envelope: live.row.envelope ?? null, policy_digest: digest };
   });
@@ -185,6 +194,7 @@ export function redeemHarness(
       lease_id: handle.lease_id,
       lease_epoch: handle.lease_epoch,
       harness_sha256: digest,
+      ...authorityAt(sink),
     });
     return { ok: true, reason: null, lease_id: handle.lease_id };
   });
@@ -239,6 +249,7 @@ export function redeemService(
       lease_epoch: handle.lease_epoch,
       policy_digest: policy,
       service_sha256: digest,
+      ...authorityAt(sink),
     });
     return { ok: true, reason: null, lease_id: lid, policy_digest: policy };
   });
@@ -276,6 +287,7 @@ export function attachTerminal(sink, { session, lease_id, uid, sandbox_id, rows,
       uid,
       sandbox_id: sandbox,
       size: { rows, cols },
+      ...authorityAt(sink),
     });
     return { ok: true, reason: null, lease_id: lid, lease_epoch: live.row.lease_epoch };
   });
@@ -354,7 +366,12 @@ export function checkTicket(sink, msg = {}, { now = Date.now() / 1000 } = {}) {
     if (frozen.writer_lease_id === handle.lease_id) return refuse("writer_is_publisher");
     const writer = liveLease(sink, frozen.writer_lease_id);
     if (!writer.ok) return refuse(`writer_${writer.reason}`);
-    return { ok: true, reason: null, scope: { purpose: "fetch", command_id: cid, campaign_id: campaign } };
+    return {
+      ok: true,
+      reason: null,
+      leases: [handle.lease_id, frozen.writer_lease_id],
+      scope: { purpose: "fetch", command_id: cid, campaign_id: campaign },
+    };
   }
   if (purpose === "push") {
     const grant = sink.publishGrant(cid);
@@ -369,6 +386,7 @@ export function checkTicket(sink, msg = {}, { now = Date.now() / 1000 } = {}) {
     return {
       ok: true,
       reason: null,
+      leases: [grant.publish_lease_id, grant.writer_lease_id],
       scope: {
         purpose: "push",
         command_id: cid,
@@ -411,6 +429,7 @@ export function checkPullRequest(sink, { approval_id, repo, base, head, head_sha
   return {
     ok: true,
     reason: null,
+    leases: [rec.held_lease_id],
     scope: { purpose: "pull_request", approval_id: id, repo: dest.repo, repository_id: dest.repository_id, base, head, head_sha, digest },
   };
 }
@@ -463,5 +482,5 @@ export function checkFileGrant(
   if (!publisher.ok) return refuse(publisher.reason);
   const writer = liveLease(sink, grant.writer_lease_id);
   if (!writer.ok) return refuse(`writer_${writer.reason}`);
-  return { ok: true, reason: null };
+  return { ok: true, reason: null, leases: [grant.publish_lease_id, grant.writer_lease_id] };
 }

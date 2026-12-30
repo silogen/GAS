@@ -208,6 +208,106 @@ test("a revoke while the witness is down still holds, is reported unwitnessed, a
   });
 });
 
+test("a revoke the TPM does not sign for is reported unwitnessed, and witnessed once it signs again", async () => {
+  await withWorld(async (w) => {
+    let broken = false;
+    const signer = {
+      keyId: w.signer.keyId,
+      alg: w.signer.alg,
+      sign: async (bytes) => {
+        if (broken) throw new Error("tpm2_sign: exit 1");
+        return w.signer.sign(bytes);
+      },
+    };
+    const { sink, cp, events } = w.openDesk({ signer });
+    w.enrollDesk(cp.ledgerId);
+    sink.applyLeaseCommand({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R" });
+    await cp.start();
+
+    broken = true;
+    assert.equal(sink.applyLeaseCommand({ command_id: "revoke:R", op: LEASE_OP.revoke, lease_id: "R" }).ok, true);
+    await assert.rejects(cp.revoked(), /tpm2_sign/);
+    const told = events.filter((e) => e.name === "axis.ledger.revoke_unwitnessed");
+    assert.deepEqual(told.map((e) => [e.seq, e.authority_size, e.error]), [[null, 2, "tpm2_sign: exit 1"]]);
+    assert.match(sink.health().lastError, /revoke checkpoint: tpm2_sign/);
+
+    broken = false;
+    await cp.tick("interval");
+    assert.ok(cp.witnessFor(2), "the next timed checkpoint has the revoke");
+  });
+});
+
+test("a 5xx is no answer: the same checkpoint goes again, timed ticks waiting longer each time, a revoke at once", async () => {
+  await withWorld(async (w) => {
+    let t = 1_000_000;
+    let mode = "up";
+    let posts = 0;
+    const fetchImpl = async (url, init) => {
+      if (init.method !== "POST" || mode === "up") return globalThis.fetch(url, init);
+      posts += 1;
+      // The witness took it, and the proxy in front lost the answer.
+      if (mode === "lost") await globalThis.fetch(url, init);
+      return new Response("<html>Service Unavailable</html>", { status: 503 });
+    };
+    const { sink, cp, events } = w.openDesk({ witness: new WitnessClient({ url: w.url, fetchImpl }), now: () => t });
+    w.enrollDesk(cp.ledgerId);
+    sink.applyLeaseCommand({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R" });
+    await cp.start();
+
+    mode = "lost";
+    sink.applyLeaseCommand({ command_id: "revoke:R", op: LEASE_OP.revoke, lease_id: "R" });
+    assert.equal(await cp.revoked(), null);
+    assert.equal(cp.health().refused, null);
+    assert.match(cp.health().last_error, /http 503/);
+    assert.equal(events.filter((e) => e.name === "axis.ledger.revoke_unwitnessed").length, 1);
+    assert.equal(events.filter((e) => e.name === "axis.ledger.witness_refused").length, 0);
+    const held = w.store.latest(cp.ledgerId).seq;
+
+    mode = "down";
+    for (const wait of [30, 60, 120, 240, 300, 300]) {
+      const before = posts;
+      t += wait - 1;
+      await cp.tick("interval");
+      assert.equal(posts, before, `not before ${wait} s`);
+      t += 1;
+      await cp.tick("interval");
+      assert.equal(posts, before + 1, `once ${wait} s have passed`);
+    }
+
+    // Another revoke does not wait for the timer.
+    mode = "up";
+    sink.applyLeaseCommand({ command_id: "mint:S", op: LEASE_OP.mint, lease_id: "S" });
+    sink.applyLeaseCommand({ command_id: "revoke:S", op: LEASE_OP.revoke, lease_id: "S" });
+    assert.ok(await cp.revoked());
+    assert.equal(cp.witnessFor(2).seq, held, "the one it already had was confirmed, not refused as a fork");
+    assert.equal(cp.health().witnessed_seq, cp.health().last_seq);
+    assert.deepEqual(w.store.alarms({ ledgerId: cp.ledgerId }), []);
+  });
+});
+
+test("a 4xx is the witness's verdict: nothing is sent again", async () => {
+  await withWorld(async (w) => {
+    let posts = 0;
+    let refuse = false;
+    const fetchImpl = async (url, init) => {
+      if (init.method !== "POST" || !refuse) return globalThis.fetch(url, init);
+      posts += 1;
+      return Response.json({ ok: false, alarm: "fork" }, { status: 409 });
+    };
+    const { sink, cp, events } = w.openDesk({ witness: new WitnessClient({ url: w.url, fetchImpl }) });
+    w.enrollDesk(cp.ledgerId);
+    await cp.start();
+    refuse = true;
+    work(sink);
+    await cp.tick("manual");
+    work(sink);
+    await cp.tick("manual");
+    assert.equal(posts, 1);
+    assert.equal(cp.health().refused.alarm, "fork");
+    assert.equal(events.filter((e) => e.name === "axis.ledger.witness_refused").length, 1);
+  });
+});
+
 test("idle ticks skip until the heartbeat is due", async () => {
   await withWorld(async (w) => {
     let t = 1_000_000;

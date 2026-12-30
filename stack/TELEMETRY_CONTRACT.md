@@ -1394,7 +1394,8 @@ Written by the broker process itself, in the transaction they record:
 
 - **`axis.ticket.checked`:** a service asked the broker whether a ticket is
   good. `kind`, `purpose`, `command_id` or `grant_id`, `ok`, `reason`,
-  `authority` (the authority log position it was answered at, §17).
+  `authority` (the authority log position it was answered at, §17) and, on a
+  yes to a `ticket` or `file` question, `leases` (the leases it was given on).
   Purpose `pull_request` carries `approval_id` (`broker/checks.js`
   checkPullRequest; a yes spends it). Kind
   `person` is the credential proxy asking before it hands a session a
@@ -1449,7 +1450,8 @@ Written by the broker process itself, in the transaction they record:
 - **`axis.harness.intent`:** the broker issued a receipt to start the
   session's harness in its sandbox, under the lease the session is bound to.
   `identity`, `command_id`, `handle_id`, `lease_id`, `campaign_id`,
-  `lease_epoch`, `harness_sha256` (the digest of exactly what will start).
+  `lease_epoch`, `harness_sha256` (the digest of exactly what will start),
+  `authority` (§17), as on the next three and `axis.terminal.attach`.
 - **`axis.harness.redeemed`:** the helper redeemed that receipt, once, right
   before starting the harness. `identity.session`, `command_id`, `handle_id`,
   `lease_id`, `lease_epoch`, `harness_sha256`.
@@ -3644,13 +3646,19 @@ position it was taken at, `authority: {seq, head}` (the last record's `seq`
 and `head`, read in the check's own write transaction or, in the broker, on
 its one request thread): `axis.toolcall.intent` and its run receipt (the
 admit), `axis.receipt.redeemed` (the redeem right before exec),
-`axis.ticket.checked` (the credential proxy's and file hop's question) and
-`axis.staging.fence` (the writer ordering a staged version against
-revocation). A revoke at a higher `seq` came after that check; at a lower or
+`axis.harness.intent` and `axis.harness.redeemed`, `axis.service.intent` and
+`axis.service.redeemed` (a start's receipt and its redeem),
+`axis.terminal.attach`, `axis.ticket.checked` (the credential proxy's and file
+hop's question) and `axis.staging.fence` (the writer ordering a staged version
+against revocation). Every other event only the broker writes is listed, with
+why it is not a check, in `shared/revocation_proof.js` `NOT_CHECKS`. A revoke at a higher `seq` came after that check; at a lower or
 equal one, the check saw it (`scripts/verify_revocation.mjs`). The revoked
 lease's cone is it and every lease minted under it, sub-agents and their
-turns included. A check in the cone with no `authority`, or any check whose
-`head` is not the log's at its `seq`, makes the verdict `broken`. Publish grants are `admission` records at mint
+turns included. Any check whose `head` is not the log's at its `seq` makes the
+verdict `broken`. A check in the cone with no `authority` was written before
+the desk recorded it: a cosigned checkpoint that has the check and not the
+revoke shows it came first, and otherwise the verdict is at most `not_proven`.
+Publish grants are `admission` records at mint
 (`grant.mint`) and apply (`grant.apply`). `shared/authority_log.vectors.json`
 pins the bytes.
 
@@ -3754,13 +3762,30 @@ witness with a consistency proof from the last one the witness accepted.
 The witness's cosignature on the first checkpoint whose authority log reaches
 a revoke's `seq` is that revoke's receipt: the record was in the witness's
 hands by its `witnessed_at`. `scripts/verify_revocation.mjs --lease <id>
---witness-key <pem> --witness-url <url>` checks it offline against the pinned
-witness key and the witness's latest checkpoint for the ledger, with every
-check on that lease and the leases under it (verdict `holds`, `violated`,
-`not_witnessed`, `no_revoke` or `broken`). Without the key a forged checkpoint
-passes, and without the latest checkpoint a ledger cut back to an older one
-passes; missing either, the verdict is at most `not_witnessed` and
-`not_shown` names what was not checked.
+--witness-key <pem> --witness-url <url>` checks it against the pinned witness
+key and the witness's latest checkpoint for the ledger, with every check on
+that lease and the leases under it. The worst verdict wins, and `holds` only
+when every condition was shown:
+
+| Verdict | Exit | Means |
+| --- | --- | --- |
+| `broken` | 1 | The evidence contradicts itself or the witness: the hash chain, a stamp's head, rows that differ from a witnessed checkpoint, a live ledger with fewer rows than the witness holds, a checkpoint of another ledger or not cosigned by the pinned key |
+| `violated` | 1 | After the revoke: a check that said yes, a lease or publish grant minted in the cone, an apply that landed though the broker had refused it, or one with no check at all |
+| `not_proven` | 2 | Nothing contradicts the revoke, but `gaps` names a condition not shown: no key, no latest checkpoint or a saved one older than `--max-age-s`, a copy that lags the witness (take a newer one), a revoke or check no checkpoint has yet, a yes that names no lease |
+| `no_revoke` | 2 | The ledger is complete against the witness and has no revoke of this lease |
+| `holds` | 0 | Every condition was shown |
+
+Exit 3 is a question that could not be asked: arguments, an empty or
+unreadable key, no such ledger or checkpoint file. The key is IT's to hand
+out, never the ledger's; `witness_key_id` is its fingerprint. `revoke.desk_time`
+is in no hash and is only the desk's word: the time the witness vouches for is
+`witness.witnessed_at`. A turn's end is recorded as a revoke (its record names
+the command `turn-end:<lease>`), and a later turn may release what it had
+staged: that `axis.staging.fence` is listed under `turn_releases` and is no
+violation, if nothing the turn's lease was minted under had been revoked and no
+separate stop of it came first. A push the remote turned down also spends its grant
+(`grant.apply`): it is listed under `not_landed`, by the outcome in
+`publish_grants` held to the digest in the log.
 `merkle_tiles` / `merkle_state` cache subtree hashes; a rolling audit re-reads
 rows against them on timed checkpoints, not on a revoke's, which goes to the
 witness first. `ledger_meta.ledger_id` is the id IT enrolls.
@@ -3779,10 +3804,10 @@ extends what it already holds. Alarms: `not_enrolled`, `unknown_key`,
 | `axis.ledger.integrity` | Start found problems: `problems[]` (row counts vs tree, checkpoint chain, rollback, fork, a witness holding nothing for a ledger it acknowledged; in production also a witness that could not vouch for the ledger) |
 | `axis.ledger.rollback_override` | Started despite those, with `LEDGER_ROLLBACK_OVERRIDE`: `reason`, `problems[]` |
 | `axis.ledger.audit_failed` | The rolling audit found a row that differs from what was checkpointed: `log`, `leaf`, `row_key`, `problem` (also self-reported to the witness; held and resent while the witness is unreachable) |
-| `axis.ledger.witness_refused` | The witness refused a checkpoint: `seq`, `alarm`, `detail`. Submission stops until restart |
+| `axis.ledger.witness_refused` | The witness refused a checkpoint (a 4xx): `seq`, `alarm`, `detail`. Submission stops until restart. No answer, or a 5xx from it or a proxy, is not a refusal: the same checkpoint is sent again, by the timed ticks after 30 s doubling to at most 300 s, and by the next revoke at once |
 | `axis.ledger.witness_unreachable` | Start could not ask the witness for its latest checkpoint: `error`. Production then refuses to start unless `LEDGER_ROLLBACK_OVERRIDE` names a reason |
 | `axis.ledger.witness_untrusted` | A witness answer was not cosigned by `LEDGER_WITNESS_PUBKEY_FILE`: `seq`. At start, production then refuses as above |
-| `axis.ledger.revoke_unwitnessed` | A revoke's checkpoint was not acknowledged by the witness: `seq`, `authority_size`, `error`. The revoke holds regardless; the checkpoint is sent with the next ones |
+| `axis.ledger.revoke_unwitnessed` | A revoke's checkpoint was not acknowledged by the witness, or could not be made (the TPM did not sign; `seq` is then null): `seq`, `authority_size`, `error`. The revoke holds regardless; the checkpoint is sent, or made, with the next ones |
 | `axis.gateway.layout` | A gateway started as a program: `layout` (`system` or `user`), `uid`, `code_root`. `user` is a run the desk user could change (`shared/gas_layout.js`) |
 | `broker.authority_manifest` | The broker started under the signed authority manifest it accepted (`GAS_AUTHORITY_MANIFEST`, `shared/authority_manifest.js`): `version`, `manifest_digest`, `key_id`, `created_at`, `created_by`, `floor` (the lowest version it would take: the anchors' `min_version` or the highest version these rows already hold) and `files` (each authority file's `sha256:` as the manifest names it). Every lease it mints carries `version`. A later start refuses a lower version, and a different manifest under a version already recorded |
 

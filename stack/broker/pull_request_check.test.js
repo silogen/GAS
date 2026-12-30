@@ -146,6 +146,7 @@ test("checkPullRequest: exactly what was approved, unexpired, once, under a live
     assert.deepEqual(ok, {
       ok: true,
       reason: null,
+      leases: ["held-1"],
       scope: { purpose: "pull_request", approval_id: "pr1", repo: "octocat/hello", repository_id: 1, base: "main", head: "agent/fix-42", head_sha: SHA, digest: DIGEST },
     });
     assert.equal(checkPullRequest(sink, ask).reason, "approval_used", "spent by the first yes");

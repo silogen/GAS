@@ -91,9 +91,13 @@ function kvmUsable() {
   }
 }
 
+/** Every daemon started, stopped before this process exits however it does. */
+const daemons = [];
+
 /** Starts a daemon and resolves once every path in `ready` exists. */
 function startDaemon(name, cmd, args, env, ready, logPath, timeoutMs) {
   const child = spawn(cmd, args, { env, stdio: ["ignore", "ignore", "pipe"] });
+  daemons.push(child);
   child.stderr.on("data", (c) => appendFileSync(logPath, c));
   return new Promise((resolve, reject) => {
     const deadline = Date.now() + timeoutMs;
@@ -103,10 +107,13 @@ function startDaemon(name, cmd, args, env, ready, logPath, timeoutMs) {
         resolve(child);
       } else if (Date.now() > deadline) {
         clearInterval(tick);
-        child.kill("SIGTERM");
         reject(new Error(`${name} did not start in ${timeoutMs} ms (${logPath})`));
       }
     }, 100);
+    child.once("error", (e) => {
+      clearInterval(tick);
+      reject(e);
+    });
     child.once("exit", (code) => {
       clearInterval(tick);
       reject(new Error(`${name} exited ${code} (${logPath})`));
@@ -153,12 +160,22 @@ function rewrittenCopy(ledger, path, commandIds) {
   }
 }
 
+/** SIGTERM, then SIGKILL if it is still there after 10 s. */
 function stop(child) {
-  if (!child || child.exitCode !== null) return Promise.resolve();
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
   return new Promise((done) => {
-    child.once("exit", () => done());
+    const kill = setTimeout(() => child.kill("SIGKILL"), 10_000);
+    child.once("exit", () => {
+      clearTimeout(kill);
+      done();
+    });
     child.kill("SIGTERM");
   });
+}
+
+/** The last started first: the helper redeems at the broker. */
+async function stopDaemons() {
+  for (const d of [...daemons].reverse()) await stop(d);
 }
 
 /** Stand-in for `axis run --policy P -- argv`, as isolation_sandbox/scripts/e2e-local.sh. */
@@ -234,7 +251,6 @@ async function main() {
   enroll(store, { ledgerId, publicKeyPem: deskKey, desk: "broker-race", by: "broker_revocation_race" });
 
   const readOnly = policyPathForEnvelope(ENVELOPE.ReadOnly, AUTHORITY_ENV);
-  const daemons = [];
   const brokerd = await startDaemon(
     "brokerd",
     process.execPath,
@@ -257,7 +273,6 @@ async function main() {
     join(out, "broker.log"),
     15_000,
   );
-  daemons.push(brokerd);
 
   const helperSocket = join(run, "helper.sock");
   const backend = haveVm
@@ -283,9 +298,7 @@ async function main() {
       backend,
     }),
   );
-  daemons.push(
-    await startDaemon("sandbox-helper", helperBin, ["--config", join(run, "helper.json")], { PATH: process.env.PATH, HOME: process.env.HOME, RUST_LOG: "warn" }, [helperSocket], join(out, "helper.log"), 120_000),
-  );
+  await startDaemon("sandbox-helper", helperBin, ["--config", join(run, "helper.json")], { PATH: process.env.PATH, HOME: process.env.HOME, RUST_LOG: "warn" }, [helperSocket], join(out, "helper.log"), 120_000);
   process.stderr.write(`backend ${backend.kind}${haveVm ? "" : " (fallback, not isolated)"}, signer ${tpm ? "tpm" : "software"}\n`);
 
   const reader = new Database(broker.ledger, { readonly: true });
@@ -393,18 +406,19 @@ async function main() {
     Object.assign(row, {
       verdict: proof.verdict,
       witness_latest: proof.witness_latest?.seq ?? null,
-      revoke_to_witness_ms: proof.witness?.revoke_to_witness_s != null ? r3(proof.witness.revoke_to_witness_s * 1000) : null,
+      revoke_to_witness_ms: proof.witness?.after_desk_time_s != null ? r3(proof.witness.after_desk_time_s * 1000) : null,
       checkpoint_reason: proof.witness?.reason ?? null,
       checks: proof.effects?.checked ?? 0,
       unstamped: proof.effects?.unstamped ?? null,
       violations: proof.effects?.violations ?? [],
       problems: proof.problems,
+      gaps: proof.gaps,
     });
     verdicts.set(row.verdict, (verdicts.get(row.verdict) ?? 0) + 1);
     appendFileSync(join(out, "trials.jsonl"), `${JSON.stringify(row)}\n`);
   }
   reader.close();
-  for (const d of daemons.reverse()) await stop(d);
+  await stopDaemons();
 
   const first = rows[0];
   const keyArgs = ["--lease", first.root, "--witness-key", witnessKeyFile, "--witness-url", witnessUrl];
@@ -442,10 +456,15 @@ async function main() {
   };
   writeFileSync(join(out, "summary.json"), `${JSON.stringify(summary, null, 2)}\n`);
   process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
-  process.exit(bad.length || !cliOk ? 1 : 0);
+  return bad.length || !cliOk ? 1 : 0;
 }
 
-main().catch((e) => {
+for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]]) {
+  process.once(signal, () => stopDaemons().finally(() => process.exit(code)));
+}
+const code = await main().catch((e) => {
   process.stderr.write(`${e.stack || e}\n`);
-  process.exit(2);
+  return 2;
 });
+await stopDaemons();
+process.exit(code);
