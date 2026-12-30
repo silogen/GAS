@@ -256,7 +256,7 @@ def draw(paper):
         ("6  the gateway asks the helper to run it (with receipt from 5)", False),
         ("7  the helper redeems the receipt with the broker", False),
         ("8  only then the runner starts it under AXIS", False),
-        ("or, for an effect (git push, file, mail, SQL), never run in the VM:", True),
+        ("or, for an effect outside the workspace (git push, file, mail, SQL), never run in the VM:", True),
         ("9a  a git push or pull request goes to the credential proxy", False),
         ("9b  a file, mail or SQL effect goes to an applier (not yet routed)", False),
         ("10  the credential proxy (9a) or the file applier (9b) asks the broker", False),

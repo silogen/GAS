@@ -85,7 +85,7 @@ cloud Devin can send its model calls through a gateway on this machine:
 
 ## Architecture
 
-![GAS architecture: the harness in the session microVM reaches the gateway only through the sandbox helper; the broker mints each turn's lease from the signed catalog, admits each call, writes it to the SQLite ledger and returns a receipt that the helper redeems before the runner starts the call under AXIS; the credential proxy and appliers perform effects; the witness cosigns ledger checkpoints.](./stack/assets/architecture.svg)
+![GAS architecture: the harness in the session microVM reaches the gateway only through the sandbox helper; the broker mints each turn's lease from the signed catalog, admits each call, writes it to the SQLite ledger and returns a receipt that the helper redeems before the runner starts the call under AXIS; the credential proxy performs git effects; the file, mail and SQL appliers are built but not used yet; the witness cosigns ledger checkpoints.](./stack/assets/architecture.svg)
 
 Each host service runs under its own account. The lettered steps happen once
 per turn, the numbered steps for each tool call. Each component is described

@@ -221,7 +221,7 @@
   <text x="580" y="1318" font-size="12.5" fill="#1b2733" font-weight="normal" text-anchor="start" xml:space="preserve">6  the gateway asks the helper to run it (with receipt from 5)</text>
   <text x="580" y="1338" font-size="12.5" fill="#1b2733" font-weight="normal" text-anchor="start" xml:space="preserve">7  the helper redeems the receipt with the broker</text>
   <text x="580" y="1358" font-size="12.5" fill="#1b2733" font-weight="normal" text-anchor="start" xml:space="preserve">8  only then the runner starts it under AXIS</text>
-  <text x="580" y="1378" font-size="12.5" fill="#1d4f91" font-weight="bold" text-anchor="start" xml:space="preserve">or, for an effect (git push, file, mail, SQL), never run in the VM:</text>
+  <text x="580" y="1378" font-size="12.5" fill="#1d4f91" font-weight="bold" text-anchor="start" xml:space="preserve">or, for an effect outside the workspace (git push, file, mail, SQL), never run in the VM:</text>
   <text x="580" y="1398" font-size="12.5" fill="#1b2733" font-weight="normal" text-anchor="start" xml:space="preserve">9a  a git push or pull request goes to the credential proxy</text>
   <text x="580" y="1418" font-size="12.5" fill="#1b2733" font-weight="normal" text-anchor="start" xml:space="preserve">9b  a file, mail or SQL effect goes to an applier (not yet routed)</text>
   <text x="580" y="1438" font-size="12.5" fill="#1b2733" font-weight="normal" text-anchor="start" xml:space="preserve">10  the credential proxy (9a) or the file applier (9b) asks the broker</text>
