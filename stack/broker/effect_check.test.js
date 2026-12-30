@@ -230,13 +230,13 @@ test("the check refuses a destination that is not the publish lease's, and one t
 });
 
 /** An sql and a mail applier on their own catalog, each asking `socketPath`. */
-async function appliersHere(t, { socketPath, sql, mail }) {
+async function appliersHere(t, { socketPath, sql, mail, timeoutMs }) {
   const dir = mkdtempSync(join(tmpdir(), "gas-effect-appliers-"));
   const catalog = { source: "t", rows: [
     role(0, "ShipSql", ENVELOPE.WriteCapable, "require_approval", [sql]),
     role(1, "ShipMail", ENVELOPE.WriteCapable, "require_approval", [mail]),
   ] };
-  const broker = brokerChecker({ socketPath });
+  const broker = brokerChecker({ socketPath, timeoutMs });
   const smtp = await startFakeSmtp();
   const sqlApplier = await startSqlApplier({ catalog, broker });
   const mailApplier = await startMailApplier({
@@ -279,7 +279,7 @@ function orderDb(root) {
     }
   };
   open((db) => db.prepare("INSERT INTO gas_effect (resource, body, version) VALUES ('order-7', 'old', 3)").run());
-  return { body: () => open((db) => db.prepare("SELECT body FROM gas_effect").get().body) };
+  return { root, body: () => open((db) => db.prepare("SELECT body FROM gas_effect").get().body) };
 }
 
 test("an applier acts when its catalog is the broker's; where they differ it changes nothing and mails no one", async (t) => {
@@ -301,19 +301,40 @@ test("an applier acts when its catalog is the broker's; where they differ it cha
   assert.deepEqual([db.body(), otherDb.body(), same.smtp.messages.map((m) => m.to)], ["approved", "old", [["alice@example.com"]]]);
 });
 
-test("an applier does nothing with an older broker, which has no such question; the mail waits", async (t) => {
+test("an applier does nothing when the broker is older, hangs, or replies garbage or half a yes; the mail waits", async (t) => {
   const b = await brokerHere(t);
-  const older = join(CATALOG_DIR, "older.sock");
-  const server = net.createServer((conn) => {
-    conn.on("error", () => {});
-    conn.once("data", (d) => conn.end(`${JSON.stringify({ id: JSON.parse(d).id, ok: false, error: "op_not_allowed" })}\n`));
-  });
-  await new Promise((resolve) => server.listen(older, resolve));
-  t.after(() => server.close());
-  const a = await appliersHere(t, { socketPath: older, sql: SQL, mail: MAIL });
-  assert.equal((await a.update(sqlGrant(b.sink, "s-sql-older"))).reason, "op_not_allowed");
-  const mail = await a.send(mailGrant(b.sink, "s-mail-older"));
-  assert.deepEqual([mail.reason, mail.status, a.smtp.messages.length], ["op_not_allowed", MAIL_STATES.confirmed, 0]);
+  const db = orderDb(mkdtempSync(join(CATALOG_DIR, "db-")));
+  const sql = { ...SQL, dest_root: db.root };
+  const line = (d, reply) => `${JSON.stringify({ id: JSON.parse(d).id, ...reply })}\n`;
+  const brokers = [
+    ["older", "op_not_allowed", (conn, d) => conn.end(line(d, { ok: false, error: "op_not_allowed" }))],
+    ["hangs", "broker_timeout", () => {}],
+    ["garbage", "broker_unavailable", (conn) => conn.write("%% not json\n")],
+    ["half", "broker_unavailable", (conn, d) => conn.end(line(d, { ok: true, check_id: "chk_x" }).slice(0, -3))],
+  ];
+  for (const [name, reason, answer] of brokers) {
+    const socketPath = join(CATALOG_DIR, `${name}.sock`);
+    const conns = new Set();
+    const asked = [];
+    const server = net.createServer((conn) => {
+      conns.add(conn);
+      conn.on("error", () => {});
+      conn.once("data", (d) => {
+        asked.push(JSON.parse(d).op);
+        answer(conn, d);
+      });
+    });
+    await new Promise((resolve) => server.listen(socketPath, resolve));
+    t.after(() => {
+      for (const conn of conns) conn.destroy();
+      server.close();
+    });
+    const a = await appliersHere(t, { socketPath, sql, mail: MAIL, timeoutMs: name === "hangs" ? 300 : 5000 });
+    assert.equal((await a.update(sqlGrant(b.sink, `s-sql-${name}`))).reason, reason, name);
+    const mail = await a.send(mailGrant(b.sink, `s-mail-${name}`));
+    assert.deepEqual([mail.reason, mail.status], [reason, MAIL_STATES.confirmed], name);
+    assert.deepEqual([asked, db.body(), a.smtp.messages.length], [["sql.check", "mail.check"], "old", 0], name);
+  }
 });
 
 test("an sql check walks the ancestry and the writer, and refuses a spent grant", async (t) => {
