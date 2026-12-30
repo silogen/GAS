@@ -96,10 +96,23 @@ test("the catalog refuses GPU passthrough when tool calls use the session sandbo
   const sandbox = { ...host, SANDBOX_SOCKET: "/run/gas-sandbox/helper.sock", HARNESS_IN_VM: "0" };
   const gpu = { rows: [row({ axis: ["gpu", "rocm"] })] };
   const mixed = { rows: [row({ label: "Other", axis: ["unknown"] }), ...gpu.rows] };
-  assert.doesNotThrow(() => assertCatalogCapabilitiesFromEnv(gpu, host));
+  assert.doesNotThrow(() => assertCatalogCapabilitiesFromEnv(gpu, host, { gpuProblem: () => null }));
   assert.throws(() => assertCatalogCapabilitiesFromEnv(gpu, sandbox), /Testing: gpu.*requires host AXIS/);
   assert.throws(() => assertCatalogCapabilitiesFromEnv(mixed, sandbox), /Testing: gpu.*requires host AXIS/);
   assert.doesNotThrow(() => assertCatalogCapabilitiesFromEnv({ rows: [row({ axis: ["rocm"] })] }, sandbox));
+});
+
+test("the catalog refuses a GPU this host does not have, naming the row and why; other rows ask for none", () => {
+  const env = { AXIS_POLICY_DIR: HALO };
+  const asked = [];
+  const gpuProblem = (devices) => {
+    asked.push(devices);
+    return "/dev/kfd is not there";
+  };
+  const gpu = { rows: [row({ axis: ["gpu", "rocm"] })] };
+  assert.throws(() => assertCatalogCapabilitiesFromEnv(gpu, env, { gpuProblem }), /catalog Testing: gpu cannot be granted on this host: \/dev\/kfd is not there/);
+  assert.deepEqual(asked, [["/dev/kfd", "/dev/dri/renderD128"]]);
+  assert.doesNotThrow(() => assertCatalogCapabilitiesFromEnv({ rows: [row({ axis: ["rocm"] })] }, env, { gpuProblem }));
 });
 
 test("the catalog's axis is a list of capability names, sorted and unique", () => {

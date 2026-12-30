@@ -29,6 +29,7 @@ import { fileURLToPath } from "node:url";
 
 import { authorityDigest } from "./authority_manifest.js";
 import { assertCatalogCapabilities, composePolicyText, loadCapabilities } from "./axis_capabilities.js";
+import { gpuDeviceProblem } from "./gpu_devices.js";
 import { normalizeAxis } from "./catalog.js";
 import { digestFile, digestText, productionAbortIfDigestMismatch } from "./policy_digest.js";
 
@@ -169,9 +170,9 @@ export function selectPolicyForLease(lineage, env = process.env, { write = true 
 /** A catalog requiring GPU passthrough must not start on the session sandbox. */
 export class GpuPassthroughBackendError extends Error {}
 
-/** Check the capability file's pin and the catalog's grants against the
- * configured execution backend. */
-export function assertCatalogCapabilitiesFromEnv(catalog, env = process.env) {
+/** Check the capability file's pin, and the catalog's grants against the
+ * configured execution backend and, for a GPU, this host's devices. */
+export function assertCatalogCapabilitiesFromEnv(catalog, env = process.env, { gpuProblem = gpuDeviceProblem } = {}) {
   const caps = loadCapabilities(policyDir(env), env);
   if (!caps.ok) throw new Error(`axis-capabilities ${caps.reason}${caps.error ? `: ${caps.error}` : ""}`);
   if (env.SANDBOX_SOCKET) {
@@ -183,6 +184,13 @@ export function assertCatalogCapabilitiesFromEnv(catalog, env = process.env) {
     }
   }
   assertCatalogCapabilities(catalog, caps.defs);
+  for (const row of catalog?.rows ?? []) {
+    for (const name of normalizeAxis(row.axis)) {
+      const def = caps.defs.get(name);
+      const problem = def?.gpu_passthrough ? gpuProblem(def.devices) : null;
+      if (problem) throw new Error(`catalog ${row.label}: ${name} cannot be granted on this host: ${problem}`);
+    }
+  }
 }
 
 /** Where composed lease policies live: beside the audit DB, outside the state

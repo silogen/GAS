@@ -795,8 +795,14 @@ topology and the amdgpu module under `/sys`, and AXIS's GPU passthrough
 (`amd.gpu_passthrough`, AXIS 0.4.0 or later), which lets the ROCm runtime set
 its threads' CPU affinity. No shipped row grants it, a ReadOnly row cannot,
 and the user the gateway runs as must be in the `render` group (`sudo usermod
--aG render <user>`, then log in again). `gpu` requires calls to run under host
-AXIS. The start gate refuses a catalog that grants GPU passthrough when
+-aG render <user>`, then log in again). The start gate refuses the row when
+`/dev/kfd` or the render node is missing, is not `amdgpu`'s or cannot be
+opened by that user. On a desk with two AMD GPUs it cannot tell which one you
+meant: check that `renderD128` is it (`ls -l /dev/dri/by-path`). A lease
+refuses the `readlinkat` that ROCm's tools find their libraries with, so where
+`/opt/rocm/lib` is not in `ld.so.conf`, set `LD_LIBRARY_PATH=/opt/rocm/lib` in
+the call. A session that taint narrows keeps the GPU (`THREAT_MODEL.md`).
+`gpu` requires calls to run under host AXIS. The start gate refuses a catalog that grants GPU passthrough when
 `SANDBOX_SOCKET` is set. Installed desks run calls in the session microVM
 even with `--harness host`, so leave `gpu` out of their catalogs.
 

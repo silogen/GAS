@@ -44,8 +44,9 @@
 //                  the render node and amd.gpu_passthrough, rocminfo finds
 //                  the GPU and a HIP kernel runs (built with hipcc when there
 //                  is one), and the shipped catalog's Testing lease finds no
-//                  GPU. The GPU checks need a user who can open /dev/kfd (sg
-//                  render).
+//                  GPU though rocminfo starts. Skipped without ROCm, or for a
+//                  user who cannot open /dev/kfd (sg render); a GPU whose
+//                  driver did not load, or a build that fails, is a failure.
 //   lease limits   Every call above already ran in its lease's own cgroup,
 //                  under the probe's delegated one. A call runs inside it,
 //                  with its envelope's limits from lease-limits.yaml:
@@ -98,11 +99,13 @@ import { createUnifiedGateway } from "../gateway/unified_server.js";
 import { LeaseCgroups } from "../gateway/tool_plane/lease_cgroups.js";
 import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
 import { defaultCatalogPath } from "../shared/catalog.js";
+import { gpuDeviceProblem } from "../shared/gpu_devices.js";
 import { ENVELOPE, selectPolicyForLease, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { loadLeaseLimits } from "../shared/lease_limits.js";
 import { digestFile } from "../shared/policy_digest.js";
 import { stateRootFromAuditDb, workspacePath } from "../shared/state_namespace.js";
+import { gpuUse, rocminfoCommand, rocminfoResult } from "./gpu_probe.mjs";
 
 const HALO = join(dirname(fileURLToPath(import.meta.url)), "..", "platforms", "halo");
 const NATIVE = join(HALO, "axis-policy-native.yaml");
@@ -150,6 +153,12 @@ async function withGateway(name, extraEnv, fn, { leaseCgroups = cgroups } = {}) 
 
 const stdoutOf = (r) => r.result?.stdout ?? "";
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
+/** `fn` in a gateway whose turn was classified to Testing by the catalog at `catalogPath`. */
+const testingTurn = (name, catalogPath, fn) =>
+  withGateway(name, { GAS_SELECTOR: "keyword", AXIS_CATALOG: catalogPath }, async (ctx) => {
+    await ctx.gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+    await fn(ctx);
+  });
 
 // A missing binary fails every call like a refused write would: rule it out first.
 const axisBin = process.env.AXIS_BIN || "axis";
@@ -426,8 +435,7 @@ try {
   const capsCommand = 'if ls /opt/rocm > "$TMPDIR/ls" 2>&1; then echo rocm=0; else echo rocm=1; fi';
   const runAs = async (name, catalogPath) => {
     let out = null;
-    await withGateway(name, { GAS_SELECTOR: "keyword", AXIS_CATALOG: catalogPath }, async ({ gw, env }) => {
-      await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+    await testingTurn(name, catalogPath, async ({ gw, env }) => {
       const r = await gw.runTool(capsCommand);
       out = { r, lease: gw.sink.leases().get(r.event.lease_id), env };
     });
@@ -484,28 +492,28 @@ int main() {
   return 0;
 }
 `;
-// rocminfo prints hundreds of lines: count its GPU agents in the call.
-const ROCMINFO_GPUS = `n=$(${ROCMINFO} 2>&1 | grep -cE 'Device Type:[[:space:]]+GPU'); echo gpus=$n`;
-const gpuAgents = (out) => Number(/^gpus=(\d+)$/m.exec(out)?.[1] ?? 0);
 const lastLine = (out) => out.trim().split("\n").pop() ?? "";
-let kfdOpens = false;
-try {
-  closeSync(openSync("/dev/kfd", "r+"));
-  kfdOpens = true;
-} catch {
-  // not in render, or no GPU
-}
+const gpu = gpuUse({ rocminfo: existsSync(ROCMINFO), open: () => closeSync(openSync("/dev/kfd", "r+")) });
+// The start gate refuses the row on a host whose GPU nodes calls could not use.
+const gpuMissing = gpuDeviceProblem(["/dev/kfd", "/dev/dri/renderD128"]);
 const gpuDir = mkdtempSync(join(tmpdir(), "lease-policy-gpu-"));
 try {
   const withGpu = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
   withGpu.rows.find((row) => row.label === "Testing").axis = ["gpu", "rocm"];
   writeFileSync(join(gpuDir, "with-gpu.json"), JSON.stringify(withGpu));
   const gate = startGate({ AUDIT_DB: join(gpuDir, "gate.db"), AXIS_CATALOG: join(gpuDir, "with-gpu.json") });
-  check(
-    gate.status === 0 && /\] OK {3}ExecuteLocal\+gpu\+rocm /.test(gate.stderr),
-    `the start gate loads and contains ExecuteLocal+gpu+rocm (exit ${gate.status})`,
-  );
-  if (gate.status !== 0) console.log(gate.stderr.trim().split("\n").map((l) => `        ${l}`).join("\n"));
+  if (gpuMissing) {
+    check(
+      gate.status === 1 && gate.stderr.includes(`gpu cannot be granted on this host: ${gpuMissing}`),
+      `the start gate refuses the row and says why: ${gpuMissing} (exit ${gate.status})`,
+    );
+  } else {
+    check(
+      gate.status === 0 && /\] OK {3}ExecuteLocal\+gpu\+rocm /.test(gate.stderr),
+      `the start gate loads and contains ExecuteLocal+gpu+rocm (exit ${gate.status})`,
+    );
+  }
+  if (gate.status !== (gpuMissing ? 1 : 0)) console.log(gate.stderr.trim().split("\n").map((l) => `        ${l}`).join("\n"));
 
   const readOnlyGpu = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
   readOnlyGpu.rows.find((row) => row.envelope === ENVELOPE.ReadOnly).axis = ["gpu"];
@@ -516,9 +524,9 @@ try {
     `it refuses a catalog that grants gpu to a ReadOnly row (exit ${refusedGate.status})`,
   );
 
-  if (!existsSync(ROCMINFO) || !kfdOpens) {
-    console.log(`  SKIP  ${existsSync(ROCMINFO) ? `${process.env.USER} cannot open /dev/kfd read-write (run under sg render)` : "no rocminfo"}: the GPU is not used`);
-  } else {
+  if (gpu.fail) check(false, gpu.fail);
+  else if (gpu.skip) console.log(`  SKIP  ${gpu.skip}: the GPU is not used`);
+  else {
     let hipAdd = null;
     if (existsSync(HIPCC)) {
       writeFileSync(join(gpuDir, "hip-add.cpp"), HIP_ADD);
@@ -527,17 +535,15 @@ try {
         timeout: 600_000,
       });
       if (built.status === 0) hipAdd = join(gpuDir, "hip-add");
-      else console.log(`  SKIP  hipcc failed (${lastLine(built.stderr || String(built.error ?? ""))}): only rocminfo is run`);
+      else {
+        check(false, `hipcc builds the HIP kernel (exit ${built.status})`);
+        console.log((built.stderr || String(built.error ?? "")).trim().split("\n").slice(-20).map((l) => `        ${l}`).join("\n"));
+      }
     } else {
       console.log("  SKIP  no hipcc: only rocminfo is run");
     }
-    const testingTurn = (name, catalogPath, fn) =>
-      withGateway(name, { LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: catalogPath }, async (ctx) => {
-        await ctx.gw.classifyRequest(newTurn("run the pytest suite and build the project"));
-        await fn(ctx);
-      });
     await testingTurn("gpu", join(gpuDir, "with-gpu.json"), async ({ gw, env, workspace }) => {
-      const r = await gw.runTool(ROCMINFO_GPUS);
+      const r = await gw.runTool(rocminfoCommand(ROCMINFO));
       const lease = gw.sink.leases().get(r.event.lease_id);
       check(
         lease?.envelope === ENVELOPE.ExecuteLocal && JSON.stringify(lease?.axis) === '["gpu","rocm"]',
@@ -551,8 +557,8 @@ try {
           ["/dev/kfd", "/dev/dri/renderD128"].every((p) => doc.filesystem.read_write.includes(p)),
         "its calls run under the composed policy, with /dev/kfd, /dev/dri/renderD128 and amd.gpu_passthrough",
       );
-      const found = gpuAgents(stdoutOf(r));
-      check(found >= 1, `rocminfo in the call finds the GPU (${found} GPU agent(s))`);
+      const found = rocminfoResult(stdoutOf(r));
+      check(found.gpus >= 1, `rocminfo in the call finds the GPU (${found.gpus} GPU agent(s)${found.gpus ? "" : `: ${found.last || r.event.outcome}`})`);
       if (hipAdd) {
         const bin = join(workspace(r.event.lease_id), "hip-add");
         copyFileSync(hipAdd, bin);
@@ -565,8 +571,10 @@ try {
       }
     });
     await testingTurn("gpu-none", defaultCatalogPath(), async ({ gw }) => {
-      const r = await gw.runTool(ROCMINFO_GPUS);
-      check(/^gpus=0$/m.test(stdoutOf(r)), `with the shipped catalog (rocm only) the same call finds no GPU (${lastLine(stdoutOf(r)) || r.event.outcome})`);
+      const r = await gw.runTool(rocminfoCommand(ROCMINFO));
+      const found = rocminfoResult(stdoutOf(r));
+      check(found.started, `with the shipped catalog (rocm only) rocminfo starts (${found.last || r.event.outcome})`);
+      check(found.started && found.gpus === 0, `and finds no GPU (${found.gpus} GPU agent(s))`);
     });
   }
 } finally {
@@ -654,11 +662,10 @@ await withGateway("limits-execlocal", { GAS_SELECTOR: "keyword" }, async ({ gw }
   );
 });
 
-// A copy of the catalog at schema_version 2 whose Testing row sets `limits`.
+// A copy of the catalog whose Testing row sets `limits`.
 function catalogWithTestingLimits(limits) {
   const dir = mkdtempSync(join(tmpdir(), "lease-policy-rowlimits-"));
   const raw = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
-  raw.schema_version = 2;
   raw.rows = raw.rows.map((r) => (r.label === "Testing" ? { ...r, limits } : r));
   const path = join(dir, "catalog.json");
   writeFileSync(path, JSON.stringify(raw, null, 2));
