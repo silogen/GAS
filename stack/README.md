@@ -6,7 +6,7 @@ SPDX-License-Identifier: MIT
 
 # Architecture deep-dive: Claude Code + Lemonade + AXIS + SQLite
 
-![GAS architecture: the harness in the session microVM reaches the gateway only through the sandbox helper; the broker mints each turn's lease from the signed catalog, admits each call, writes it to the SQLite ledger and returns a receipt that the helper redeems before the runner starts the call under AXIS; the credential proxy and appliers perform effects; the witness cosigns ledger checkpoints.](./assets/architecture.png)
+![GAS architecture: the harness in the session microVM reaches the gateway only through the sandbox helper; the broker mints each turn's lease from the signed catalog, admits each call, writes it to the SQLite ledger and returns a receipt that the helper redeems before the runner starts the call under AXIS; the credential proxy performs git effects; the file, mail and SQL appliers are built but not used yet; the witness cosigns ledger checkpoints.](./assets/architecture.svg)
 
 The **deskside secure agent gateway** governs a coding agent entirely on **one
 machine** — no orchestrator, no rack control plane. The optional **LLM router**

@@ -107,7 +107,7 @@ No other third-party source is copied into the repository.
 
 | File | Origin | License |
 |------|--------|---------|
-| `stack/assets/architecture.png` | Drawn by `stack/assets/make_architecture.py` (this repository) with Matplotlib; no third-party artwork, icons or logos | MIT |
+| `stack/assets/architecture.svg` | Written by `stack/assets/make_architecture.py` (this repository); no third-party artwork, icons or logos | MIT |
 | `stack/assets/trust-boundaries.svg` | Hand-written SVG (this repository); no third-party artwork, icons or logos | MIT |
 | `experiments/gpu_telemetry/results/20261008T180721Z/timeline.png` | The chart `experiments/gpu_telemetry/analyze.mjs` draws as `timeline.svg` (900 × 698) from AMD's own measurement run, saved as PNG; no third-party artwork, icons or logos | MIT |
 

@@ -164,6 +164,5 @@ Not shipped, not linked into anything GAS ships.
 | GitHub Actions (`actions/checkout`, `setup-node`, `setup-go`, `setup-python`, `cache`, `upload-artifact`, `download-artifact`, `attest`) | CI and release (`.github/workflows/`) | MIT |
 | Syft | The release's SPDX SBOM (`.github/workflows/release.yml`, `SYFT_VERSION`, sha256-pinned) | Apache-2.0 |
 | Rust toolchain image `rust:*-slim-bookworm` | Build stage of the guest image; not in its output | MIT / Apache-2.0 (Debian base: each package's own) |
-| Matplotlib | `stack/assets/make_architecture.py` and experiment charts | Matplotlib License (PSF-based) |
 | τ-bench, gaia | Experiments and test integrations (`experiments/tokenomics_tau_bench/`, `tests/agent_harness_integrations/gaia/`); the τ-bench samples committed in the repository are in section 1 | MIT |
 | [InjecAgent](https://github.com/uiuc-kang-lab/InjecAgent) attacker cases and [AgentDojo](https://github.com/ethz-spylab/agentdojo)'s injection template | `stack/scripts/harness_openings_redteam.mjs fetch` downloads them at the commits and sha256 pinned in its `SOURCES` into a temporary directory; they are not committed | MIT |
