@@ -14,9 +14,11 @@ import {
   LEASE_CODE,
   LEASE_OP,
   LEASE_STATE,
+  MAX_LINEAGE_DEPTH,
   walkForPublish,
   migrateLeaseAuthority,
 } from "../../../shared/lease_authority.js";
+import { liveLease } from "../../../broker/checks.js";
 
 async function withStore(fn, opts = {}) {
   const dir = await mkdtemp(join(tmpdir(), "lease-auth-"));
@@ -264,6 +266,138 @@ test("renew CAS fails on stale expected_epoch", async () => {
     });
     assert.equal(fresh.ok, true);
     assert.equal(fresh.lease.lease_epoch, 2);
+  });
+});
+
+test("revoke(L1): a lease two levels down neither renews nor mints, though its parent is still ACTIVE", async () => {
+  await withStore((store) => {
+    mint(store, "L1");
+    mint(store, "L2", "L1");
+    mint(store, "L3", "L2");
+    mint(store, "X1");
+    mint(store, "X2", "X1");
+    assert.equal(store.apply({ command_id: "revoke-L1", op: LEASE_OP.revoke, lease_id: "L1" }).ok, true);
+    assert.equal(store.get("L2").state, LEASE_STATE.ACTIVE, "a revoke marks only the lease it names");
+
+    const sub = mint(store, "L3b", "L2", "mint-L3b");
+    assert.equal(sub.ok, false);
+    assert.equal(sub.code, LEASE_CODE.parent_not_active);
+    assert.equal(sub.lease.lease_id, "L1", "the refusal names the revoked lease");
+    assert.equal(store.get("L3b"), null);
+
+    const deep = mint(store, "L4", "L3", "mint-L4");
+    assert.equal(deep.code, LEASE_CODE.parent_not_active, "three levels down too");
+
+    const renew = store.apply({ command_id: "renew-L3", op: LEASE_OP.renew, lease_id: "L3", expected_epoch: 1 });
+    assert.equal(renew.ok, false);
+    assert.equal(renew.code, LEASE_CODE.parent_not_active);
+
+    assert.equal(mint(store, "X3", "X2", "mint-X3").ok, true, "another tree is untouched");
+  });
+});
+
+test("a COMPLETING lease two levels up refuses new leases under it, and lets those below renew", async () => {
+  await withStore((store) => {
+    mint(store, "L1");
+    mint(store, "L2", "L1");
+    mint(store, "L3", "L2");
+    const busy = store.apply({ command_id: "complete-L1", op: LEASE_OP.complete, lease_id: "L1" });
+    assert.equal(busy.lease.state, LEASE_STATE.COMPLETING);
+
+    const sub = mint(store, "L3b", "L2", "mint-L3b");
+    assert.equal(sub.code, LEASE_CODE.parent_not_active);
+    const renew = store.apply({ command_id: "renew-L3", op: LEASE_OP.renew, lease_id: "L3", expected_epoch: 1 });
+    assert.equal(renew.ok, true);
+  });
+});
+
+test("a renew refused by a revoke further up records the lease that asked and names the stopped one", async () => {
+  await withStore((store, db) => {
+    mint(store, "L1");
+    mint(store, "L2", "L1");
+    mint(store, "L3", "L2");
+    assert.equal(store.apply({ command_id: "auth-L3", op: LEASE_OP.authority_change, lease_id: "L3", expected_epoch: 1 }).ok, true);
+    store.apply({ command_id: "revoke-L1", op: LEASE_OP.revoke, lease_id: "L1" });
+
+    const renew = store.apply({ command_id: "renew-L3", op: LEASE_OP.renew, lease_id: "L3", expected_epoch: 2 });
+    assert.equal(renew.code, LEASE_CODE.parent_not_active);
+    assert.equal(renew.lease.lease_id, "L3");
+    assert.equal(renew.stopped_lease_id, "L1");
+    const rowOf = (id) => db.prepare("SELECT lease_id, resulting_state, resulting_epoch FROM lease_commands WHERE command_id = ?").get(id);
+    assert.deepEqual(rowOf("renew-L3"), { lease_id: "L3", resulting_state: LEASE_STATE.ACTIVE, resulting_epoch: 2 });
+
+    const direct = store.apply({ command_id: "renew-L2", op: LEASE_OP.renew, lease_id: "L2", expected_epoch: 1 });
+    assert.equal(direct.lease.lease_id, "L2");
+    assert.equal(direct.stopped_lease_id, "L1", "a stopped parent is named the same way");
+  });
+});
+
+test("mint, renew and liveLease stop at the same chain length", async () => {
+  await withStore((store) => {
+    mint(store, "D0");
+    for (let i = 1; i <= MAX_LINEAGE_DEPTH; i += 1) assert.equal(mint(store, `D${i}`, `D${i - 1}`).ok, true, `${i} above`);
+    const last = `D${MAX_LINEAGE_DEPTH}`;
+    assert.equal(liveLease({ leases: () => store }, last).ok, true);
+    assert.equal(store.apply({ command_id: "renew-last", op: LEASE_OP.renew, lease_id: last, expected_epoch: 1 }).ok, true);
+
+    const over = mint(store, "over", last);
+    assert.equal(over.ok, false);
+    assert.equal(over.code, LEASE_CODE.not_found);
+    assert.match(over.error, /longer than 32/);
+    assert.equal(store.get("over"), null);
+  });
+});
+
+/** Leases written before the authority log, which adopts them as they are: chains no command would make. */
+async function withAdopted(rows, fn) {
+  const dir = await mkdtemp(join(tmpdir(), "lease-adopt-"));
+  const db = new Database(join(dir, "audit.db"));
+  try {
+    migrateLeaseAuthority(db);
+    const insert = db.prepare("INSERT INTO leases (lease_id, parent_lease_id, campaign_id, lease_epoch, state, created_at) VALUES (?, ?, ?, 1, ?, ?)");
+    for (const [id, parent, state = LEASE_STATE.ACTIVE] of rows) insert.run(id, parent, rows[0][0], state, Date.now() / 1000);
+    await fn(new LeaseAuthority(db));
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("a chain already too long is refused on renew, as liveLease refuses it", async () => {
+  const rows = [["D0", null]];
+  for (let i = 1; i <= MAX_LINEAGE_DEPTH + 1; i += 1) rows.push([`D${i}`, `D${i - 1}`]);
+  await withAdopted(rows, (store) => {
+    const last = `D${MAX_LINEAGE_DEPTH + 1}`;
+    assert.equal(liveLease({ leases: () => store }, last).reason, "lineage_too_deep");
+    const renew = store.apply({ command_id: "renew-last", op: LEASE_OP.renew, lease_id: last, expected_epoch: 1 });
+    assert.equal(renew.code, LEASE_CODE.not_found);
+    assert.match(renew.error, /longer than 32/);
+    assert.equal(renew.lease.lease_id, last);
+  });
+});
+
+test("a chain that loops refuses mint and renew", async () => {
+  await withAdopted([["L1", "L3"], ["L2", "L1"], ["L3", "L2"]], (store) => {
+    const sub = mint(store, "L4", "L3");
+    assert.equal(sub.code, LEASE_CODE.not_found);
+    assert.equal(sub.error, "parent chain broken");
+    assert.equal(store.get("L4"), null);
+    const renew = store.apply({ command_id: "renew-L3", op: LEASE_OP.renew, lease_id: "L3", expected_epoch: 1 });
+    assert.equal(renew.code, LEASE_CODE.not_found);
+    assert.equal(renew.error, "parent chain broken");
+  });
+});
+
+test("a COMPLETED lease two levels up refuses mint and renew", async () => {
+  await withAdopted([["L1", null, LEASE_STATE.COMPLETED], ["L2", "L1"], ["L3", "L2"]], (store) => {
+    const sub = mint(store, "L3b", "L2");
+    assert.equal(sub.code, LEASE_CODE.lease_completed);
+    assert.equal(sub.lease.lease_id, "L1");
+    assert.equal(store.get("L3b"), null);
+    const renew = store.apply({ command_id: "renew-L3", op: LEASE_OP.renew, lease_id: "L3", expected_epoch: 1 });
+    assert.equal(renew.code, LEASE_CODE.lease_completed);
+    assert.equal(renew.lease.lease_id, "L3");
+    assert.equal(renew.stopped_lease_id, "L1");
   });
 });
 

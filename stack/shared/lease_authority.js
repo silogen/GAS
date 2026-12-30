@@ -105,6 +105,8 @@ const LEASE_COLUMNS =
   "principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, authority_version, subagent_depth, plan_digest, authority_epoch, succeeds";
 
 const OPS = new Set(Object.values(LEASE_OP));
+/** The most leases there may be above one. Mint, renew and broker/checks.js liveLease refuse a longer chain. */
+export const MAX_LINEAGE_DEPTH = 32;
 
 function nowEpoch() {
   return Date.now() / 1000;
@@ -230,6 +232,7 @@ function fail(code, extra = {}) {
     lease: extra.lease ?? null,
     error: extra.error ?? code,
     candidates: extra.candidates ?? null,
+    ...(extra.stopped_lease_id ? { stopped_lease_id: extra.stopped_lease_id } : {}),
   };
 }
 
@@ -916,6 +919,38 @@ export class LeaseAuthority {
     return out.sort((a, b) => (b.last_active ?? 0) - (a.last_active ?? 0));
   }
 
+  /**
+   * The leases above `parent`, each refused as `parent` is: a revoke, expiry
+   * or end anywhere above stops what is minted or renewed under it, not only
+   * one directly above. `completing` lets a COMPLETING lease through, as renew
+   * does for the parent. Null when every one is live. `parent` counts as the
+   * first of the MAX_LINEAGE_DEPTH leases the new or renewed one may have above it.
+   */
+  #refuseAbove(parent, { completing = false } = {}) {
+    const seen = new Set([parent.lease_id]);
+    let at = parent;
+    while (at.parent_lease_id) {
+      if (seen.has(at.parent_lease_id)) {
+        return fail(LEASE_CODE.not_found, { error: "parent chain broken" });
+      }
+      if (seen.size >= MAX_LINEAGE_DEPTH) {
+        return fail(LEASE_CODE.not_found, { error: `parent chain longer than ${MAX_LINEAGE_DEPTH}` });
+      }
+      const read = this.#read(at.parent_lease_id);
+      if (read.err) return read.err;
+      at = this.#expireIfDue(read.row);
+      if (!at) return fail(LEASE_CODE.not_found, { error: "parent chain broken" });
+      seen.add(at.lease_id);
+      if (completing && at.state === LEASE_STATE.COMPLETING) continue;
+      const refused = this.#refuseNonActive(at);
+      if (refused) {
+        const code = refused.code === LEASE_CODE.not_active || refused.code === LEASE_CODE.lease_completing ? LEASE_CODE.parent_not_active : refused.code;
+        return fail(code, { lease: at, error: code });
+      }
+    }
+    return null;
+  }
+
   #refuseNonActive(row) {
     if (!row) return fail(LEASE_CODE.not_found);
     if (row.state === LEASE_STATE.EXPIRED) {
@@ -1308,6 +1343,8 @@ export class LeaseAuthority {
           { lease: parent },
         );
       }
+      const aboveRefused = this.#refuseAbove(parent);
+      if (aboveRefused) return aboveRefused;
       let walkErr = null;
       const root_id = walkRootId((id) => {
         const { row, err: e } = this.#read(id);
@@ -1407,9 +1444,16 @@ export class LeaseAuthority {
               : parentRefused.code;
           return {
             row,
-            err: fail(code, { lease: row, error: code }),
+            err: fail(code, { lease: row, error: code, stopped_lease_id: parent.lease_id }),
           };
         }
+      }
+      const aboveRefused = this.#refuseAbove(parent, { completing: true });
+      if (aboveRefused) {
+        // The lease that asked, as for a stopped parent: its lease_commands row
+        // records this lease's own state and epoch, not the stopped one's.
+        const { code, error, lease: stopped } = aboveRefused;
+        return { row, err: fail(code, { lease: row, error, stopped_lease_id: stopped?.lease_id }) };
       }
     }
     return { row, err: null };

@@ -18,7 +18,7 @@ import {
   selectPolicyForLease,
   verifyEnvelopePolicyDigest,
 } from "../shared/envelope_policy.js";
-import { LEASE_STATE } from "../shared/lease_authority.js";
+import { LEASE_STATE, MAX_LINEAGE_DEPTH } from "../shared/lease_authority.js";
 import { safeLeaseId } from "../shared/state_namespace.js";
 
 // Covers a first call that boots the sandbox and imports a large lease
@@ -33,7 +33,6 @@ export const SERVICE_RECEIPT_PREFIX = "service:";
 export const SERVICES_AUDIENCE = "services";
 
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
-const MAX_LINEAGE_DEPTH = 32;
 
 function refuse(reason) {
   return { ok: false, reason };
