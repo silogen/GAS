@@ -7,7 +7,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -22,6 +22,7 @@ import { LEASE_OP } from "../shared/lease_authority.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { loadCatalogFile, defaultCatalogPath } from "../shared/catalog.js";
 import { readHead } from "./tool_plane/workspace_seed.js";
+import { digestFile } from "../shared/policy_digest.js";
 import { askSessionDoor, projectManifest } from "./session_door.js";
 import { bringIn, pull } from "./project_client.js";
 
@@ -91,9 +92,8 @@ test("unified: a turn's catalog ordinal binds for the call; revoke Investigation
     assert.deepEqual(inv.event.output, { to_model: "shown", by: "read_scope" });
     const web = await gw.runTool("echo notes", undefined, null, 3);
     assert.equal(web.event.lease_id, research);
-    assert.equal(web.mcpText.includes("SECRET_FROM_TESTING"), false, "Research has egress: hashes, not output");
-    assert.deepEqual(web.event.output, { to_model: "hidden", reason: "egress" });
-    assert.match(web.mcpText, /\[output hidden: this ran under row "Research", not this turn's own row "Testing"/);
+    assert.ok(web.mcpText.includes("SECRET_FROM_TESTING"), "Research's egress is the gateway's, not its sandbox's: its output comes back");
+    assert.deepEqual(web.event.output, { to_model: "shown", by: "read_scope" });
     assert.equal(gw.identity.lineage.lease_id, turnLease);
     const unbound = await gw.runTool("echo notes");
     assert.equal(unbound.event.lease_id, turnLease);
@@ -140,6 +140,31 @@ test("unified: a turn's catalog ordinal binds for the call; revoke Investigation
     assert.equal(admit.authorities.some((a) => a.label === "Remediation"), false);
     assert.equal(admit.turn_lease_id, turnLease);
     db.close();
+  } finally {
+    gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("unified: a row that reads what the turn's own cannot returns digests and says which row would show it", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-auth-"));
+  const policies = join(dir, "policies");
+  cpSync(join(HERE, "../platforms/halo"), policies, { recursive: true });
+  const caps = join(policies, "axis-capabilities.yaml");
+  writeFileSync(caps, readFileSync(caps, "utf8").replace(/^\s*public: true\n/m, ""));
+  writeFileSync(join(policies, "axis-capabilities.digest"), `${digestFile(caps)}\n`);
+  const replay = join(dir, "inv.jev.json");
+  writeFileSync(replay, JSON.stringify({ replay: true, threshold: 0.7, questions: { Investigation: { noul: 0.98 }, Testing: { noul: 0.9 } } }));
+  const env = turnEnv(dir, "reads-more", { AXIS_POLICY_DIR: policies, AXIS_JEV_REPLAY: replay });
+  const gw = createUnifiedGateway({ env, exec: okExec });
+  try {
+    assert.equal((await gw.classifyRequest(TURN)).envelope, "ReadOnly");
+    const tests = await gw.runTool("echo notes", undefined, null, 1);
+    assert.equal(tests.ran, true);
+    assert.equal(tests.mcpText.includes("SECRET_FROM_TESTING"), false, "/opt/rocm, not declared public, is more than Investigation reads");
+    assert.deepEqual(tests.event.output, { to_model: "hidden", reason: "reads_more" });
+    assert.match(tests.mcpText, /\[stdout_sha256 [0-9a-f]{64}\]/);
+    assert.match(tests.mcpText, /\[output hidden: this ran under row "Testing", not this turn's own row "Investigation"/);
   } finally {
     gw.close();
     await rm(dir, { recursive: true, force: true });
@@ -691,7 +716,8 @@ test("a classified Testing turn keeps its own row on the turn lease, and a revok
     const channel = await gw.runTool("echo ON_L103", undefined, null, 1, "L103");
     assert.equal(channel.ran, true);
     assert.equal(channel.event.lease_id, "L103", "the lease channel stays on its minted sibling");
-    assert.equal(channel.mcpText.includes("SECRET_FROM_TESTING"), false, "a sibling returns hashes, not output");
+    assert.ok(channel.mcpText.includes("SECRET_FROM_TESTING"), "a sibling that reads nothing more returns its output");
+    assert.deepEqual(channel.event.output, { to_model: "shown", by: "read_scope" });
 
     const revoked = gw.sink.applyLeaseCommand({ command_id: "revoke:L103:turn", op: LEASE_OP.revoke, lease_id: "L103" });
     assert.equal(revoked.ok, true);
@@ -721,7 +747,7 @@ test("HARNESS_IN_VM classified turn: the lease channel stays on its child", asyn
     const channel = await gw.runTool("echo ON_L103", undefined, null, 1, "L103");
     assert.equal(channel.ran, true);
     assert.equal(channel.event.lease_id, "L103");
-    assert.equal(channel.mcpText.includes("SECRET_FROM_TESTING"), false);
+    assert.deepEqual(channel.event.output, { to_model: "shown", by: "read_scope" });
     const revoked = gw.sink.applyLeaseCommand({ command_id: "revoke:L103:vm", op: LEASE_OP.revoke, lease_id: "L103" });
     assert.equal(revoked.ok, true);
     const after = await gw.runTool("echo SHOULD_STOP", undefined, null, 1, "L103");

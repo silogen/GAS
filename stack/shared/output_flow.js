@@ -7,10 +7,16 @@
 // every row of the turn acts on what it says: output that carries what the
 // turn's own lease could not read would let one row pass it to another. It
 // carries nothing more when that lease reads nothing the turn's lease cannot,
-// apart from the paths its AXIS capabilities declare public, has no egress,
-// and keeps its network blocked. Then it is shown, as any result is; else, or
-// when either lease's policy cannot be read, the model gets exit and digests
-// only (tool_plane/axis.js formatToolResult).
+// apart from the paths its AXIS capabilities declare public, and keeps its
+// network blocked. Then it is shown, as any result is; else, or when either
+// lease's policy cannot be read, the model gets exit and digests only
+// (tool_plane/axis.js formatToolResult).
+//
+// A row's egress does not enter. Every shipped policy blocks the sandbox's
+// network (envelope_policy.js): a row's egress is carried out by the
+// gateway's own routes (WebFetch, WebSearch, the push hop), whose results the
+// ingress screen reads and which taint as outside content, and none of them
+// writes into a lease. A `run` under that row reads only what its policy does.
 //
 // The catalog `project` does not enter. Every lease of a work is seeded from
 // the same head (tool_plane/workspace_seed.js), and turn staging only brings a
@@ -39,8 +45,7 @@ const within = (path, dir) => path === dir || (dir.startsWith("/") && path.start
  * ran under. `publicPaths`: the row's capability paths declared public.
  * { to_model: "shown", by: "read_scope" } or { to_model: "hidden", reason }.
  */
-export function outputMayShow({ turn, row, publicPaths = [], egress = [] }) {
-  if (egress.length) return { to_model: "hidden", reason: "egress" };
+export function outputMayShow({ turn, row, publicPaths = [] }) {
   if (row.network !== "block") return { to_model: "hidden", reason: "network" };
   for (const d of turn.deny) if (!row.deny.has(d)) return { to_model: "hidden", reason: "reads_more" };
   for (const p of row.reads) {
@@ -70,12 +75,7 @@ export function outputFlow({ turnLineage, rowLineage }, env = process.env) {
     const publicPaths = caps.ok
       ? row.axis.flatMap((name) => (caps.defs.get(name)?.public ? caps.defs.get(name).read_only : []))
       : [];
-    return outputMayShow({
-      turn: turn.scope,
-      row: row.scope,
-      publicPaths,
-      egress: Array.isArray(rowLineage?.egress) ? rowLineage.egress : [],
-    });
+    return outputMayShow({ turn: turn.scope, row: row.scope, publicPaths });
   } catch {
     return { to_model: "hidden", reason: "policy_unverified" };
   }
