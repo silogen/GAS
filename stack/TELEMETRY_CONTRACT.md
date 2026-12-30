@@ -1456,8 +1456,9 @@ Written by the broker process itself, in the transaction they record:
   broker that stalls past the service's timeout still answers once it
   resumes), or when the service stopped before it acted. Whether it ran is in
   the service's own record: for a mail, the hold's `receipted` journal entry
-  (`quarantined` with reason `smtp_indeterminate`: it may have been sent); for an SQL apply, the journal's `receipt` with status `applied`, or
-  the grant's row in the database's `gas_grant_receipt`; for a push, fetch or
+  (`quarantined` with reason `smtp_indeterminate`: it may have been sent);
+  for an SQL apply, the journal's `receipt` with status `applied`, or the
+  grant's row in the database's `gas_grant_receipt`; for a push, fetch or
   pull request, the proxy's log line with the git host's status. The SQL and
   mail appliers journal the `check_id` before they act, so a yes of kind
   `sql` or `mail` whose `check_id` is not in their journal led to nothing.

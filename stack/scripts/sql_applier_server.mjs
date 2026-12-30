@@ -17,6 +17,7 @@ const catalogPath = String(process.env.SQL_APPLIER_CATALOG || defaultCatalogPath
 const catalog = loadPinnedCatalog(process.env, { path: catalogPath, log: (...a) => console.error("[sql-applier]", ...a) });
 if (!catalog) throw new Error(`sql applier: catalog ${catalogPath} did not load`);
 const broker = brokerCheckerFromEnv(process.env, { production: isProduction(process.env) });
+if (!broker) console.error("sql applier: no GAS_BROKER_PROXY_SOCKET, so updates are not checked with the broker before they run");
 const applier = await startSqlApplier({ catalog, broker });
 console.log(`SQL_APPLIER_SOCK ${applier.ticketSock}`);
 console.log(`SQL_APPLIER_CATALOG_ID ${applier.catalog_id}`);

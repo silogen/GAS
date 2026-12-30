@@ -33,6 +33,7 @@ if (!holdRoot) {
   throw new Error("no_hold_root");
 }
 const broker = brokerCheckerFromEnv(process.env, { production: isProduction(process.env) });
+if (!broker) console.error("mail applier: no GAS_BROKER_PROXY_SOCKET, so confirmed mails are not checked with the broker before they are sent");
 const applier = await startMailApplier({ catalog, smtp: { host, port }, holdRoot, autoDrain: true, broker });
 console.log(`MAIL_APPLIER_SOCK ${applier.ticketSock}`);
 console.log(`MAIL_CONFIRM_SOCK ${applier.confirmSock}`);
