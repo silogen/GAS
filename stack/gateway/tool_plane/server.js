@@ -421,15 +421,7 @@ server.tool(
     // Another row's lease: its output comes back only when it carries
     // nothing the turn's own lease could not read (shared/output_flow.js).
     if (bound && resolved.reason === "catalog_allow") {
-      call.output = outputFlow(
-        {
-          turnLineage,
-          rowLineage: call.lineage,
-          turnProject: catalogRow(turnRow)?.project ?? null,
-          rowProject: catalogRow(authority)?.project ?? null,
-        },
-        process.env,
-      );
+      call.output = outputFlow({ turnLineage, rowLineage: call.lineage }, process.env);
     }
     const unseeded = unseededReason(await seedCall(call, turnLease));
     const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);

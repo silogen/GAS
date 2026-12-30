@@ -276,13 +276,13 @@ test("sandbox: a publish row's change commits, an unnamed run goes to the local 
     assert.equal(headFile("src/a.txt"), null, "not on the head before a release");
 
     const read = await call("run", { command: "read src/a.txt" });
-    // A catalog row's result comes back as digests.
-    assert.ok(read.includes(`[stdout_sha256 ${sha256("from dev\n")}]`), "the local row's lease was brought up to the staging");
-    assert.match(read, /\[output hidden: this ran under row "Testing", not this turn's own row "Development".* run it again with authority "Development" if that row can run it\./);
+    // Testing reads nothing Development cannot, so its output comes back.
+    assert.match(read, /^from dev\n/, "the local row's lease was brought up to the staging");
+    assert.doesNotMatch(read, /output hidden|stdout_sha256/);
     const ran = events("axis.toolcall").at(-1);
     assert.equal(ran.lease_id, testing);
     assert.deepEqual(ran.route, { by: "routed", label: "Testing" });
-    assert.deepEqual(ran.output, { to_model: "hidden", reason: "project" }, "Testing's local copy is not Development's publish project");
+    assert.deepEqual(ran.output, { to_model: "shown", by: "read_scope" }, "a local row's copy comes from the same head as the publish row's");
     const up = events("axis.staging.bring_up").find((e) => e.lease_id === testing && e.writes === 1);
     assert.equal(up.via, "inbox");
     assert.ok(helper.calls.some((c) => c.op === "exec" && / -I -S -B -c '.*' inbox\/staging\/\S+$/s.test(c.command)));
@@ -295,7 +295,7 @@ test("sandbox: a publish row's change commits, an unnamed run goes to the local 
     assert.equal(events("axis.staging.undo").at(-1).via, "inbox");
     assert.equal(events("axis.staging.undo").at(-1).lease_id, testing);
     const reread = await call("run", { command: "read src/a.txt" });
-    assert.ok(reread.includes(`[stdout_sha256 ${sha256("from dev\n")}]`), "the undo wrote the staging's version back in the sandbox");
+    assert.match(reread, /^from dev\n/, "the undo wrote the staging's version back in the sandbox");
 
     const released = await call("release");
     assert.match(released, /^released: 1 file\(s\) are now the work's head \(generation 1\)/);

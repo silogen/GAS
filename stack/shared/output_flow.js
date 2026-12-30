@@ -8,9 +8,14 @@
 // turn's own lease could not read would let one row pass it to another. It
 // carries nothing more when that lease reads nothing the turn's lease cannot,
 // apart from the paths its AXIS capabilities declare public, has no egress,
-// keeps its network blocked, and works on the same project. Then it is shown,
-// as any result is; else, or when either lease's policy cannot be read, the
-// model gets exit and digests only (tool_plane/axis.js formatToolResult).
+// and keeps its network blocked. Then it is shown, as any result is; else, or
+// when either lease's policy cannot be read, the model gets exit and digests
+// only (tool_plane/axis.js formatToolResult).
+//
+// The catalog `project` does not enter. Every lease of a work is seeded from
+// the same head (tool_plane/workspace_seed.js), and turn staging only brings a
+// local row's copy up to what a publish row committed, so a local row's copy
+// holds nothing but that and what it wrote itself.
 
 import { readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
@@ -34,10 +39,9 @@ const within = (path, dir) => path === dir || (dir.startsWith("/") && path.start
  * ran under. `publicPaths`: the row's capability paths declared public.
  * { to_model: "shown", by: "read_scope" } or { to_model: "hidden", reason }.
  */
-export function outputMayShow({ turn, row, publicPaths = [], egress = [], sameProject = true }) {
+export function outputMayShow({ turn, row, publicPaths = [], egress = [] }) {
   if (egress.length) return { to_model: "hidden", reason: "egress" };
   if (row.network !== "block") return { to_model: "hidden", reason: "network" };
-  if (!sameProject) return { to_model: "hidden", reason: "project" };
   for (const d of turn.deny) if (!row.deny.has(d)) return { to_model: "hidden", reason: "reads_more" };
   for (const p of row.reads) {
     if (publicPaths.some((dir) => within(p, dir))) continue;
@@ -54,10 +58,10 @@ function leaseScope(lineage, env) {
 
 /**
  * The decision for a call bound to another row's lease: `turnLineage` before
- * the bind, `rowLineage` after it, and the catalog `project` of each row.
+ * the bind, `rowLineage` after it.
  * Fails closed: a policy that does not verify or parse hides the output.
  */
-export function outputFlow({ turnLineage, rowLineage, turnProject = null, rowProject = null }, env = process.env) {
+export function outputFlow({ turnLineage, rowLineage }, env = process.env) {
   try {
     const turn = leaseScope(turnLineage, env);
     const row = leaseScope(rowLineage, env);
@@ -71,7 +75,6 @@ export function outputFlow({ turnLineage, rowLineage, turnProject = null, rowPro
       row: row.scope,
       publicPaths,
       egress: Array.isArray(rowLineage?.egress) ? rowLineage.egress : [],
-      sameProject: (turnProject ?? "local") === (rowProject ?? "local"),
     });
   } catch {
     return { to_model: "hidden", reason: "policy_unverified" };

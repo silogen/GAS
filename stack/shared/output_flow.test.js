@@ -45,7 +45,7 @@ test("the shipped policies: ReadOnly and ExecuteLocal read the same, and rocm's 
   assert.deepEqual(outputMayShow({ turn: ro, row: { ...ex, reads: new Set([...ex.reads, "/opt/rocm/lib"]) }, publicPaths: ["/opt/rocm"] }), SHOWN);
 });
 
-test("output stays hidden when the row reads more, has egress, an open network or another project", () => {
+test("output stays hidden when the row reads more, has egress or an open network", () => {
   const ro = scopeOf("ReadOnly");
   const hidden = (reason) => ({ to_model: "hidden", reason });
   assert.deepEqual(outputMayShow({ turn: ro, row: { ...ro, reads: new Set([...ro.reads, "/home/alice"]) } }), hidden("reads_more"));
@@ -55,12 +55,10 @@ test("output stays hidden when the row reads more, has egress, an open network o
   assert.deepEqual(outputMayShow({ turn: ro, row: { ...ro, deny } }), hidden("reads_more"), "it does not deny what the turn's lease does");
   assert.deepEqual(outputMayShow({ turn: ro, row: ro, egress: [{ audience: "web" }] }), hidden("egress"));
   assert.deepEqual(outputMayShow({ turn: ro, row: { ...ro, network: "allow" } }), hidden("network"));
-  assert.deepEqual(outputMayShow({ turn: ro, row: ro, sameProject: false }), hidden("project"));
 
   withEnv((env) => {
     const turnLineage = { envelope: "ReadOnly", axis: [] };
     assert.deepEqual(outputFlow({ turnLineage, rowLineage: { envelope: "ReadOnly", axis: [], egress: [{ audience: "web" }] } }, env), hidden("egress"));
-    assert.deepEqual(outputFlow({ turnLineage, rowLineage: { envelope: "ExecuteLocal", axis: [] }, turnProject: "local", rowProject: "publish" }, env), hidden("project"));
     assert.deepEqual(
       outputFlow({ turnLineage, rowLineage: { envelope: "ExecuteLocal", axis: [] } }, { ...env, AXIS_POLICY_DIR: join(tmpdir(), "no-such-policies") }),
       hidden("policy_unverified"),

@@ -1973,8 +1973,8 @@ trace receiver: that is the record, which nothing reads back into a session.
 
 | Value | Meaning |
 |-------|---------|
-| `{ "to_model": "shown", "by": "read_scope" }` | The row's lease reads nothing the turn's lease cannot (its AXIS policy's read-only and read-write paths, a read-only workspace counted as read, each within one of the turn's; the turn's denies all among its own), apart from paths of its AXIS capabilities that `axis-capabilities.yaml` marks `public: true`; it has no egress, its network is blocked, and its row works on the turn's row's `project`. The model gets the output, as from the turn's own lease |
-| `{ "to_model": "hidden", "reason": … }` | The model gets exit, duration and the digests of stdout and stderr, and a fixed line saying which row would show it. `reason`: `reads_more`, `egress`, `network`, `project` (another project than the turn's row's), or `policy_unverified` (either lease's policy did not verify or parse) |
+| `{ "to_model": "shown", "by": "read_scope" }` | The row's lease reads nothing the turn's lease cannot (its AXIS policy's read-only and read-write paths, a read-only workspace counted as read, each within one of the turn's; the turn's denies all among its own), apart from paths of its AXIS capabilities that `axis-capabilities.yaml` marks `public: true`; it has no egress, and its network is blocked. A row's `project` does not count: every lease of a work is seeded from the same head, and a `local` row's copy holds only that, what a `publish` row committed, and what it wrote itself. The model gets the output, as from the turn's own lease |
+| `{ "to_model": "hidden", "reason": … }` | The model gets exit, duration and the digests of stdout and stderr, and a fixed line saying which row would show it. `reason`: `reads_more`, `egress`, `network`, or `policy_unverified` (either lease's policy did not verify or parse) |
 
 Only the **redacted** argv is persisted — the raw command is never written to the
 audit DB. AXIS performs no command-string inspection, so `redactCommand()`
