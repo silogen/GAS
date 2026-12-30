@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 // Checks for halo_claude_dependency_revoke_e2e.sh. One classified turn of
-// "fix the parsing, run the tests and push": Testing is the turn's row, and
-// Remediation, Research and Publish are its siblings. Remediation commits a
+// "fix the parsing, run the tests and push": Publish is the turn's row, and
+// Testing, Remediation and Research are its siblings. Remediation commits a
 // fix into the turn's staging, Testing is brought up to it and so depends on
 // Remediation, and an operator stops Remediation inside the turn. Testing and
 // the push are then refused (dependency_not_active, naming Remediation);
