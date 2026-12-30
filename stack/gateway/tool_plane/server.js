@@ -58,6 +58,7 @@ import { withCatalogBind } from "./run_authority_bind.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
 import { assertNoRemovedSettings, assertPlatformReady, gasProfile, loadPinnedCatalog } from "../../shared/gas_profile.js";
 import { catalogSessionView, claimedRow } from "../../shared/run_authority.js";
+import { outputFlow } from "../../shared/output_flow.js";
 import { catalogRoleHelp } from "../../shared/catalog.js";
 import { leaseRows } from "../../shared/authority_epoch.js";
 import { sessionEnabled } from "../../shared/admit_consult.js";
@@ -324,11 +325,14 @@ async function startSession() {
 // session keeps acting under the lease it started on, preserving legacy behaviour.
 let lastTurn = -1;
 let turnLeaseId = null;
+// The catalog row the turn's lease was minted for, when it was.
+let turnRowLabel = null;
 
 function maybeMintTurnChild(trace) {
   const turn = trace?.turn ?? 0;
   if (turn === lastTurn) return; // same turn → keep the current acting lease
   lastTurn = turn;
+  turnRowLabel = null;
   const r = mintTurnChild({
     sink,
     identity,
@@ -339,6 +343,7 @@ function maybeMintTurnChild(trace) {
   });
   if (r.minted) {
     turnLeaseId = r.lease.lease_id;
+    turnRowLabel = r.category || null;
     log(
       `turn ${turn}: minted child ${r.lease.lease_id} ` +
         `envelope=${r.envelope} category=${r.category || "?"}`,
@@ -399,6 +404,10 @@ server.tool(
     maybeMintTurnChild(trace);
     const turnLease = turnLeaseId;
     const call = identity.forCall();
+    const turnRow = turnRowLabel;
+    const turnEnvelope = call.lineage.envelope ?? null;
+    const turnLineage = { envelope: turnEnvelope, axis: [...(call.lineage.axis ?? [])] };
+    const catalogRow = (named) => (named == null || named === "" ? null : (claimedRow(gatewayCatalog, named).row ?? null));
     return withCatalogBind(
       {
         identity: call,
@@ -409,6 +418,19 @@ server.tool(
         seq,
       },
       async ({ resolved, bound }) => {
+    // Another row's lease: its output comes back only when it carries
+    // nothing the turn's own lease could not read (shared/output_flow.js).
+    if (bound && resolved.reason === "catalog_allow") {
+      call.output = outputFlow(
+        {
+          turnLineage,
+          rowLineage: call.lineage,
+          turnProject: catalogRow(turnRow)?.project ?? null,
+          rowProject: catalogRow(authority)?.project ?? null,
+        },
+        process.env,
+      );
+    }
     const unseeded = unseededReason(await seedCall(call, turnLease));
     const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
     // Every lease runs under its own envelope policy, verified against its
@@ -453,10 +475,10 @@ server.tool(
       syncLease: sandboxing.executor
         ? (leaseId) => sandboxing.executor.syncLease(leaseId)
         : null,
-      resultBodies: !(bound && resolved.reason === "catalog_allow"),
+      resultBodies: call.output?.to_model !== "hidden",
       resultNote:
-        bound && resolved.reason === "catalog_allow"
-          ? withheldNote({ row: claimedRow(gatewayCatalog, authority).row?.label ?? null })
+        call.output?.to_model === "hidden"
+          ? withheldNote({ row: catalogRow(authority)?.label ?? null, turnRow, turnEnvelope })
           : null,
       workspaceNotSeeded: unseeded,
       exec: (cmd, ctx = {}) =>

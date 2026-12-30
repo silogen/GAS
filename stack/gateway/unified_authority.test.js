@@ -87,11 +87,18 @@ test("unified: a turn's catalog ordinal binds for the call; revoke Investigation
     const inv = await gw.runTool("echo notes", undefined, null, 0);
     assert.equal(inv.ran, true);
     assert.equal(inv.event.lease_id, "L102");
-    assert.equal(inv.mcpText.includes("SECRET_FROM_TESTING"), false, "a bound call returns hashes, not output");
+    assert.ok(inv.mcpText.includes("SECRET_FROM_TESTING"), "Investigation reads nothing Testing cannot: its output comes back");
+    assert.deepEqual(inv.event.output, { to_model: "shown", by: "read_scope" });
+    const web = await gw.runTool("echo notes", undefined, null, 3);
+    assert.equal(web.event.lease_id, research);
+    assert.equal(web.mcpText.includes("SECRET_FROM_TESTING"), false, "Research has egress: hashes, not output");
+    assert.deepEqual(web.event.output, { to_model: "hidden", reason: "egress" });
+    assert.match(web.mcpText, /\[output hidden: this ran under row "Research", not this turn's own row "Testing"/);
     assert.equal(gw.identity.lineage.lease_id, turnLease);
     const unbound = await gw.runTool("echo notes");
     assert.equal(unbound.event.lease_id, turnLease);
     assert.ok(unbound.mcpText.includes("SECRET_FROM_TESTING"), "an unbound call returns its output");
+    assert.equal(unbound.event.output, undefined, "the turn's own lease: nothing to decide");
 
     const revoked = gw.sink.applyLeaseCommand({
       command_id: "revoke:L102",

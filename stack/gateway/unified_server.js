@@ -221,6 +221,7 @@ import { applySessionDefault, consultConfig, consultFromVerdict, consultSummary,
 import { chainRuleIds, createDefenseClawSession } from "../shared/admission/session.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
 import { ENVELOPE, assertCatalogCapabilitiesFromEnv, normalizeEnvelope, selectPolicyForLease } from "../shared/envelope_policy.js";
+import { outputFlow } from "../shared/output_flow.js";
 import { authorityCatalog, leaseRows, parseStamp, toolId } from "../shared/authority_epoch.js";
 import { policyTracker, rulesDigest, rulesPathFromEnv } from "../shared/policy_versions.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
@@ -4002,6 +4003,8 @@ export function createUnifiedGateway({
     const call = identity.forCall();
     const turnRow = channelLeaseId ? null : (turnState.get(identity.session, currentTurn)?.category ?? null);
     const turnEnvelope = call.lineage.envelope ?? null;
+    const turnLineage = { envelope: turnEnvelope, axis: [...(call.lineage.axis ?? [])] };
+    const catalogRow = (named) => (named == null || named === "" ? null : (claimedRow(gatewayCatalog, named).row ?? null));
     const out = await withCatalogBind(
       {
         identity: call,
@@ -4084,6 +4087,19 @@ export function createUnifiedGateway({
                 }),
             }));
         const callCwd = admissionCwd(stateRoot, call);
+        // Another row's lease: its output comes back only when it carries
+        // nothing the turn's own lease could not read (shared/output_flow.js).
+        if (bound && resolved.reason === "catalog_allow") {
+          call.output = outputFlow(
+            {
+              turnLineage,
+              rowLineage: call.lineage,
+              turnProject: catalogRow(turnRow)?.project ?? null,
+              rowProject: catalogRow(claim.claimedRaw)?.project ?? null,
+            },
+            env,
+          );
+        }
         const judged = await admission.judge({
           command: spec.admission?.command ?? command,
           tool: spec.admission?.tool,
@@ -4122,10 +4138,10 @@ export function createUnifiedGateway({
           syncLease: sandboxing.executor
             ? (leaseId) => sandboxing.executor.syncLease(leaseId)
             : null,
-          resultBodies: !(bound && resolved.reason === "catalog_allow"),
+          resultBodies: call.output?.to_model !== "hidden",
           resultNote:
-            bound && resolved.reason === "catalog_allow"
-              ? withheldNote({ row: claimedRow(gatewayCatalog, claim.claimedRaw).row?.label ?? null, turnRow, turnEnvelope })
+            call.output?.to_model === "hidden"
+              ? withheldNote({ row: catalogRow(claim.claimedRaw)?.label ?? null, turnRow, turnEnvelope })
               : null,
           authorityTools: authorityTools(),
           rulesDigest: gatewayRulesDigest,

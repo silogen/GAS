@@ -282,6 +282,7 @@ test("sandbox: a publish row's change commits, an unnamed run goes to the local 
     const ran = events("axis.toolcall").at(-1);
     assert.equal(ran.lease_id, testing);
     assert.deepEqual(ran.route, { by: "routed", label: "Testing" });
+    assert.deepEqual(ran.output, { to_model: "hidden", reason: "project" }, "Testing's local copy is not Development's publish project");
     const up = events("axis.staging.bring_up").find((e) => e.lease_id === testing && e.writes === 1);
     assert.equal(up.via, "inbox");
     assert.ok(helper.calls.some((c) => c.op === "exec" && / -I -S -B -c '.*' inbox\/staging\/\S+$/s.test(c.command)));

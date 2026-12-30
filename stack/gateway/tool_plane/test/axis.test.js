@@ -93,9 +93,9 @@ test("a result without output says why and what to do, in a text that is the sam
   const note = withheldNote({ row: "Testing", turnRow: "Investigation", turnEnvelope: "ReadOnly" });
   assert.equal(
     note,
-    '[output hidden: this ran under row "Testing", not this turn\'s own row "Investigation", and another row\'s output does not come into this conversation. ' +
+    '[output hidden: this ran under row "Testing", not this turn\'s own row "Investigation", and its output may carry what "Investigation" cannot see. ' +
       'To see a command\'s output, run it again with authority "Investigation" (ReadOnly: only a command that does not write can run there). ' +
-      'A command that writes needs "Testing", whose output is never shown here: running it again under "Testing" will not show it.]',
+      'A command that only "Testing" may run needs "Testing", whose output is never shown here: running it again under "Testing" will not show it.]',
   );
   const a = formatToolResult({ code: 0, stdout: "secret one", stderr: "", durationMs: 3 }, { bodies: false, note });
   const b = formatToolResult({ code: 0, stdout: "another secret", stderr: "", durationMs: 3 }, { bodies: false, note });
@@ -108,7 +108,7 @@ test("a result without output says why and what to do, in a text that is the sam
     /run it again with authority "Development" if that row can run it\. A command that only "Testing" may run needs "Testing", whose output is never shown here/);
   for (const turnRow of [null, "Testing"]) {
     assert.equal(withheldNote({ row: "Testing", turnRow }),
-      '[output hidden: this ran under row "Testing", and a catalog row\'s output does not come into this conversation. Running it again under "Testing" will not show it.]');
+      '[output hidden: this ran under row "Testing", whose output may carry what this conversation may not see. Running it again under "Testing" will not show it.]');
   }
 });
 

@@ -308,20 +308,21 @@ export function withheldNote({ row = null, turnRow = null, turnEnvelope = null }
   const ran = row ? `row "${row}"` : "a row";
   const under = row ? `"${row}"` : "that row";
   if (!turnRow || turnRow === row) {
-    return `[output hidden: this ran under ${ran}, and a catalog row's output does not come into this conversation. ` +
+    return `[output hidden: this ran under ${ran}, whose output may carry what this conversation may not see. ` +
       `Running it again under ${under} will not show it.]`;
   }
   const readOnly = (turnEnvelope ?? "ReadOnly") === "ReadOnly";
-  return `[output hidden: this ran under ${ran}, not this turn's own row "${turnRow}", and another row's output does not come into this conversation. ` +
+  return `[output hidden: this ran under ${ran}, not this turn's own row "${turnRow}", and its output may carry what "${turnRow}" cannot see. ` +
     `To see a command's output, run it again with authority "${turnRow}"` +
-    (readOnly ? ` (ReadOnly: only a command that does not write can run there). A command that writes needs ${under}` : ` if that row can run it. A command that only ${under} may run needs ${under}`) +
+    (readOnly ? " (ReadOnly: only a command that does not write can run there)" : " if that row can run it") +
+    `. A command that only ${under} may run needs ${under}` +
     `, whose output is never shown here: running it again under ${under} will not show it.]`;
 }
 
 /** Format a sandbox result for model context. By default the output itself.
- *  With bodies false (a call bound to a catalog child, whose output must not
- *  reach the conversation its siblings share): exit, duration, hashes only,
- *  and `note`, which says why. */
+ *  With bodies false (a call under another row's lease whose output must not
+ *  reach the turn's conversation, shared/output_flow.js): exit, duration,
+ *  hashes only, and `note`, which says why. */
 export function formatToolResult({ code, stdout, stderr, timedOut, durationMs, files } = {}, { bodies = true, note = null } = {}) {
   if (bodies) {
     const out = [];

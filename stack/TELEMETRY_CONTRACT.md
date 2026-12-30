@@ -1961,6 +1961,21 @@ How a `run` or file call came to its lease (`shared/run_authority.js`
 | `{ "by": "named", "reason": "catalog_allow" \| "turn_row" }` | It named a row the turn holds, by `role_id` or exact label: that row's lease, or the turn's own for the turn's row |
 | `{ "by": "fallback", "reason": … }` | It named a row it could not act as; `reason` is the `axis.lineage.authority_mismatch` reason, and the call ran on the turn's lease |
 
+### `output`
+
+Present when the call ran under another row's lease than the turn's own
+(`route` `named` with `catalog_allow`, or `routed`): whether its output went
+back to the model (`shared/output_flow.js`). The conversation is the turn's,
+and the other rows of the turn act on it too, so another row's output comes
+back only when it carries nothing the turn's own lease could not read. With
+`GAS_LEDGER_CONTENT=on` the output is in `content` either way, and goes to the
+trace receiver: that is the record, which nothing reads back into a session.
+
+| Value | Meaning |
+|-------|---------|
+| `{ "to_model": "shown", "by": "read_scope" }` | The row's lease reads nothing the turn's lease cannot (its AXIS policy's read-only and read-write paths, a read-only workspace counted as read, each within one of the turn's; the turn's denies all among its own), apart from paths of its AXIS capabilities that `axis-capabilities.yaml` marks `public: true`; it has no egress, its network is blocked, and its row works on the turn's row's `project`. The model gets the output, as from the turn's own lease |
+| `{ "to_model": "hidden", "reason": … }` | The model gets exit, duration and the digests of stdout and stderr, and a fixed line saying which row would show it. `reason`: `reads_more`, `egress`, `network`, `project` (another project than the turn's row's), or `policy_unverified` (either lease's policy did not verify or parse) |
+
 Only the **redacted** argv is persisted — the raw command is never written to the
 audit DB. AXIS performs no command-string inspection, so `redactCommand()`
 (masking known key shapes: `AKIA…`, `ghp_…`, `sk-ant-…`, `sk-…`, `xox[b-s]-…`;

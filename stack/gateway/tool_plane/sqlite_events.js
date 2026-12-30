@@ -400,6 +400,8 @@ export function buildToolCall({
   if (content) ev.content = content;
   if (dependency && blockReason === "dependency_not_active") ev.dependency = dependency;
   if (identity.route) ev.route = identity.route;
+  // A call under another row's lease than the turn's: whether its output went to the model (shared/output_flow.js).
+  if (identity.output) ev.output = identity.output;
   // Record the capability class + the AXIS policy digest the call actually ran
   // under. A root / legacy lease has no envelope; its calls carry the digest of
   // the ReadOnly policy they ran under. policy_digest_reason says why a call
