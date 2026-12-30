@@ -23,8 +23,11 @@
 // the approval on the approver's own broker socket: the broker mints the
 // approved turn lease (a plan's under the envelope it needs) and its
 // approval-needing catalog children against that record, not against what
-// the gateway says (broker/approvals.js). A record the broker refuses fails
-// the approve and the request stays pending.
+// the gateway says (broker/approvals.js). An outside call held because no row
+// of its turn grants the tool is recorded the same way: the broker then
+// grants that tool under the session's turn leases while its row is
+// unchanged. A record the broker refuses fails the approve and the request
+// stays pending.
 //
 // Gateway protocol (JSON lines):
 //   -> {op:"request", approval:{approval_id, session, turn, envelope, category, labels, held_lease_id, ...}}
@@ -416,7 +419,10 @@ const MIN_CLEAR_REASON = 8;
 // plan, whatever it needs: the broker asks for an approver whenever the
 // turn's catalog row needs approval, even for an ExecuteLocal plan.
 // A pull request too: the credential proxy opens it only on that record.
-const brokerAuthorizes = (a) => a?.kind === "turn" || a?.kind === "plan" || a?.kind === "pull_request";
+// An outside call held because no row of its turn grants the tool adds the
+// tool for the session, so the broker records it; a held destination does not.
+const brokerAuthorizes = (a) =>
+  a?.kind === "turn" || a?.kind === "plan" || a?.kind === "pull_request" || (a?.kind === "outside_call" && a.call?.reason === "not_in_row");
 
 // What approving a plan, a pull request or a held release takes (plan_digest
 // on the wire): the digest of all of it, which only show gives; a release's
@@ -787,7 +793,20 @@ export async function startApprover({
     p.recording = true;
     let out;
     try {
-      out = await recordApproval({
+      out = await recordApproval(p.approval.kind === "outside_call" ? {
+        approval_id: id,
+        kind: "outside_tool",
+        session: p.approval.session,
+        turn: p.approval.turn,
+        held_lease_id: p.approval.call.lease_id,
+        category: p.approval.call.row,
+        tool: p.approval.call.tool_id,
+        approver: who.name,
+        approver_uid: who.uid,
+        approver_source: who.source,
+        approver_role: who.role ?? "approver",
+        decided_at: now() / 1000,
+      } : {
         approval_id: id,
         kind: p.approval.kind,
         session: p.approval.session,

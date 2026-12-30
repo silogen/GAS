@@ -12,13 +12,16 @@
 // approved, and for each approved label's catalog child once, under that turn
 // lease.
 
-import { authorityId } from "../shared/authority_epoch.js";
+import { STAMP_KIND, authorityId, parseStamp, rowDigest, rowsGrantTool } from "../shared/authority_epoch.js";
 import { approverRuleFor, normalizeEgress, publishRow, pushesOnlyToNamedRepo, rowApprover } from "../shared/catalog.js";
 import { ENVELOPE_RANK, envelopeWithin } from "../shared/catalog_admit.js";
 import { isHeadSha, isPullRequestDigest } from "../shared/pull_request.js";
 
 /** How long after it is recorded an approval can still mint its turn lease. */
 export const APPROVAL_USE_TTL_S = 300;
+/** How long an outside tool added to a session's turns stays added, at most:
+ *  it also ends with the session's work root (a stop) and with its row. */
+export const OUTSIDE_TOOL_TTL_S = 30 * 24 * 3600;
 
 const ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -58,6 +61,7 @@ export function requesterRefusal(catalog, { kind, category, labels = [] }) {
  * session's own developer made is checked against `catalog`, the one in force.
  */
 export function approvalRecordFromWire(sink, msg, { now = Date.now() / 1000, ttlS = APPROVAL_USE_TTL_S, catalog = null } = {}) {
+  if (msg?.kind === "outside_tool") return outsideToolRecordFromWire(sink, msg, { now, catalog });
   const approval_id = text(msg?.approval_id, 128);
   if (!approval_id || !ID.test(approval_id)) return { ok: false, reason: "invalid_approval_id" };
   const session = text(msg.session, 128);
@@ -111,6 +115,63 @@ export function approvalRecordFromWire(sink, msg, { now = Date.now() / 1000, ttl
   };
 }
 
+/**
+ * An approver's `approval.record` of an outside tool no row of the turn
+ * grants: that tool, under the catalog row `category` that grants it, for the
+ * rest of the session. Checked against `catalog`, the one in force: the row
+ * must grant the tool and not need approval itself (that is a turn's
+ * approval), and the turn lease it was asked under must have been offered the
+ * tool. Bound to that lease's parent, the session's work root.
+ */
+function outsideToolRecordFromWire(sink, msg, { now, catalog }) {
+  const approval_id = text(msg.approval_id, 128);
+  if (!approval_id || !ID.test(approval_id)) return { ok: false, reason: "invalid_approval_id" };
+  const session = text(msg.session, 128);
+  if (!session) return { ok: false, reason: "invalid_session" };
+  const approver = text(msg.approver);
+  if (!approver) return { ok: false, reason: "invalid_approver" };
+  if (msg.approver_role !== undefined && msg.approver_role !== null && msg.approver_role !== "approver") {
+    return { ok: false, reason: "requester_not_allowed" };
+  }
+  const held_lease_id = text(msg.held_lease_id, 128);
+  const held = held_lease_id ? sink.leases()?.get(held_lease_id) : null;
+  if (!held) return { ok: false, reason: "unknown_held_lease" };
+  const stamp = parseStamp(held.authority_epoch);
+  const tool = text(msg.tool, 512);
+  const at = tool ? tool.lastIndexOf("@") : -1;
+  if (!tool || at <= 0) return { ok: false, reason: "invalid_tool" };
+  if (stamp?.kind !== STAMP_KIND.turn || !stamp.tools.includes(tool)) return { ok: false, reason: "tool_not_offered" };
+  if (!held.parent_lease_id) return { ok: false, reason: "no_work_root" };
+  const label = text(msg.category, 128);
+  const row = label && catalog ? (catalog.rows ?? []).find((r) => r.label === label) : null;
+  if (!row) return { ok: false, reason: "unknown_catalog_row" };
+  if (row.approval === "require_approval") return { ok: false, reason: "row_needs_turn_approval" };
+  if (!rowsGrantTool(catalog, [row], tool.slice(0, at))) return { ok: false, reason: "row_does_not_grant_tool" };
+  return {
+    ok: true,
+    row: {
+      approval_id,
+      session,
+      turn: Number.isInteger(msg.turn) ? msg.turn : null,
+      held_lease_id,
+      envelope: held.envelope ?? "ReadOnly",
+      category: label,
+      labels: [label],
+      grant_id: null,
+      approver,
+      approver_uid: Number.isInteger(msg.approver_uid) && msg.approver_uid >= 0 ? msg.approver_uid : null,
+      approver_source: text(msg.approver_source, 64),
+      approver_role: "approver",
+      decided_at: Number.isFinite(msg.decided_at) ? msg.decided_at : null,
+      recorded_at: now,
+      expires_at: now + OUTSIDE_TOOL_TTL_S,
+      tool,
+      row_digest: rowDigest(catalog, label),
+      parent_lease_id: held.parent_lease_id,
+    },
+  };
+}
+
 const BRANCH = /^[A-Za-z0-9._/-]{1,200}$/;
 
 /** The pull request an approval approved: repo, base, head, head commit and
@@ -131,7 +192,7 @@ function pullRequestFromWire(pr) {
 export function checkTurnApproval(sink, approval_id, { session, parent, envelope, category, catalog = null, now = Date.now() / 1000 }) {
   const rec = sink.approval(approval_id);
   if (!rec) return { ok: false, reason: "approval_unknown" };
-  if (rec.pull_request) return { ok: false, reason: "approval_other_kind" };
+  if (rec.pull_request || rec.tool) return { ok: false, reason: "approval_other_kind" };
   if (rec.turn_lease_id) return { ok: false, reason: "approval_used" };
   if (now > rec.expires_at) return { ok: false, reason: "approval_expired" };
   if (rec.session !== session) return { ok: false, reason: "approval_other_session" };
@@ -152,7 +213,7 @@ export function childApproved(sink, d, turnLease, catalog) {
   const id = text(d?.approval_id, 128);
   if (!id || !turnLease) return false;
   const rec = sink.approval(id);
-  if (!rec || rec.turn_lease_id !== turnLease || !rec.labels.includes(d.label)) return false;
+  if (!rec || rec.tool || rec.turn_lease_id !== turnLease || !rec.labels.includes(d.label)) return false;
   return grantMatches(rec, catalog) && !rec.children.some((c) => c.label === d.label);
 }
 

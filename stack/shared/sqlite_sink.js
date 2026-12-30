@@ -258,6 +258,12 @@ function migrateApprovals(db) {
   if (!cols.has("grant_id")) db.exec("ALTER TABLE approvals ADD COLUMN grant_id TEXT");
   // A pull request approval: {repo, base, head, digest}, spent once (used_at).
   if (!cols.has("pull_request")) db.exec("ALTER TABLE approvals ADD COLUMN pull_request TEXT");
+  // An outside tool added to a session's turns: the tool (name@digest), the
+  // digest of the row that grants it, and the work root the session's turn
+  // leases are minted under.
+  if (!cols.has("tool")) db.exec("ALTER TABLE approvals ADD COLUMN tool TEXT");
+  if (!cols.has("row_digest")) db.exec("ALTER TABLE approvals ADD COLUMN row_digest TEXT");
+  if (!cols.has("parent_lease_id")) db.exec("ALTER TABLE approvals ADD COLUMN parent_lease_id TEXT");
 }
 
 function parseApprovalRow(row) {
@@ -597,14 +603,19 @@ export class SqliteSink {
         this.#db
           .prepare(
             `INSERT INTO approvals (approval_id, session, turn, held_lease_id, envelope, category, labels, approver,
-               approver_uid, approver_source, approver_role, decided_at, recorded_at, expires_at, pull_request, grant_id)
+               approver_uid, approver_source, approver_role, decided_at, recorded_at, expires_at, pull_request, grant_id,
+               tool, row_digest, parent_lease_id)
              VALUES (@approval_id, @session, @turn, @held_lease_id, @envelope, @category, @labels, @approver,
-               @approver_uid, @approver_source, @approver_role, @decided_at, @recorded_at, @expires_at, @pull_request, @grant_id)`,
+               @approver_uid, @approver_source, @approver_role, @decided_at, @recorded_at, @expires_at, @pull_request, @grant_id,
+               @tool, @row_digest, @parent_lease_id)`,
           )
           .run({
             ...row,
             approver_role: row.approver_role ?? null,
             grant_id: row.grant_id ?? null,
+            tool: row.tool ?? null,
+            row_digest: row.row_digest ?? null,
+            parent_lease_id: row.parent_lease_id ?? null,
             labels: JSON.stringify(row.labels ?? []),
             pull_request: row.pull_request ? JSON.stringify(row.pull_request) : null,
           });
@@ -625,6 +636,7 @@ export class SqliteSink {
           approver_role: row.approver_role ?? null,
           expires_at: row.expires_at,
           ...(row.pull_request ? { pull_request: row.pull_request } : {}),
+          ...(row.tool ? { tool: row.tool, row_digest: row.row_digest ?? null, parent_lease_id: row.parent_lease_id ?? null } : {}),
         });
         return { ok: true, reason: null, approval: this.approval(row.approval_id) };
       });
@@ -648,6 +660,20 @@ export class SqliteSink {
       return row;
     } catch {
       return null;
+    }
+  }
+
+  /** The outside-tool approvals recorded for `tool` under the work root
+   *  `parent_lease_id`, unexpired at `now`. Never throws. */
+  outsideToolApprovals(parent_lease_id, tool, now = Date.now() / 1000) {
+    if (!this.#db || !parent_lease_id || !tool) return [];
+    try {
+      return this.#db
+        .prepare("SELECT * FROM approvals WHERE tool = ? AND parent_lease_id = ? AND expires_at >= ? ORDER BY recorded_at")
+        .all(String(tool), String(parent_lease_id), now)
+        .map(parseApprovalRow);
+    } catch {
+      return [];
     }
   }
 

@@ -1385,9 +1385,10 @@ export function webAuthority(sink, { turn_id, siblings = [], tools = [], env = p
 /** One writer-side read for an outside send. Repeated at dispatch, after any
  *  approval or consult. The caller supplies candidate lease ids, never their
  *  rows, their liveness, or a copy of the catalog. A proposed extension is
- *  not a grant: only the gateway's separate outside decision can release it.
- *  Unlike a web request, it also needs the work the turn's own lease received
- *  to stand: the model may have read that work, and a send can carry it out. */
+ *  not a grant: only the approver's record of it, on its own socket, makes
+ *  the tool a grant (`approved_row`) for the rest of the session. Unlike a
+ *  web request, it also needs the work the turn's own lease received to
+ *  stand: the model may have read that work, and a send can carry it out. */
 export function outsideAuthority(sink, { turn_id, siblings = [], offered, tool, tools = [], env = process.env }) {
   if (sink?.brokerRemote) return sink.brokerRemote.outsideAuthority({ turn_id, siblings, offered, tool, tools });
   if (!sink?.ok?.() || !turn_id || !offered || !tool?.startsWith(`${offered}@`)) return null;
@@ -1416,9 +1417,23 @@ export function outsideAuthority(sink, { turn_id, siblings = [], offered, tool, 
     for (const parent of chain.slice(1)) row.destinations = narrowerDestinations(row.destinations, parent.destinations);
     grants.push({ lease_id: id, label: candidate.stamp.label, row, by: id === turn_id ? "turn" : "sibling" });
   }
-  // A tool-specific exception on this turn never widens a named ancestor.
+  // A tool-specific exception on this turn never widens a named ancestor. A
+  // row that needs approval is never an extension: only the turn's approval,
+  // which the approver records here, mints it.
   const extend = scoped && primary.stamp.label && !leaseRows(store, catalog, primary.row.parent_lease_id).length;
-  const extensions = extend ? catalog.rows.filter((row) => rowsGrantTool(catalog, [row], offered)) : [];
+  const extensions = extend
+    ? catalog.rows.filter((row) => row.approval !== "require_approval" && rowsGrantTool(catalog, [row], offered))
+    : [];
+  // A tool the approver added for this session is granted under the turn's
+  // lease, on the approver's record here, while the row is unchanged.
+  if (extend) {
+    for (const rec of sink.outsideToolApprovals?.(primary.row.parent_lease_id, tool) ?? []) {
+      const row = extensions.find((r) => r.label === rec.category);
+      if (!row || rec.row_digest !== rowDigest(catalog, row.label)) continue;
+      grants.push({ lease_id: turn_id, label: row.label, row: { ...row }, by: "approved_row", approval_id: rec.approval_id });
+      break;
+    }
+  }
   return { turn, digest, scoped, grants, extensions };
 }
 

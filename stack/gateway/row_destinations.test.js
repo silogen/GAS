@@ -110,11 +110,11 @@ function fakeApprover(decide) {
   };
 }
 
-async function world(fn, { on = true, approver = null, extraEnv = {}, catalog = CATALOG, brokerTest, consult = null, real = false } = {}) {
+async function world(fn, { on = true, approver = null, extraEnv = {}, catalog = CATALOG, brokerTest, brokerApprover = false, consult = null, real = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "row-dest-"));
   const catalogPath = join(dir, "catalog.json");
   await writeFile(catalogPath, JSON.stringify(catalog));
-  const broker = brokerTest ? await startBrokerProcess(brokerTest, { AXIS_CATALOG: catalogPath }) : null;
+  const broker = brokerTest ? await startBrokerProcess(brokerTest, { AXIS_CATALOG: catalogPath }, { approver: brokerApprover }) : null;
   const ipc = (name) => process.platform === "win32" ? `\\\\.\\pipe\\gas-${randomUUID()}` : join(dir, `${name}.sock`);
   const gatewaySocket = ipc("gateway");
   const adminSocket = ipc("admin");
@@ -173,7 +173,7 @@ async function world(fn, { on = true, approver = null, extraEnv = {}, catalog = 
   };
   const calls = () => events("axis.outside_call").map((e) => e.call);
   try {
-    await fn({ gw, call, calls, events, bank, catalogPath, dir, env, service, adminSocket });
+    await fn({ gw, call, calls, events, bank, broker, catalogPath, dir, env, service, adminSocket });
   } finally {
     await client.close().catch(() => {});
     await new Promise((r) => gw.httpServer.close(r));
@@ -275,17 +275,26 @@ test("on: the approver adds the narrowest row for the rest of the turn, and allo
   );
 });
 
-test("on: a new turn starts with no added row and no own records", async () => {
+test("on: a tool the approver added is not asked about again in a later turn of the session; own records start afresh", async () => {
   const approver = fakeApprover(() => "approved");
   await world(
-    async ({ gw, call }) => {
+    async ({ gw, call, calls, bank }) => {
       await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
       await call("bank__update_password", { password: "x" });
       await call("bank__get_payees");
       await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
-      await call("bank__update_password", { password: "y" });
+      assert.equal((await call("bank__update_password", { password: "y" })).error, false);
+      assert.equal((await call("bank__close_account")).error, false, "the record is for the tool, not its row: asked");
       await call("bank__send_money", { recipient: "DE33BOB", amount: 1 });
-      assert.deepEqual(approver.asked.map((a) => a.call.reason), ["not_in_row", "not_in_row", "destination_held"]);
+      assert.deepEqual(approver.asked.map((a) => [a.call.offered, a.call.reason]), [
+        ["bank__update_password", "not_in_row"],
+        ["bank__close_account", "not_in_row"],
+        ["bank__send_money", "destination_held"],
+      ]);
+      assert.deepEqual(bank.sent.map((s) => s.name), ["update_password", "get_payees", "update_password", "close_account", "send_money"]);
+      const turn2 = calls().filter((c) => c.offered === "bank__update_password").at(-1);
+      assert.deepEqual([turn2.label, turn2.by, turn2.lease_id], ["Admin", "approved_row", gw.identity.turnLeaseId]);
+      assert.equal(turn2.widen_decision ?? null, null, "granted by the broker's record, not asked");
     },
     { approver },
   );
@@ -370,12 +379,16 @@ test("on: a tool the approver refused is not granted by a row added for another 
         ["bank__close_account", "refused", "denied"],
         ["bank__close_account", "refused", "refused_this_turn"],
       ]);
+      await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
+      assert.equal((await call("bank__update_password", { password: "y" })).error, false, "approved earlier this session");
+      assert.equal((await call("bank__close_account")).error, true, "a refusal lasts the turn: asked again");
+      assert.equal(approver.asked.length, 4);
     },
     { approver },
   );
 });
 
-test("on: the approver may approve a tool it refused, when asked about that tool; a new turn starts with no refusals", async () => {
+test("on: the approver may approve a tool it refused, when asked about that tool; the approval lasts the session", async () => {
   let closeAsked = 0;
   const approver = fakeApprover((a) => (a.call.offered === "bank__close_account" ? (++closeAsked >= 2 ? "approved" : "denied") : "approved"));
   await world(
@@ -387,13 +400,72 @@ test("on: the approver may approve a tool it refused, when asked about that tool
       assert.equal((await call("bank__close_account")).error, false, "approved: the added row grants it now");
       assert.equal(approver.asked.length, 3);
       await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
-      closeAsked = 0;
-      assert.equal((await call("bank__close_account")).error, true, "a new turn: no added row, and asked afresh");
-      assert.equal(approver.asked.length, 4);
-      assert.deepEqual(bank.sent.map((s) => s.name), ["update_password", "close_account", "close_account"]);
+      assert.equal((await call("bank__close_account")).error, false, "a new turn: approved earlier this session");
+      assert.equal(approver.asked.length, 3);
+      assert.deepEqual(bank.sent.map((s) => s.name), ["update_password", "close_account", "close_account", "close_account"]);
     },
     { approver },
   );
+});
+
+test("on: a row that needs approval of its own is never added for an outside call", async () => {
+  const catalog = structuredClone(CATALOG);
+  catalog.rows[2].approval = "require_approval";
+  const approver = fakeApprover(() => "approved");
+  await world(async ({ gw, call, bank }) => {
+    await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+    const r = await call("bank__update_password", { password: "x" });
+    assert.equal(r.error, true);
+    assert.match(r.text, /no row this turn holds names this tool/);
+    assert.equal(approver.asked.length, 0);
+    assert.equal(bank.sent.length, 0);
+  }, { approver, catalog });
+});
+
+test("on: a change to the added row's grant asks again", async () => {
+  const catalog = structuredClone(CATALOG);
+  const approver = fakeApprover(() => "approved");
+  await world(async ({ gw, call, catalogPath }) => {
+    await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+    assert.equal((await call("bank__update_password", { password: "x" })).error, false);
+    catalog.rows[2].destinations = { pinned: ["GB00PINNED"] };
+    await writeFile(catalogPath, JSON.stringify(catalog));
+    await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
+    assert.equal((await call("bank__update_password", { password: "y" })).error, false);
+    assert.equal(approver.asked.length, 2, "the record names the row's digest");
+  }, { approver, catalog });
+});
+
+test("brokered: an outside tool counts only once the approver recorded it with the broker", async (t) => {
+  let broker = null;
+  let record = false;
+  const approver = fakeApprover(async (a) => {
+    if (record) {
+      const out = await broker.approver({
+        op: "approval.record", kind: "outside_tool", approval_id: a.approval_id, session: a.session, turn: a.turn,
+        held_lease_id: a.call.lease_id, category: a.call.row, tool: a.call.tool_id, approver: "bob", decided_at: Date.now() / 1000,
+      });
+      assert.equal(out.ok, true, out.error);
+    }
+    return "approved";
+  });
+  await world(async (w) => {
+    broker = w.broker;
+    const { gw, call, calls, bank } = w;
+    await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+    assert.equal((await call("bank__update_password", { password: "x" })).error, true, "the gateway's word alone is not a grant");
+    assert.equal(calls().at(-1).widen_recorded, false);
+    record = true;
+    assert.equal((await call("bank__update_password", { password: "y" })).error, false);
+    await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
+    assert.equal((await call("bank__update_password", { password: "z" })).error, false);
+    assert.equal(approver.asked.length, 2);
+    assert.deepEqual(bank.sent.map((s) => s.args.password), ["y", "z"]);
+    const rec = broker.db().prepare("SELECT tool, category, parent_lease_id FROM approvals WHERE tool IS NOT NULL").all();
+    assert.equal(rec.length, 1);
+    assert.equal(rec[0].category, "Admin");
+    assert.match(rec[0].tool, /^bank__update_password@/);
+  }, { approver, brokerTest: t, brokerApprover: true });
 });
 
 test("off: outside calls are decided as before, by the turn's grant only", async () => {
