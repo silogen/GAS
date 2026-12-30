@@ -1424,7 +1424,11 @@ Written by the broker process itself, in the transaction they record:
   `lease_id` (the session's work-root), `server`, and `uid`, its owner as the
   kernel named them, when it is live.
   Every row carries `check_id` (`chk_` and 24 hex digits) and `stage`: `issue` when a
-  ticket is issued, `effect` when the service asks right before the effect.
+  ticket is issued, `effect` when the service asks right before the effect,
+  `hold` when the mail applier asks before it reserves a hold. A yes names
+  its `stage` too, and the mail applier reserves a hold only on one that says
+  `hold`: a broker that judged the question as a send did not ask whether
+  the grant is spent or expired (`broker_too_old`).
   The service writes the `check_id` into its own record of the effect: the
   SQL and mail appliers into their journals, and the credential proxy into
   its log, on a line right before each send to the git host and each pull
@@ -1439,8 +1443,10 @@ Written by the broker process itself, in the transaction they record:
   database is free, and again when another connection took it in between
   (one apply can then have several rows), but not when the database already
   holds the receipt of this very apply, which it reports as applied; the mail
-  applier asks (kind `mail`, `grant_id`) right before it hands a confirmed
-  hold to SMTP. Kinds `file`, `sql` and `mail` are always stage `effect`.
+  applier asks (kind `mail`, `grant_id`) twice: before it reserves a hold
+  (stage `hold`), and again right before it hands a confirmed hold to SMTP
+  (stage `effect`), since a lease can stop between the two. Kinds `file` and
+  `sql` are always stage `effect`.
   `lease_id`, and `writer_lease_id` for an export, name the leases checked
   when the answer reached them; a refusal names the lease that stopped it
   (`lease_not_active`, `parent_not_active`, `writer_lease_not_active`,
@@ -1449,8 +1455,12 @@ Written by the broker process itself, in the transaction they record:
   the clock at each check and then marks `EXPIRED`). Kind `sql` also refuses `not_a_sql_grant`,
   `grant_mismatch` (slot, resource, precondition or the digest of slot,
   resource and body), `grant_spent` and `grant_expired`; kind `mail` refuses
-  `not_a_mail_grant` and `grant_mismatch` (slot or message digest), its grant
-  having been spent when the hold was made. Both refuse `dest_mismatch` when
+  `not_a_mail_grant`, `grant_mismatch` (slot, the digest of slot, subject and
+  body, or a `valid_until` that is not the whole seconds of the grant's own),
+  `valid_until_missing` and `unknown_stage` (neither `hold` nor `send`). At
+  stage `hold` it also refuses `grant_spent` and `grant_expired`; at the send
+  the grant was spent when the hold was made, and confirm judged the
+  deadline. Both refuse `dest_mismatch` when
   what the slot stands for differs from what the publish lease holds, and
   `dest_missing` when the applier did not say: it sends a digest of the
   database, statement and parameters it is about to run, or of the hold's own
@@ -1459,15 +1469,21 @@ Written by the broker process itself, in the transaction they record:
   uses another. The row is written before the answer is
   sent; when it cannot be, the answer is `decision_not_recorded` and the
   service does nothing. A service that gets no answer does nothing either
-  (`broker_unavailable`, `broker_timeout`); the mail applier then leaves
+  (`broker_unavailable`, `broker_timeout`, or, with `GAS_BROKER_UID` set,
+  `broker_no_socket`, `broker_socket_owner` and the like when the socket is
+  missing or not the broker's). Before a
+  hold, any refusal or no answer reserves nothing: the applier answers the
+  caller with the reason (and the `check_id` when the broker recorded one)
+  and journals `hold_refused`; a hold it does reserve journals the yes's
+  `check_id` on its `held` entry. At the send, the mail applier leaves
   the hold confirmed for a later drain. A recorded refusal that will not
   change (a lease stopped or expired, or one whose work it received,
   `dependency_not_active`; `not_a_mail_grant`, `grant_mismatch`,
   `dest_mismatch`: a hold keeps the recipient it was made with)
   moves it to canceled with a `refused` journal entry naming the `check_id`;
   after any other, such as `unknown_grant`, it waits as well.
-  For kind `mail` alone, a lease that ended only because its turn was over
-  still counts, and the row names it in `turn_over`: its revoke is
+  For kind `mail` at the send alone (not at the hold), a lease that ended
+  only because its turn was over still counts, and the row names it in `turn_over`: its revoke is
   `turn-over:<lease_id>` and no other revoke of it succeeded, before or
   since, it is inside its `expiry`, its parent and every lease above are
   ACTIVE, the catalog in force still grants what it held, and the work it

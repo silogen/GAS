@@ -21,9 +21,15 @@
 // durably-recorded authority (occupancy of confirmed/). Send does not
 // redeem a live ticket. Confirm/cancel listen on a second unix socket
 // the gateway never receives. Apply-socket /confirm is operator_only.
-// With a broker (GAS_BROKER_PROXY_SOCKET), a confirmed hold is sent only
+// With a broker (GAS_BROKER_PROXY_SOCKET), the broker is asked twice. A hold
+// is reserved only when it says, first, that the grant is unspent and
+// unexpired, for this slot, message and valid_until, with its publish and
+// writer leases live and the slot's sender and recipient the ones the
+// publish lease holds; any no, or no answer, reserves nothing. A ticket
+// does not stand for that answer. A confirmed hold is sent only
 // when the broker, asked immediately before the hold moves to attempting,
-// says its grant's publish and writer leases are live, or ended only because
+// says its grant is still for this message and valid_until, its grant's
+// publish and writer leases are live, or ended only because
 // their turn was over, and that the hold's own sender and recipient are the
 // ones the publish lease holds. A recorded refusal that will not change (a
 // lease was stopped or expired, or the grant or lease is for something else) cancels the hold
@@ -812,7 +818,7 @@ export function startFakeSmtp(opts = {}) {
   });
 }
 
-function reserveHold(ctx, { grant_id, slot, subject, body, valid_until }) {
+function reserveHold(ctx, { grant_id, slot, subject, body, valid_until, check_id = null }) {
     if (/[\r\n]/.test(String(subject || ""))) return { ok: false, reason: "usage" };
     if (mailBodyForbidden(body)) return { ok: false, reason: "usage" };
     const until = pinValidUntil(valid_until);
@@ -867,6 +873,7 @@ function reserveHold(ctx, { grant_id, slot, subject, body, valid_until }) {
     catalog_id: ctx.catalog_id,
     from: spec.from,
     to: spec.to,
+    ...(check_id ? { check_id } : {}),
   });
   return { ok: true, reason: null, status: MAIL_STATES.held, digest: row.digest, grant_id };
 }
@@ -1018,6 +1025,43 @@ function unreadHold(ctx, src, grant_id) {
 }
 
 /**
+ * Without a broker, yes. With one, its answer before a hold is reserved for
+ * this grant, slot, message and valid_until, with the sender and recipient
+ * the slot gives it. Any no, or no answer, reserves nothing, and the caller
+ * may ask again: nothing is held, so nothing waits. A yes that does not say
+ * it checked a hold is from a broker that judged it as a send, without the
+ * grant's spend or expiry, and is a no (broker_too_old).
+ */
+async function holdAllowed(ctx, { grant_id, slot, subject, body, valid_until }) {
+  if (!ctx.broker) return { ok: true, check_id: null };
+  const spec = ctx.slots.get(slot);
+  if (!spec) return { ok: false, reason: "unknown_slot" };
+  let answer;
+  try {
+    answer = await ctx.broker({
+      op: "mail.check",
+      stage: "hold",
+      grant_id,
+      slot,
+      effect_id: mailEffectId({ slot, subject, body }),
+      valid_until,
+      dest_digest: mailDestDigest(spec),
+    });
+  } catch {
+    answer = { ok: false, error: "broker_unavailable" };
+  }
+  if (answer?.ok === true && answer.stage === "hold") return { ok: true, check_id: answer.check_id ?? null };
+  const reason = answer?.ok === true ? "broker_too_old" : answer?.error || "broker_refused";
+  const check_id = typeof answer?.check_id === "string" ? answer.check_id : null;
+  try {
+    appendJournal(ctx.holdRoot, { kind: "hold_refused", grant_id, digest: null, reason, check_id });
+  } catch {
+    /* refused either way */
+  }
+  return { ok: false, reason, ...(check_id ? { check_id } : {}) };
+}
+
+/**
  * Without a broker, yes. With one, its answer for this confirmed hold. A
  * recorded refusal that will not change (BROKER_FINAL) cancels the hold; any
  * other no (unreachable, timed out, not recorded, a fault) leaves it confirmed
@@ -1025,20 +1069,21 @@ function unreadHold(ctx, src, grant_id) {
  * sent.
  */
 async function sendAllowed(ctx, src, grant_id) {
-  if (!ctx.broker) return { ok: true, check_id: null, effect_id: null, dest_digest: null };
+  if (!ctx.broker) return { ok: true, check_id: null, effect_id: null, dest_digest: null, valid_until: null };
   const row = loadHold(src).row;
   if (!row) return { ok: false, out: unreadHold(ctx, src, grant_id) };
   const effect_id = mailEffectId(row);
   const dest_digest = mailDestDigest(row);
+  const valid_until = row.valid_until;
   let answer;
   try {
-    answer = await ctx.broker({ op: "mail.check", grant_id, slot: row.slot, effect_id, dest_digest });
+    answer = await ctx.broker({ op: "mail.check", stage: "send", grant_id, slot: row.slot, effect_id, valid_until, dest_digest });
   } catch {
     answer = { ok: false, error: "broker_unavailable" };
   }
   if (answer?.ok) {
     appendJournal(ctx.holdRoot, { kind: "send_checked", grant_id, digest: row.digest, check_id: answer.check_id ?? null });
-    return { ok: true, check_id: answer.check_id ?? null, effect_id, dest_digest };
+    return { ok: true, check_id: answer.check_id ?? null, effect_id, dest_digest, valid_until };
   }
   const reason = answer?.error || "broker_refused";
   if (answer?.check_id && BROKER_FINAL.has(reason)) {
@@ -1106,7 +1151,10 @@ async function sendOne(ctx, grant_id) {
     });
     return { ok: false, reason: "digest_mismatch", status: MAIL_STATES.quarantined, grant_id };
   }
-  if (allowed.effect_id && (mailEffectId(row) !== allowed.effect_id || mailDestDigest(row) !== allowed.dest_digest)) {
+  if (
+    allowed.effect_id &&
+    (mailEffectId(row) !== allowed.effect_id || mailDestDigest(row) !== allowed.dest_digest || row.valid_until !== allowed.valid_until)
+  ) {
     try {
       exclusiveRename(attempting, join(ctx.dirs[MAIL_STATES.quarantined], grant_id));
     } catch {
@@ -1442,7 +1490,12 @@ async function handle(req, res, ctx) {
     sendJson(res, 400, { ok: false, reason: "usage" });
     return;
   }
-  const out = reserveHold(ctx, { grant_id, slot: redeemed.slot, subject, body, valid_until: until });
+  const asked = await holdAllowed(ctx, { grant_id, slot: redeemed.slot, subject, body, valid_until: until });
+  if (!asked.ok) {
+    sendJson(res, 403, asked);
+    return;
+  }
+  const out = reserveHold(ctx, { grant_id, slot: redeemed.slot, subject, body, valid_until: until, check_id: asked.check_id });
   sendJson(res, out.ok ? 200 : 400, out);
 }
 
