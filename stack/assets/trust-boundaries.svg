@@ -1,141 +1,138 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="664" viewBox="0 0 1000 664" font-family="Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="704" viewBox="0 0 1000 704" font-family="Helvetica, Arial, sans-serif">
   <!-- Copyright © Advanced Micro Devices, Inc., or its affiliates. SPDX-License-Identifier: MIT -->
   <defs>
-    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <marker id="a" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto">
       <path d="M0,0 L10,5 L0,10 z" fill="#3b4252"/>
     </marker>
-    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <marker id="ar" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto">
       <path d="M0,0 L10,5 L0,10 z" fill="#b42318"/>
     </marker>
   </defs>
-  <rect width="1000" height="664" fill="#ffffff"/>
+  <rect width="1000" height="704" fill="#ffffff"/>
 
   <!-- column headers -->
   <g font-size="18" font-weight="bold" text-anchor="middle">
     <text x="141" y="36" fill="#b42318">Untrusted</text>
     <text x="526" y="36" fill="#1d4f91">Trusted (host)</text>
-    <text x="885" y="36" fill="#3b4252">External</text>
+    <text x="894" y="36" fill="#3b4252">External</text>
   </g>
 
   <!-- untrusted: session microVM -->
-  <rect x="16" y="56" width="250" height="336" rx="10" fill="#fdf2f1" stroke="#b42318" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <rect x="16" y="56" width="250" height="356" rx="10" fill="#fdf2f1" stroke="#b42318" stroke-width="1.6" stroke-dasharray="6 4"/>
   <text x="141" y="82" text-anchor="middle" font-size="16" fill="#b42318">Session microVM</text>
   <text x="141" y="100" text-anchor="middle" font-size="13.5" fill="#b42318">no network, no host mount</text>
 
-  <rect x="32" y="112" width="218" height="66" rx="6" fill="#ffffff" stroke="#b42318" stroke-width="1.2"/>
-  <text x="141" y="136" text-anchor="middle" font-size="16" fill="#1b2733">Agent harness</text>
-  <text x="141" y="155" text-anchor="middle" font-size="14" fill="#3b4252">runs unmodified,</text>
-  <text x="141" y="171" text-anchor="middle" font-size="14" fill="#3b4252">e.g. Claude Code</text>
+  <g text-anchor="middle">
+    <rect x="32" y="112" width="218" height="66" rx="6" fill="#ffffff" stroke="#b42318" stroke-width="1.2"/>
+    <text x="152" y="136" font-size="16" fill="#1b2733">Agent harness</text>
+    <text x="152" y="155" font-size="14" fill="#3b4252">runs unmodified,</text>
+    <text x="152" y="171" font-size="14" fill="#3b4252">e.g. Claude Code</text>
 
-  <rect x="32" y="304" width="218" height="66" rx="6" fill="#ffffff" stroke="#b42318" stroke-width="1.2"/>
-  <text x="141" y="328" text-anchor="middle" font-size="16" fill="#1b2733">Tool-call sandbox (AXIS)</text>
-  <text x="141" y="347" text-anchor="middle" font-size="14" fill="#3b4252">one per call, no network;</text>
-  <text x="141" y="363" text-anchor="middle" font-size="14" fill="#3b4252">its processes end with it</text>
+    <rect x="32" y="324" width="218" height="66" rx="6" fill="#ffffff" stroke="#b42318" stroke-width="1.2"/>
+    <text x="141" y="348" font-size="16" fill="#1b2733">Tool-call sandbox (AXIS)</text>
+    <text x="141" y="367" font-size="14" fill="#3b4252">one per call, no network;</text>
+    <text x="141" y="383" font-size="14" fill="#3b4252">its processes end with it</text>
+  </g>
 
   <!-- trusted: enforcement plane -->
-  <rect x="346" y="56" width="360" height="530" rx="10" fill="#eef4fc" stroke="#1d4f91" stroke-width="1.6"/>
+  <rect x="346" y="56" width="360" height="570" rx="10" fill="#eef4fc" stroke="#1d4f91" stroke-width="1.6"/>
   <text x="526" y="84" text-anchor="middle" font-size="16" fill="#1d4f91">Enforcement plane</text>
 
   <g text-anchor="middle">
     <rect x="362" y="112" width="328" height="66" rx="6" fill="#ffffff" stroke="#1d4f91" stroke-width="1.2"/>
     <text x="526" y="136" font-size="16" fill="#1b2733">Gateway</text>
-    <text x="526" y="155" font-size="14" fill="#3b4252">classifies the turn, screens results</text>
-    <text x="526" y="171" font-size="14" fill="#3b4252">and routes calls</text>
+    <text x="526" y="155" font-size="14" fill="#3b4252">turn classifier, result screening,</text>
+    <text x="526" y="171" font-size="14" fill="#3b4252">call and model routing</text>
 
-    <rect x="362" y="194" width="328" height="66" rx="6" fill="#ffffff" stroke="#1d4f91" stroke-width="1.2"/>
-    <text x="526" y="218" font-size="16" fill="#1b2733">Broker</text>
-    <text x="526" y="237" font-size="14" fill="#3b4252">catalog, leases, receipts;</text>
-    <text x="526" y="253" font-size="14" fill="#3b4252">sole ledger writer</text>
+    <rect x="362" y="214" width="328" height="66" rx="6" fill="#ffffff" stroke="#1d4f91" stroke-width="1.2"/>
+    <text x="536" y="238" font-size="16" fill="#1b2733">Broker</text>
+    <text x="536" y="257" font-size="14" fill="#3b4252">catalog, leases, receipts;</text>
+    <text x="536" y="273" font-size="14" fill="#3b4252">sole ledger writer</text>
 
-    <rect x="362" y="304" width="328" height="66" rx="6" fill="#ffffff" stroke="#1d4f91" stroke-width="1.2"/>
-    <text x="526" y="328" font-size="16" fill="#1b2733">Sandbox helper</text>
-    <text x="526" y="347" font-size="14" fill="#3b4252">redeems the receipt,</text>
-    <text x="526" y="363" font-size="14" fill="#3b4252">then starts the call</text>
+    <rect x="362" y="324" width="328" height="66" rx="6" fill="#ffffff" stroke="#1d4f91" stroke-width="1.2"/>
+    <text x="536" y="348" font-size="16" fill="#1b2733">Sandbox helper</text>
+    <text x="536" y="367" font-size="14" fill="#3b4252">redeems the receipt,</text>
+    <text x="536" y="383" font-size="14" fill="#3b4252">then starts the call</text>
 
-    <rect x="362" y="386" width="328" height="66" rx="6" fill="#ffffff" stroke="#1d4f91" stroke-width="1.2"/>
-    <text x="526" y="410" font-size="16" fill="#1b2733">Credential proxy and appliers</text>
-    <text x="526" y="429" font-size="14" fill="#3b4252">hold the credentials;</text>
-    <text x="526" y="445" font-size="14" fill="#3b4252">perform the effects</text>
+    <rect x="362" y="424" width="328" height="66" rx="6" fill="#ffffff" stroke="#1d4f91" stroke-width="1.2"/>
+    <text x="536" y="448" font-size="16" fill="#1b2733">Credential proxy and appliers</text>
+    <text x="536" y="467" font-size="14" fill="#3b4252">hold credentials, perform effects;</text>
+    <text x="536" y="483" font-size="14" fill="#3b4252">the proxy asks the broker first</text>
 
-    <rect x="362" y="468" width="328" height="66" rx="6" fill="#ffffff" stroke="#1d4f91" stroke-width="1.2"/>
-    <text x="526" y="492" font-size="16" fill="#1b2733">Staging → head</text>
-    <text x="526" y="511" font-size="14" fill="#3b4252">changes land only through</text>
-    <text x="526" y="527" font-size="14" fill="#3b4252">a checked release</text>
+    <rect x="362" y="506" width="328" height="66" rx="6" fill="#ffffff" stroke="#1d4f91" stroke-width="1.2"/>
+    <text x="526" y="530" font-size="16" fill="#1b2733">Staging → head</text>
+    <text x="526" y="549" font-size="14" fill="#3b4252">changes land only through</text>
+    <text x="526" y="565" font-size="14" fill="#3b4252">a checked release</text>
 
-    <text x="526" y="566" font-size="15" fill="#1d4f91">Approver: a person decides held requests</text>
+    <text x="526" y="604" font-size="15" fill="#1d4f91">Approver: a person decides held requests</text>
   </g>
 
   <!-- external -->
   <g text-anchor="middle">
-    <rect x="786" y="112" width="198" height="66" rx="6" fill="#f3f4f6" stroke="#6b7280" stroke-width="1.2"/>
-    <text x="885" y="136" font-size="16" fill="#1b2733">Model</text>
-    <text x="885" y="155" font-size="14" fill="#3b4252">Lemonade (local)</text>
-    <text x="885" y="171" font-size="14" fill="#3b4252">or frontier API</text>
-    <text x="885" y="197" font-size="13" font-style="italic" fill="#6b7280">declared exception</text>
+    <rect x="804" y="104" width="180" height="82" rx="6" fill="#f3f4f6" stroke="#6b7280" stroke-width="1.2"/>
+    <text x="894" y="127" font-size="16" fill="#1b2733">Model</text>
+    <text x="894" y="146" font-size="14" fill="#3b4252">Lemonade (local)</text>
+    <text x="894" y="162" font-size="14" fill="#3b4252">or frontier API</text>
+    <text x="894" y="178" font-size="13" font-style="italic" fill="#6b7280">declared exception</text>
 
-    <rect x="786" y="208" width="198" height="66" rx="6" fill="#f3f4f6" stroke="#6b7280" stroke-width="1.2"/>
-    <text x="885" y="232" font-size="16" fill="#1b2733">Witness</text>
-    <text x="885" y="251" font-size="14" fill="#3b4252">off-machine; cosigns</text>
-    <text x="885" y="267" font-size="14" fill="#3b4252">TPM-signed checkpoints</text>
+    <rect x="804" y="214" width="180" height="66" rx="6" fill="#f3f4f6" stroke="#6b7280" stroke-width="1.2"/>
+    <text x="894" y="238" font-size="16" fill="#1b2733">Witness</text>
+    <text x="894" y="257" font-size="14" fill="#3b4252">off-machine; cosigns</text>
+    <text x="894" y="273" font-size="14" fill="#3b4252">TPM-signed checkpoints</text>
 
-    <rect x="786" y="386" width="198" height="66" rx="6" fill="#f3f4f6" stroke="#6b7280" stroke-width="1.2"/>
-    <text x="885" y="425" font-size="16" fill="#1b2733">GitHub, mail, SQL</text>
+    <rect x="804" y="424" width="180" height="66" rx="6" fill="#f3f4f6" stroke="#6b7280" stroke-width="1.2"/>
+    <text x="894" y="454" font-size="16" fill="#1b2733">GitHub, mail, SQL</text>
+    <text x="894" y="473" font-size="13" font-style="italic" fill="#6b7280">mail, SQL: not yet routed</text>
 
-    <rect x="786" y="468" width="198" height="66" rx="6" fill="#f3f4f6" stroke="#6b7280" stroke-width="1.2"/>
-    <text x="885" y="507" font-size="16" fill="#1b2733">Developer's checkout</text>
+    <rect x="804" y="506" width="180" height="66" rx="6" fill="#f3f4f6" stroke="#6b7280" stroke-width="1.2"/>
+    <text x="894" y="545" font-size="16" fill="#1b2733">Developer's checkout</text>
   </g>
 
   <!-- the only channel out of the VM -->
-  <line x1="250" y1="145" x2="359" y2="145" stroke="#b42318" stroke-width="2.6" marker-end="url(#ar)"/>
-  <text x="305" y="134" text-anchor="middle" font-size="12" font-weight="bold" fill="#b42318">only channel</text>
-  <text x="305" y="164" text-anchor="middle" font-size="13" fill="#b42318">(vsock)</text>
+  <line x1="250" y1="145" x2="362" y2="145" stroke="#b42318" stroke-width="2.6" marker-end="url(#ar)"/>
+  <text x="304" y="135" text-anchor="middle" font-size="12.5" font-weight="bold" fill="#b42318">only link</text>
+  <text x="304" y="163" text-anchor="middle" font-size="12.5" fill="#b42318">vsock</text>
 
-  <!-- arrows inside and out -->
-  <g stroke="#3b4252" stroke-width="1.4" marker-end="url(#a)">
-    <line x1="526" y1="178" x2="526" y2="191"/>
-    <line x1="526" y1="260" x2="526" y2="301"/>
-    <line x1="362" y1="337" x2="253" y2="337"/>
-    <line x1="690" y1="145" x2="783" y2="145"/>
-    <line x1="690" y1="241" x2="783" y2="241"/>
-    <line x1="690" y1="419" x2="783" y2="419"/>
-    <line x1="690" y1="501" x2="783" y2="501"/>
+  <!-- arrows: each runs between two box edges -->
+  <g stroke="#3b4252" stroke-width="1.6" marker-end="url(#a)" fill="none">
+    <line x1="470" y1="178" x2="470" y2="214"/>
+    <line x1="470" y1="324" x2="470" y2="280"/>
+    <line x1="362" y1="357" x2="250" y2="357"/>
+    <line x1="690" y1="145" x2="804" y2="145"/>
+    <line x1="690" y1="247" x2="804" y2="247"/>
+    <line x1="690" y1="457" x2="804" y2="457"/>
+    <line x1="690" y1="539" x2="804" y2="539"/>
   </g>
   <g font-size="12.5" fill="#3b4252">
-    <text x="534" y="286">receipt, via the gateway</text>
-    <text x="305" y="329" text-anchor="middle">starts</text>
-    <text x="738" y="137" text-anchor="middle">model calls</text>
-    <text x="738" y="219" text-anchor="middle">TPM-signed</text>
-    <text x="738" y="233" text-anchor="middle">checkpoints</text>
-    <text x="738" y="411" text-anchor="middle">effects</text>
-    <text x="738" y="493" text-anchor="middle">pull</text>
+    <text x="480" y="201">admit this call?</text>
+    <text x="480" y="307">redeem the receipt</text>
+    <text x="306" y="349" text-anchor="middle">starts</text>
+    <text x="747" y="137" text-anchor="middle">model calls</text>
+    <text x="747" y="239" text-anchor="middle">checkpoints</text>
+    <text x="747" y="449" text-anchor="middle">effects</text>
+    <text x="747" y="531" text-anchor="middle">pull</text>
   </g>
 
-  <!-- numbered call path: badges on the boxes' corners -->
-  <g font-size="13" font-weight="bold" text-anchor="middle" fill="#ffffff" stroke-width="2" stroke="#ffffff">
-    <circle cx="32" cy="112" r="12" fill="#b42318"/>
-    <circle cx="362" cy="194" r="12" fill="#1d4f91"/>
-    <circle cx="362" cy="304" r="12" fill="#1d4f91"/>
-    <circle cx="362" cy="386" r="12" fill="#1d4f91"/>
-  </g>
-  <g font-size="13" font-weight="bold" text-anchor="middle" fill="#ffffff">
-    <text x="32" y="117">1</text>
-    <text x="362" y="199">2</text>
-    <text x="362" y="309">3</text>
-    <text x="362" y="391">4</text>
+  <!-- numbered call path: badges inside the boxes that act -->
+  <g font-size="13" font-weight="bold" text-anchor="middle">
+    <circle cx="54" cy="145" r="12" fill="#b42318"/><text x="54" y="150" fill="#ffffff">1</text>
+    <circle cx="386" cy="247" r="12" fill="#1d4f91"/><text x="386" y="252" fill="#ffffff">2</text>
+    <circle cx="386" cy="357" r="12" fill="#1d4f91"/><text x="386" y="362" fill="#ffffff">3</text>
+    <circle cx="386" cy="457" r="12" fill="#1d4f91"/><text x="386" y="462" fill="#ffffff">4</text>
   </g>
 
   <!-- legend -->
   <g font-size="13.5" fill="#3b4252">
-    <circle cx="28" cy="612" r="10" fill="#b42318"/><text x="28" y="617" text-anchor="middle" fill="#fff" font-weight="bold" font-size="12">1</text>
-    <text x="45" y="617">proposes a call</text>
-    <circle cx="186" cy="612" r="10" fill="#1d4f91"/><text x="186" y="617" text-anchor="middle" fill="#fff" font-weight="bold" font-size="12">2</text>
-    <text x="203" y="617">admits it, records it, issues a receipt</text>
-    <circle cx="500" cy="612" r="10" fill="#1d4f91"/><text x="500" y="617" text-anchor="middle" fill="#fff" font-weight="bold" font-size="12">3</text>
-    <text x="517" y="617">redeems the receipt before execution</text>
-    <circle cx="800" cy="612" r="10" fill="#1d4f91"/><text x="800" y="617" text-anchor="middle" fill="#fff" font-weight="bold" font-size="12">4</text>
-    <text x="817" y="617">performs the effect</text>
-    <rect x="20" y="636" width="16" height="12" fill="#fdf2f1" stroke="#b42318" stroke-dasharray="3 2"/><text x="44" y="647">untrusted</text>
-    <rect x="128" y="636" width="16" height="12" fill="#eef4fc" stroke="#1d4f91"/><text x="152" y="647">trusted (host)</text>
-    <rect x="266" y="636" width="16" height="12" fill="#f3f4f6" stroke="#6b7280"/><text x="290" y="647">external</text>
+    <circle cx="28" cy="652" r="10" fill="#b42318"/><text x="28" y="657" text-anchor="middle" fill="#fff" font-weight="bold" font-size="12">1</text>
+    <text x="45" y="657">proposes a call</text>
+    <circle cx="186" cy="652" r="10" fill="#1d4f91"/><text x="186" y="657" text-anchor="middle" fill="#fff" font-weight="bold" font-size="12">2</text>
+    <text x="203" y="657">admits it, records it, issues a receipt</text>
+    <circle cx="500" cy="652" r="10" fill="#1d4f91"/><text x="500" y="657" text-anchor="middle" fill="#fff" font-weight="bold" font-size="12">3</text>
+    <text x="517" y="657">redeems the receipt before execution</text>
+    <circle cx="800" cy="652" r="10" fill="#1d4f91"/><text x="800" y="657" text-anchor="middle" fill="#fff" font-weight="bold" font-size="12">4</text>
+    <text x="817" y="657">performs the effect</text>
+    <rect x="20" y="676" width="16" height="12" fill="#fdf2f1" stroke="#b42318" stroke-dasharray="3 2"/><text x="44" y="687">untrusted</text>
+    <rect x="128" y="676" width="16" height="12" fill="#eef4fc" stroke="#1d4f91"/><text x="152" y="687">trusted (host)</text>
+    <rect x="266" y="676" width="16" height="12" fill="#f3f4f6" stroke="#6b7280"/><text x="290" y="687">external</text>
   </g>
 </svg>

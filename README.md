@@ -30,8 +30,9 @@ orchestrator, no rack control plane, no third-party SaaS.
   ledger checkpoints signed with this machine's TPM key, so rewriting
   checkpointed history is caught.
 
-This describes the default `--harness vm` install, except the mail and SQL
-appliers, which the installer does not set up. Assets, adversaries and
+This describes the default `--harness vm` install, except the file, mail and
+SQL appliers: the installer does not set them up, and the gateway does not
+route effects to them yet. Assets, adversaries and
 residual risks are in [`THREAT_MODEL.md`](./THREAT_MODEL.md).
 
 The agent is governed on **two planes**:
@@ -84,7 +85,7 @@ cloud Devin can send its model calls through a gateway on this machine:
 
 ## Architecture
 
-![GAS architecture: the harness in the session microVM reaches the gateway only through the sandbox helper; the broker mints each turn's lease from the signed catalog, admits each call, writes it to the SQLite ledger and returns a receipt that the helper redeems before the runner starts the call under AXIS; the credential proxy and appliers perform effects; the witness cosigns ledger checkpoints.](./stack/assets/architecture.png)
+![GAS architecture: the harness in the session microVM reaches the gateway only through the sandbox helper; the broker mints each turn's lease from the signed catalog, admits each call, writes it to the SQLite ledger and returns a receipt that the helper redeems before the runner starts the call under AXIS; the credential proxy and appliers perform effects; the witness cosigns ledger checkpoints.](./stack/assets/architecture.svg)
 
 Each host service runs under its own account. The lettered steps happen once
 per turn, the numbered steps for each tool call. Each component is described

@@ -3,278 +3,296 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Regenerate stack/assets/architecture.png.
+"""Write stack/assets/architecture.svg.
 
 Components of the default `--harness vm` install: the session microVM
 (harness, guest-proxy, sandbox-runner under AXIS), the host services, each
-under its own account (sandbox-helper, gateway, broker with its ledger,
-approver, credential proxy and appliers), and what lies outside the machine
-(witness, GitHub, mail and SQL destinations, the developer's checkout, the
-model).
+under its own account (sandbox-helper, gateway, catalog, approver, broker and
+its ledger, credential proxy and appliers), and what lies outside the machine
+(witness, GitHub, mail and SQL destinations, the models, the developer's
+checkout).
+
+`--paper PATH` writes the figure without its title and step key, which a
+caption carries instead.
 """
 import os
+import sys
+from xml.sax.saxutils import escape
 
-import matplotlib
-
-matplotlib.use("Agg")
-
-import matplotlib.pyplot as plt  # noqa: E402
-from matplotlib.lines import Line2D  # noqa: E402
-from matplotlib.patches import (  # noqa: E402
-    FancyArrowPatch,
-    FancyBboxPatch,
-    PathPatch,
-)
-from matplotlib.path import Path  # noqa: E402
-
-# ---------------------------------------------------------------- palette
-RED_E, RED_F, RED_T = "#b42318", "#fdf2f1", "#b42318"
-BLUE_E, BLUE_F, BLUE_T = "#1d4f91", "#eef4fc", "#1d4f91"
-GREEN_E, GREEN_F, GREEN_T = "#2f9e44", "#eef8f0", "#2f7d3a"
-GREY_E, GREY_F, DARK = "#6b7280", "#f3f4f6", "#3b4252"
-INK = "#1f2530"
+RED, RED_F = "#b42318", "#fdf2f1"
+BLUE, BLUE_F = "#1d4f91", "#eef4fc"
+GREEN, GREEN_F = "#2f7d3a", "#eef8f0"
+GREY, GREY_F = "#6b7280", "#f3f4f6"
+INK, MUTED, LINE = "#1b2733", "#3b4252", "#3b4252"
 TURN = "#b45309"
 
-TSIZE, BSIZE, LSIZE = 14.5, 12.5, 12
+TS, BS, LS = 15, 13.5, 12.5  # box title, box body, arrow label
+W = 1200
+DASH = "6 4"  # built, not yet routed by the gateway
 
-W, H, FOOT = 1300, 1205, 280
-fig = plt.figure(figsize=(W / 100, (H + FOOT) / 100), dpi=100)
-ax = fig.add_axes([0, 0, 1, 1])
-ax.set_xlim(0, W)
-ax.set_ylim(-FOOT, H)
-ax.set_aspect("equal")
-ax.axis("off")
+out = []
 
 
-def rbox(x0, y0, x1, y1, edge, face, lw=2.0, rnd=11, z=1, ls="solid"):
-    ax.add_patch(
-        FancyBboxPatch(
-            (x0, y0),
-            x1 - x0,
-            y1 - y0,
-            boxstyle=f"round,pad=0,rounding_size={rnd}",
-            linewidth=lw,
-            edgecolor=edge,
-            facecolor=face,
-            linestyle=ls,
-            zorder=z,
+def text(x, y, s, size=BS, color=INK, weight="normal", anchor="start"):
+    out.append(
+        f'<text x="{x}" y="{y}" font-size="{size}" fill="{color}" font-weight="{weight}" '
+        f'text-anchor="{anchor}" xml:space="preserve">{escape(s)}</text>'
+    )
+
+
+def rect(x, y, w, h, edge, fill, rx=8, sw=1.4, dash=None):
+    d = f' stroke-dasharray="{dash}"' if dash else ""
+    out.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{rx}" fill="{fill}" stroke="{edge}" stroke-width="{sw}"{d}/>')
+
+
+def box(x, y, w, h, edge, title, lines=(), fill="#ffffff", tcolor=None):
+    rect(x, y, w, h, edge, fill)
+    text(x + 14, y + 24, title, TS, tcolor or edge, "bold")
+    for i, s in enumerate(lines):
+        text(x + 14, y + 45 + i * 18, s, BS, INK)
+
+
+def arrow(pts, color=LINE, sw=1.6, marker="a", dash=None):
+    d = f' stroke-dasharray="{dash}"' if dash else ""
+    p = " ".join(f"{x},{y}" for x, y in pts)
+    out.append(f'<polyline points="{p}" fill="none" stroke="{color}" stroke-width="{sw}" stroke-linejoin="round"{d} marker-end="url(#{marker})"/>')
+
+
+def label(x, y, s, color=MUTED, anchor="start", size=LS, bg=BLUE_F):
+    w = len(s) * size * 0.52 + 6
+    x0 = x - 3 if anchor == "start" else (x - w + 3 if anchor == "end" else x - w / 2)
+    out.append(f'<rect x="{x0:.1f}" y="{y - size + 1}" width="{w:.1f}" height="{size + 4}" fill="{bg}"/>')
+    text(x, y, s, size, color, anchor=anchor)
+
+
+def badge(cx, cy, s, color=BLUE):
+    if len(s) > 2:
+        out.append(f'<rect x="{cx - 17}" y="{cy - 11}" width="34" height="22" rx="11" fill="{color}" stroke="#ffffff" stroke-width="2"/>')
+    else:
+        out.append(f'<circle cx="{cx}" cy="{cy}" r="11" fill="{color}" stroke="#ffffff" stroke-width="2"/>')
+    text(cx, cy + 4.5, s, 12, "#ffffff", "bold", "middle")
+
+
+def draw(paper):
+    top = 0 if paper else 56
+    Y = lambda y: y + top  # noqa: E731
+
+    if not paper:
+        text(W / 2, 38, "GAS Architecture", 26, INK, "bold", "middle")
+
+    # session microVM (untrusted)
+    rect(16, Y(4), W - 32, 130, RED, RED_F, rx=12, sw=1.6, dash="7 5")
+    text(32, Y(26), "Session microVM (untrusted): no network interface, no host mount", 14, RED, "bold")
+    box(40, Y(40), 300, 80, RED, "sandbox-runner + AXIS", ["runs each tool call under the", "lease's AXIS policy, as a separate user"])
+    box(460, Y(40), 270, 80, RED, "Claude Code harness", ["Landlock + seccomp;", "its file and shell tools off"])
+    box(900, Y(40), 260, 80, RED, "guest-proxy", ["the harness's only wire out"])
+    arrow([(730, Y(80)), (900, Y(80))], RED, 2.4, "r")
+    badge(815, Y(80), "1")
+
+    # host (trusted)
+    rect(16, Y(176), W - 32, 728, BLUE, BLUE_F, rx=12, sw=1.6)
+    text(32, Y(198), "Host (trusted): each service under its own account", 14, BLUE, "bold")
+    box(30, Y(212), W - 60, 62, BLUE, "sandbox-helper",
+        ["Firecracker VMM, no NIC; terminates the VM's vsock; starts a call in the VM only after the broker redeems its receipt"])
+
+    # VM <-> host
+    arrow([(185, Y(212)), (185, Y(120))], LINE, 1.8)
+    badge(168, Y(150), "8")
+    label(196, Y(154), "vsock: exec", bg="#ffffff")
+    arrow([(1030, Y(120)), (1030, Y(212))], RED, 2.4, "r")
+    badge(1047, Y(150), "2")
+    label(1018, Y(154), "vsock", RED, "end", bg="#ffffff")
+
+    # left column: catalog, approver, broker, ledger
+    box(66, Y(330), 124, 74, BLUE, "catalog", ["signed; caps", "each turn"])
+    box(206, Y(330), 124, 74, BLUE, "approver", ["a person decides", "held requests"])
+    box(66, Y(440), 264, 250, BLUE, "broker", [
+        "per turn: mints a lease within",
+        "the catalog row, with its AXIS",
+        "policy digest",
+        "",
+        "per call: checks the lease,",
+        "writes the ledger, returns",
+        "a receipt",
+        "",
+        "per effect: checks it again",
+    ])
+    box(66, Y(740), 264, 84, GREEN, "SQLite ledger", ["hash-chained; only the broker", "writes it"], fill=GREEN_F, tcolor=GREEN)
+    arrow([(128, Y(404)), (128, Y(440))], LINE, 1.8)
+    badge(111, Y(421), "C", TURN)
+    arrow([(268, Y(404)), (268, Y(440))], LINE, 1.8)
+    label(278, Y(425), "decisions")
+
+    # gateway and its planes
+    rect(450, Y(330), W - 480, 400, BLUE, "#ffffff", sw=2)
+    text(466, Y(352), "gateway", 16, BLUE, "bold")
+    box(466, Y(396), 688, 104, BLUE, "tool plane", ["MCP and file tools", "admission (consults DefenseClaw)"])
+    box(466, Y(540), 274, 76, BLUE, "inference plane", ["screens tool results; routes model", "calls, local or frontier"])
+    box(466, Y(626), 214, 80, BLUE, "turn classifier", ["asks a local model which", "catalog rows the turn needs"])
+    box(1010, Y(540), 144, 110, BLUE, "staging plane", ["staging -> head", "only by a checked", "release"])
+
+    # helper <-> gateway
+    arrow([(1030, Y(274)), (1030, Y(396))], RED, 2.4, "r")
+    label(1018, Y(306), "unix socket", RED, "end")
+    arrow([(560, Y(396)), (560, Y(274))], LINE, 1.8)
+    badge(543, Y(302), "6")
+    label(572, Y(306), "run this call (with receipt from 5)")
+
+    # helper -> broker: redeem
+    arrow([(46, Y(274)), (46, Y(600)), (66, Y(600))], LINE, 1.8)
+    label(54, Y(296), "redeem receipt")
+    badge(46, Y(470), "7")
+
+    # tool plane -> approver: held requests
+    arrow([(466, Y(416)), (396, Y(416)), (396, Y(363)), (330, Y(363))], LINE, 1.8)
+    label(363, Y(355), "held", anchor="middle")
+
+    # tool plane <-> broker
+    arrow([(466, Y(452)), (330, Y(452))], LINE, 1.8)
+    label(372, Y(444), "admit?", anchor="middle")
+    badge(424, Y(452), "3")
+    arrow([(330, Y(484)), (466, Y(484))], LINE, 1.8)
+    label(372, Y(476), "receipt", anchor="middle")
+    badge(424, Y(484), "5")
+
+    # turn classifier -> broker: the turn's rows
+    arrow([(466, Y(666)), (330, Y(666))], LINE, 1.8)
+    label(372, Y(658), "propose", anchor="middle")
+    badge(424, Y(666), "B", TURN)
+
+    # broker -> ledger
+    arrow([(198, Y(690)), (198, Y(740))], GREEN, 2.2, "g")
+    badge(181, Y(715), "4")
+    label(210, Y(719), "sole writer", GREEN)
+
+    # tool plane -> effects, and each effect back to the broker
+    box(780, Y(790), 150, 80, BLUE, "credential proxy", ["holds the", "credentials"])
+    box(945, Y(790), 160, 80, BLUE, "appliers", ["file, mail, SQL;", "separate servers"])
+    arrow([(850, Y(500)), (850, Y(790))], LINE, 1.8)
+    label(860, Y(530), "ticket", bg="#ffffff")
+    # dashed: the gateway routes no effect to the appliers yet
+    arrow([(985, Y(500)), (985, Y(790))], LINE, 1.8, dash=DASH)
+    label(995, Y(530), "apply", bg="#ffffff")
+    badge(850, Y(610), "9a")
+    badge(985, Y(610), "9b")
+    arrow([(780, Y(830)), (760, Y(830)), (760, Y(518)), (330, Y(518))], LINE, 1.8)
+    # the appliers' check joins it, hopping over the ticket arrow
+    jy = Y(760)
+    out.append(
+        f'<path d="M 945 {Y(850)} H 938 V {jy} H 858 A 8 8 0 0 0 842 {jy} H 760" fill="none" '
+        f'stroke="{LINE}" stroke-width="1.8" stroke-linejoin="round" stroke-dasharray="{DASH}"/>'
+    )
+    out.append(f'<circle cx="760" cy="{jy}" r="3.5" fill="{LINE}"/>')
+    badge(760, Y(640), "10")
+    label(372, Y(510), "check", anchor="middle")
+
+    # out of the machine
+    by = Y(944)
+    box(66, by, 264, 80, GREY, "witness", ["off-machine; cosigns", "TPM-signed checkpoints"], fill=GREY_F, tcolor=MUTED)
+    box(470, by, 135, 80, GREY, "Lemonade", ["local model"], fill=GREY_F, tcolor=MUTED)
+    box(620, by, 130, 80, GREY, "frontier", ["API, opt-in"], fill=GREY_F, tcolor=MUTED)
+    box(780, by, 150, 80, GREY, "GitHub", ["push, PRs"], fill=GREY_F, tcolor=MUTED)
+    box(945, by, 140, 80, GREY, "mail, SQL", ["files, mail, DBs"], fill=GREY_F, tcolor=MUTED)
+    box(1100, by, 84, 80, GREY, "checkout", ["your repo"], fill=GREY_F, tcolor=MUTED)
+
+    arrow([(198, Y(824)), (198, by)], GREEN, 2.2, "g")
+    label(210, Y(926), "TPM-signed checkpoints", GREEN, bg="#ffffff")
+    arrow([(540, Y(706)), (540, by)], LINE, 1.8)
+    badge(540, Y(800), "A", TURN)
+    # the inference plane's model calls: one line, forked; each call takes one branch
+    arrow([(715, Y(616)), (715, by)], LINE, 1.8)
+    arrow([(715, Y(790)), (590, Y(790)), (590, by)], LINE, 1.8)
+    out.append(f'<circle cx="715" cy="{Y(790)}" r="3.5" fill="{LINE}"/>')
+    for i, s in enumerate(["one per call:", "the router picks", "(local by default)"]):
+        label(598, Y(818 + i * 15), s, size=11.5)
+    arrow([(855, Y(870)), (855, by)], LINE, 1.8)
+    badge(838, Y(922), "11a")
+    arrow([(1015, Y(870)), (1015, by)], LINE, 1.8, dash=DASH)
+    badge(998, Y(922), "11b")
+    label(1025, Y(926), "effects", bg="#ffffff")
+    arrow([(1142, Y(650)), (1142, by)], LINE, 1.8)
+    label(1132, Y(926), "pull", anchor="end", bg="#ffffff")
+
+    end = by + 80
+    if paper:
+        return end + 12
+
+    # legend
+    ly = end + 34
+    for x, color, sw, s in [(40, RED, 2.4, "untrusted bytes from the microVM"), (330, LINE, 1.8, "calls and checks"),
+                            (520, GREEN, 2.2, "ledger checkpoints to the witness")]:
+        out.append(f'<line x1="{x}" y1="{ly - 4}" x2="{x + 30}" y2="{ly - 4}" stroke="{color}" stroke-width="{sw}"/>')
+        text(x + 38, ly, s, 12.5, MUTED)
+    out.append(f'<line x1="790" y1="{ly - 4}" x2="820" y2="{ly - 4}" stroke="{LINE}" stroke-width="1.8" stroke-dasharray="{DASH}"/>')
+    text(828, ly, "built; the gateway does not route effects there yet", 12.5, MUTED)
+    ly += 24
+    for x, edge, fill, dash, s in [(40, RED, RED_F, "4 3", "untrusted"), (170, BLUE, BLUE_F, None, "trusted host"),
+                                   (330, GREY, GREY_F, None, "outside the trust boundary")]:
+        d = f' stroke-dasharray="{dash}"' if dash else ""
+        out.append(f'<rect x="{x}" y="{ly - 12}" width="30" height="13" rx="3" fill="{fill}" stroke="{edge}" stroke-width="1.3"{d}/>')
+        text(x + 38, ly, s, 12.5, MUTED)
+
+    # step key
+    ky = ly + 38
+    text(40, ky, "At the start of each turn", 13.5, TURN, "bold")
+    for i, s in enumerate([
+        "A  a local model picks the catalog rows the turn needs",
+        "B  the turn classifier proposes those rows to the broker",
+        "C  the broker mints the turn's lease, never wider than the catalog",
+    ]):
+        text(40, ky + 22 + i * 20, s, 12.5, INK)
+    ky += 22 + 3 * 20 + 18
+    text(40, ky, "For each tool call", 13.5, BLUE, "bold")
+    for i, s in enumerate([
+        "1  the harness calls a tool",
+        "2  the call reaches the gateway, relayed unread by the helper",
+        "3  the gateway asks the broker to admit it",
+        "4  the broker checks the lease and writes the call to the ledger",
+        "5  the broker returns a one-use receipt",
+    ]):
+        text(40, ky + 22 + i * 20, s, 12.5, INK)
+    right = [
+        ("then, for a command (no network, no credentials):", True),
+        ("6  the gateway asks the helper to run it (with receipt from 5)", False),
+        ("7  the helper redeems the receipt with the broker", False),
+        ("8  only then the runner starts it under AXIS", False),
+        ("or, for an effect (git push, file, mail, SQL), never run in the VM:", True),
+        ("9a  a git push or pull request goes to the credential proxy", False),
+        ("9b  a file, mail or SQL effect goes to an applier (not yet routed)", False),
+        ("10  the credential proxy (9a) or the file applier (9b) asks the broker", False),
+        ("      again before it acts; the mail and SQL appliers do not yet", False),
+        ("11a / 11b  the effect is performed", False),
+    ]
+    for i, (s, head) in enumerate(right):
+        text(580, ky + 22 + i * 20, s, 12.5, BLUE if head else INK, "bold" if head else "normal")
+    text(40, ky + 22 + 6 * 20, "Not drawn: web and outside MCP tools, which the gateway calls itself.", 12.5, MUTED)
+    return ky + 22 + len(right) * 20
+
+
+def main():
+    paper = None
+    if len(sys.argv) == 3 and sys.argv[1] == "--paper":
+        paper = sys.argv[2]
+    h = draw(bool(paper))
+    head = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{h}" viewBox="0 0 {W} {h}" '
+        'font-family="Helvetica, Arial, sans-serif">\n'
+        "  <!-- Copyright © Advanced Micro Devices, Inc., or its affiliates. SPDX-License-Identifier: MIT -->\n"
+        "  <!-- Generated by stack/assets/make_architecture.py; edit that, not this. -->\n"
+        "  <defs>\n"
+    )
+    for mid, color in [("a", LINE), ("r", RED), ("g", GREEN)]:
+        head += (
+            f'    <marker id="{mid}" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="9" markerHeight="9" '
+            f'markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="{color}"/></marker>\n'
         )
-    )
+    head += f'  </defs>\n  <rect width="{W}" height="{h}" fill="#ffffff"/>\n'
+    svg = head + "\n".join("  " + s for s in out) + "\n</svg>\n"
+    path = paper or os.path.join(os.path.dirname(os.path.abspath(__file__)), "architecture.svg")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(svg)
+    print("wrote", path)
 
 
-def card(x0, y0, x1, y1, edge, title, body, tcolor=None, face="white", z=3):
-    rbox(x0, y0, x1, y1, edge, face, lw=1.8, z=z)
-    ax.text(x0 + 14, y1 - 12, title, ha="left", va="top", fontsize=TSIZE, fontweight="bold", color=tcolor or edge, zorder=z + 1)
-    if body:
-        ax.text(x0 + 14, y1 - 38, body, ha="left", va="top", fontsize=BSIZE, color=INK, linespacing=1.35, zorder=z + 1)
-
-
-def arrow(pts, color, lw=2.0, scale=16, z=8):
-    verts = list(pts)
-    codes = [Path.MOVETO] + [Path.LINETO] * (len(verts) - 1)
-    ax.add_patch(
-        PathPatch(Path(verts, codes), fill=False, edgecolor=color, lw=lw, joinstyle="round", capstyle="round", zorder=z)
-    )
-    ax.add_patch(
-        FancyArrowPatch(
-            verts[-2],
-            verts[-1],
-            arrowstyle="-|>",
-            mutation_scale=scale,
-            color=color,
-            lw=lw,
-            shrinkA=0,
-            shrinkB=0,
-            zorder=z,
-        )
-    )
-
-
-def label(x, y, text, color, ha="left", size=LSIZE):
-    ax.text(
-        x,
-        y,
-        text,
-        ha=ha,
-        va="center",
-        fontsize=size,
-        color=color,
-        zorder=9,
-        bbox=dict(boxstyle="square,pad=0.15", facecolor="white", edgecolor="none"),
-    )
-
-
-def step(x, y, n, color=BLUE_E):
-    ax.add_patch(plt.Circle((x, y), 13, facecolor=color, edgecolor="white", lw=1.5, zorder=10))
-    ax.text(x, y - 0.5, str(n), ha="center", va="center", fontsize=11, fontweight="bold", color="white", zorder=11)
-
-
-def zone(x, y, text, color, size=13):
-    ax.text(x, y, text, ha="left", va="center", fontsize=size, fontweight="bold", color=color, zorder=5)
-
-
-# ---------------------------------------------------------------- title
-ax.text(W / 2, H - 34, "GAS Architecture", ha="center", va="center",
-        fontsize=30, fontweight="bold", color="#1b2733")
-
-# ---------------------------------------------------------------- session microVM (untrusted)
-rbox(30, 990, 1270, 1135, RED_E, RED_F, lw=1.8, rnd=14, z=0, ls=(0, (6, 4)))
-zone(45, 1118, "Session microVM (untrusted): no network interface, no host mount", RED_T)
-card(45, 1000, 385, 1098, RED_E, "sandbox-runner + AXIS", "runs each tool call under the\nlease's AXIS policy, as its own user")
-card(440, 1000, 790, 1098, RED_E, "Claude Code harness", "Landlock + seccomp;\nbuilt-in tools off")
-card(980, 1000, 1255, 1098, RED_E, "guest-proxy", "the harness's only\nwire out")
-arrow([(790, 1049), (977, 1049)], RED_E)
-
-# ---------------------------------------------------------------- host (trusted)
-rbox(30, 200, 1270, 930, BLUE_E, BLUE_F, lw=1.8, rnd=14, z=0)
-zone(230, 913, "Host (trusted): one account and one socket per service", BLUE_T)
-
-card(45, 790, 1255, 890, BLUE_E, "sandbox-helper",
-     "Firecracker VMM, no NIC; terminates both vsock ports;\n"
-     "starts a call in the VM only after the broker redeems its receipt")
-
-# left column
-card(70, 620, 215, 738, BLUE_E, "catalog", "signed; limits\nwhat a turn\nmay do")
-card(235, 620, 380, 738, BLUE_E, "approver", "a person\ndecides\nheld turns")
-card(70, 350, 380, 555, BLUE_E, "broker",
-     "each turn: mints a lease with the\nrow's limits + AXIS policy digest\n\n"
-     "each call: is the lease live and\nthe call allowed? If so, writes\nthe ledger, returns a receipt")
-card(70, 220, 380, 315, GREEN_E, "SQLite ledger", "hash-chained;\nonly the broker writes it", tcolor=GREEN_T, face=GREEN_F)
-
-# gateway daemon
-rbox(470, 410, 1255, 730, BLUE_E, "white", lw=2.2, rnd=12, z=1)
-ax.text(862, 712, "gateway", ha="center", va="center", fontsize=14, fontweight="bold", color=BLUE_T, zorder=5)
-card(485, 560, 800, 690, BLUE_E, "tool plane", "MCP tools; admission\n(consults DefenseClaw)")
-card(840, 560, 1240, 690, BLUE_E, "inference plane", "sees each new user turn; screens\ntool results; routes model calls")
-card(485, 425, 800, 535, BLUE_E, "turn classifier", "asks the local model which\ncatalog rows the turn needs")
-card(955, 425, 1240, 535, BLUE_E, "staging plane", "staging -> head only by\na checked release")
-arrow([(840, 600), (820, 600), (820, 515), (803, 515)], DARK, lw=1.6, scale=13)
-
-rbox(458, 212, 885, 385, BLUE_E, BLUE_F, lw=1.2, rnd=10, z=2, ls=(0, (4, 3)))
-card(472, 225, 690, 350, BLUE_E, "credential proxy", "holds the\ncredentials")
-card(705, 225, 873, 350, BLUE_E, "appliers", "file, mail, SQL;\nseparate servers")
-
-# ---------------------------------------------------------------- outside
-card(70, 56, 380, 150, GREY_E, "witness", "off-machine; cosigns\nTPM-signed checkpoints", tcolor=DARK, face=GREY_F)
-card(440, 56, 600, 150, GREY_E, "GitHub", "push, PRs", tcolor=DARK, face=GREY_F)
-card(612, 56, 830, 150, GREY_E, "mail, SQL", "files, mail, DBs", tcolor=DARK, face=GREY_F)
-card(1149, 56, 1272, 150, GREY_E, "checkout", "your repo", tcolor=DARK, face=GREY_F)
-card(842, 56, 1012, 150, GREY_E, "Lemonade", "local model", tcolor=DARK, face=GREY_F)
-card(1022, 56, 1141, 150, GREY_E, "frontier", "API, opt-in", tcolor=DARK, face=GREY_F)
-
-# ---------------------------------------------------------------- arrows
-# untrusted bytes: harness traffic in, exec out
-arrow([(1200, 1000), (1200, 893)], RED_E, lw=2.8, scale=19)
-label(1180, 958, "vsock", RED_T, ha="right")
-# the helper only copies these bytes (sandbox-helper/src/harness_forward.rs)
-ax.add_line(Line2D([1200, 1200], [890, 790], color=RED_E, lw=2.8, linestyle=(0, (2, 1.5)), zorder=8))
-arrow([(1200, 790), (1200, 733)], RED_E, lw=2.8, scale=19)
-label(1180, 762, "unix socket", RED_T, ha="right")
-arrow([(200, 890), (200, 997)], DARK)
-label(208, 958, "vsock: exec", DARK)
-arrow([(640, 730), (640, 787)], DARK)
-label(648, 760, "run this call (with receipt from 5)", DARK)
-
-# checks with the broker
-arrow([(52, 790), (52, 440), (67, 440)], DARK)
-label(60, 768, "redeem receipt", DARK)
-arrow([(142, 620), (142, 558)], DARK)
-arrow([(307, 620), (307, 558)], DARK)
-label(299, 588, "decisions", DARK, ha="right")
-arrow([(470, 680), (383, 680)], DARK)
-label(426, 697, "held turns", DARK, ha="center")
-arrow([(485, 530), (383, 530)], DARK)
-label(426, 553, "propose", DARK, ha="center")
-arrow([(470, 480), (383, 480)], DARK)
-label(426, 503, "admit?", DARK, ha="center")
-arrow([(380, 430), (467, 430)], DARK)
-label(426, 453, "receipt", DARK, ha="center")
-arrow([(460, 330), (430, 330), (430, 385), (383, 385)], DARK)
-label(422, 326, "check", DARK, ha="right")
-arrow([(565, 410), (565, 353)], DARK)
-label(573, 395, "ticket", DARK)
-arrow([(765, 410), (765, 353)], DARK)
-label(773, 395, "apply", DARK)
-
-# out of the machine
-arrow([(225, 350), (225, 318)], GREEN_E, lw=2.4)
-label(233, 334, "sole writer", GREEN_T)
-arrow([(225, 220), (225, 153)], GREEN_E, lw=2.4)
-label(233, 186, "TPM-signed checkpoints", GREEN_T)
-arrow([(557, 225), (557, 153)], DARK)
-arrow([(762, 225), (762, 153)], DARK)
-label(770, 186, "effects", DARK)
-arrow([(1205, 425), (1205, 153)], DARK)
-label(1197, 186, "pull", DARK, ha="right")
-arrow([(800, 470), (895, 470), (895, 153)], DARK)
-arrow([(930, 560), (930, 178), (975, 178), (975, 153)], DARK)
-arrow([(975, 178), (1080, 178), (1080, 153)], DARK)
-label(940, 290, "router: local\nor frontier", DARK)
-
-# ---------------------------------------------------------------- one tool call, in order
-for x, y, n in [
-    (883, 1049, 1),
-    (1200, 945, 2),
-    (426, 480, 3),
-    (205, 334, 4),
-    (422, 430, 5),
-    (618, 760, 6),
-    (52, 680, 7),
-    (178, 958, 8),
-    (430, 357, 9),
-    (530, 190, 10),
-]:
-    step(x, y, n)
-for x, y, n in [(860, 470, "A"), (426, 530, "B"), (120, 588, "C")]:
-    step(x, y, n, TURN)
-
-
-def key(y, x, s):
-    ax.text(x, y - 16, s, ha="left", va="center", fontsize=LSIZE, color=INK, zorder=9)
-
-
-def heading(y, s, color):
-    ax.text(45, y - 16, s, ha="left", va="center", fontsize=LSIZE + 1, fontweight="bold", color=color, zorder=9)
-
-
-heading(-20, "At the start of each turn", TURN)
-key(-44, 45, "A  a local model picks the catalog rows the turn needs")
-key(-68, 45, "B  the gateway proposes those rows to the broker")
-key(-92, 45, "C  the broker mints the turn's lease, never wider than the catalog")
-heading(-126, "For each tool call", BLUE_T)
-steps = [
-    "1  the harness calls a tool",
-    "2  the call reaches the gateway, relayed unread by the helper",
-    "3  the gateway asks the broker to admit it",
-    "4  the broker checks the lease and writes the call to the ledger",
-    "5  the broker returns a one-use receipt",
-    "6  the gateway asks the helper to run it (with receipt from 5)",
-    "7  the helper redeems the receipt with the broker",
-    "8  only then the runner starts it under AXIS",
-    "9  a git or file effect asks the broker again",
-    "10  the effect leaves the host",
-]
-for i, s in enumerate(steps):
-    key(-150 - (i % 5) * 24, 45 + (i // 5) * 620, s)
-
-# ---------------------------------------------------------------- legend
-LY1, LY2 = 32, 8
-for x, color, lw, text in [
-    (45, RED_E, 2.8, "untrusted bytes from the microVM"),
-    (420, DARK, 2.0, "calls and checks"),
-    (700, GREEN_E, 2.4, "ledger checkpoints to the witness"),
-]:
-    ax.add_line(Line2D([x, x + 34], [LY1, LY1], color=color, lw=lw, zorder=9))
-    ax.text(x + 42, LY1, text, ha="left", va="center", fontsize=LSIZE, color=INK, zorder=9)
-for x, edge, face, ls, text in [
-    (45, RED_E, RED_F, (0, (4, 3)), "untrusted"),
-    (230, BLUE_E, BLUE_F, "solid", "trusted host"),
-    (420, GREY_E, GREY_F, "solid", "outside the trust boundary"),
-]:
-    rbox(x, LY2 - 7, x + 34, LY2 + 7, edge, face, lw=1.4, rnd=3, z=9, ls=ls)
-    ax.text(x + 42, LY2, text, ha="left", va="center", fontsize=LSIZE, color=INK, zorder=9)
-
-# ---------------------------------------------------------------- save
-out = os.path.join(os.path.dirname(__file__), "architecture.png")
-fig.savefig(out, dpi=100, facecolor="white")
-print("wrote", out)
+if __name__ == "__main__":
+    main()
