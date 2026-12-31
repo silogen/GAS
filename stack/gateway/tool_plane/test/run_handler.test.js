@@ -22,6 +22,7 @@ import { SqliteEventSink } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
 import { ENVELOPE } from "../../../shared/envelope_policy.js";
 import { ZERO_OID } from "../../../shared/publish.js";
+import { listSessions, sessionStory } from "../../../shared/session_story.js";
 
 function memSink() {
   const events = [];
@@ -1742,6 +1743,56 @@ test("refusals: a push with nothing exported, or with no credential proxy, says 
       "[blocked] egress refused under WriteCapable: no credential proxy is set for the destination; command was not run",
     );
     sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("refusals: a push or export refused after its intent carries the intent's command_id, so gas log tells it once, as refused", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-joined-"));
+  try {
+    const dbPath = join(dir, "audit.db");
+    const sink = new SqliteEventSink({ dbPath });
+    mintCampaign(sink);
+    const stateRoot = join(dir, "state");
+    await mkdir(join(stateRoot, "L-PUB"), { recursive: true });
+    await writeFile(join(stateRoot, "L-PUB", "rings.py"), "fixed\n");
+    const run = (command, seq) =>
+      handleRun({
+        command,
+        identity: childIdentity("sess-joined", "L-PUB", "L-ROOT"),
+        seq,
+        sink,
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: publishEnv(dir),
+        stateRoot,
+        approver: "ops",
+        syncLease: okSync,
+        exec: noExec,
+      });
+    const push = await run("git push origin main", 0);
+    const exported = await run("export rings.py", 1);
+    assert.equal(push.event.block_reason, BLOCK_REASON.egress_refused);
+    assert.equal(exported.event.block_reason, BLOCK_REASON.export_needs_development);
+    sink.close();
+
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      const intents = db.prepare("SELECT json_extract(data, '$.command_id') AS id FROM events WHERE event = 'axis.toolcall.intent' ORDER BY id").all().map((r) => r.id);
+      const ends = db.prepare("SELECT json_extract(data, '$.command_id') AS id FROM events WHERE event = 'axis.toolcall' ORDER BY id").all().map((r) => r.id);
+      assert.equal(intents.length, 2, "both were admitted, and refused after");
+      assert.deepEqual(ends, intents, "each refusal joins its intent");
+
+      const story = sessionStory(db, "sess-joined");
+      const steps = story.turns.flatMap((t) => t.steps);
+      assert.deepEqual(steps.map((s) => [s.command, s.status]), [["git push origin main", "refused"], ["export rings.py", "refused"]]);
+      assert.equal(story.counts.commands, 2);
+      assert.equal(story.counts.refused, 2);
+      assert.equal(story.counts.running, 0);
+      assert.equal(listSessions(db)[0].commands, 2);
+    } finally {
+      db.close();
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

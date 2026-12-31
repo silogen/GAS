@@ -1607,7 +1607,8 @@ $(if [ "$HARNESS" = vm ] && harness_on_terminal "$HARNESS_ARGV"; then
   echo "  claude      as a desk user: $GAS_CMD claude    starts the session and puts the terminal on"
   echo "              Claude Code in the session microVM; Ctrl-Space (or GAS_DETACH_KEY=ctrl-], say) detaches,"
   echo "              $GAS_CMD claude attaches again"
-  echo "              ($GAS_CMD status: the services and the session; approvers: $GAS_CMD approve)"
+  echo "              ($GAS_CMD status: the services and the session; $GAS_CMD log: what it did;"
+  echo "              approvers: $GAS_CMD approve; $GAS_CMD help lists them all)"
 fi)
   session     as a desk user (${DESK_USERS[*]}): $OPT/bin/node $OPT/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock
               (group gas-session: log in again first; the gateway runs nothing until then,

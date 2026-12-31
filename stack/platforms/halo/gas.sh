@@ -23,6 +23,13 @@
 #                                               turns and pull requests on approver: self rows
 #   gas approve [list | approve ID | deny ID | stop SESSION]
 #                                               decide held turns and commands (gas-approvers)
+#   gas log [SESSION | --last] [--all] [--json] what your sessions did, turn by turn: each command
+#                                               and how it ended, what was refused or held, the
+#                                               approvals and who answered, what still waits
+#   gas help                                    these commands, in a sentence each
+#
+# gas log reads the ledger snapshot in /var/lib/gas-audit (group gas-audit),
+# which the broker refreshes after its checkpoints: its last line says when.
 #
 # Ctrl-Space detaches from Claude Code, which goes on; gas claude attaches again.
 # With --resume, --project only brings edits out, into the checkout that
@@ -44,8 +51,31 @@ DOOR="${GATEWAY_SESSION_DOOR:-/run/gas-session/door.sock}"
 die(){ echo "[gas] $*" >&2; exit 2; }
 
 usage(){
-  echo "usage: gas claude [--new-work | --resume LEASE] [--project DIR] | gas status | gas work | gas approve [list | approve ID | deny ID | stop SESSION] | gas ask [list | show ID | answer ID TEXT | approve ID [DIGEST] | deny ID | watch]" >&2
+  echo "usage: gas claude [--new-work | --resume LEASE] [--project DIR] | gas status | gas work | gas approve [list | approve ID | deny ID | stop SESSION] | gas ask [list | show ID | answer ID TEXT | approve ID [DIGEST] | deny ID | watch] | gas log [SESSION | --last] [--all] [--json] | gas help" >&2
   exit 2
+}
+
+help(){
+  cat <<'EOF'
+gas: Claude Code under GAS, on this desk.
+
+  gas claude              start your session and put this terminal on Claude Code in the
+                          session microVM (Ctrl-Space detaches; gas claude attaches again)
+  gas claude --project DIR
+                          bring the checkout DIR into new work; the agent's edits come
+                          back into it while you are attached
+  gas claude --resume LEASE
+                          carry on with earlier work (gas work lists it)
+  gas status              the services, your session, and your work you can resume
+  gas ask                 your agent's questions and plans, and what you may approve
+  gas ask watch           stay open and ring for each new question, plan or held turn
+  gas log                 your sessions; gas log SESSION tells one turn by turn
+  gas approve             for approvers: decide held turns and commands
+
+Every command the agent runs goes through GAS: sandboxed, checked, and
+recorded in the ledger. A turn that needs more than it was given waits for an
+approval; gas log shows what is waiting and what to type.
+EOF
 }
 
 in_group(){ id -nG | tr ' ' '\n' | grep -qx "$1"; }
@@ -163,6 +193,23 @@ case "$cmd" in
     fi
     export APPROVER_REQUESTER_SOCKET GAS_ASK_COMMAND
     exec "$NODE" "$STACK/approver/gas-ask.mjs" "${@:-list}"
+    ;;
+  log)
+    [ -x "$NODE" ] && [ -d "$STACK" ] || die "no GAS in $OPT: install it with install_service_accounts.sh"
+    SNAPSHOT="${GAS_AUDIT_SNAPSHOT:-/var/lib/gas-audit/audit.db}"
+    in_group gas-audit || die "$(id -un) cannot read the ledger snapshot (group gas-audit; log in again after the install adds you)"
+    if [ -e "$SNAPSHOT" ] && [ ! -r "$SNAPSHOT" ]; then
+      die "$(id -un) cannot read the ledger snapshot at $SNAPSHOT, though it is there: group gas-audit should be able to read it (ls -l $SNAPSHOT)"
+    fi
+    [ -r "$SNAPSHOT" ] || die "no ledger snapshot at $SNAPSHOT yet: it appears after the broker's first checkpoint"
+    # Your own sessions unless --all or --user NAME says otherwise.
+    mine=(--user "$(id -un)")
+    for a in "$@"; do case "$a" in --all | --user) mine=() ;; esac; done
+    GAS_COMMAND=gas exec "$NODE" "$STACK/scripts/gas_log.mjs" --db "$SNAPSHOT" "${mine[@]}" "$@"
+    ;;
+  help | --help | -h)
+    [ $# -eq 0 ] || usage
+    help
     ;;
   *) usage ;;
 esac

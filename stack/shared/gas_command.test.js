@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import net from "node:net";
 import { join } from "node:path";
@@ -19,8 +19,57 @@ const skip = process.platform === "win32" ? "the installed services are Linux" :
 
 function gas(args, env = {}) {
   const r = spawnSync("bash", [GAS, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env } });
-  return { code: r.status, err: r.stderr };
+  return { code: r.status, out: r.stdout, err: r.stderr };
 }
+
+test("gas help: every command in a sentence, on stdout, and nothing else after it", { skip }, () => {
+  for (const args of [["help"], ["--help"], ["-h"]]) {
+    const r = gas(args);
+    assert.equal(r.code, 0, args.join(" "));
+    for (const cmd of ["gas claude", "gas claude --project DIR", "gas claude --resume LEASE", "gas status", "gas ask", "gas ask watch", "gas log", "gas approve"]) {
+      assert.match(r.out, new RegExp(`^  ${cmd}( |$)`, "m"), `${args.join(" ")} lists ${cmd}`);
+    }
+  }
+  assert.match(gas(["help"]).out, /\(Ctrl-Space detaches;/, "the key the door's client detaches on by default");
+  const extra = gas(["help", "claude"]);
+  assert.equal(extra.code, 2);
+  assert.match(extra.err, /usage: gas claude/);
+});
+
+test("gas log: refused, and says why, where GAS is not installed", { skip }, () => {
+  const r = gas(["log"]);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /no GAS in .*: install it with install_service_accounts\.sh/);
+});
+
+const notRoot = skip || (process.getuid?.() === 0 ? "root can read any file" : false);
+test("gas log: a snapshot that is there but cannot be read is not called missing", { skip: notRoot }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-command-"));
+  try {
+    // An install as gas.sh finds one, for a member of gas-audit.
+    for (const d of ["bin", "stack", "path"]) mkdirSync(join(dir, d));
+    copyFileSync(GAS, join(dir, "bin", "gas"));
+    symlinkSync(process.execPath, join(dir, "bin", "node"));
+    writeFileSync(join(dir, "path", "id"), '#!/bin/sh\n[ "$1" = -nG ] && echo gas-audit || echo dev\n', { mode: 0o755 });
+    const snapshot = join(dir, "audit.db");
+    const run = () =>
+      spawnSync("bash", [join(dir, "bin", "gas"), "log"], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${join(dir, "path")}:${process.env.PATH}`, GAS_AUDIT_SNAPSHOT: snapshot },
+      });
+    const missing = run();
+    assert.equal(missing.status, 2);
+    assert.match(missing.stderr, /no ledger snapshot at .*audit\.db yet/);
+    writeFileSync(snapshot, "");
+    chmodSync(snapshot, 0o000);
+    const locked = run();
+    assert.equal(locked.status, 2);
+    assert.match(locked.stderr, /dev cannot read the ledger snapshot at .*audit\.db, though it is there/);
+    assert.doesNotMatch(locked.stderr, /yet/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("gas: no command, or one it does not know, prints its usage", { skip }, () => {
   for (const args of [[], ["start"], ["status", "extra"], ["work", "extra"]]) {
@@ -28,6 +77,7 @@ test("gas: no command, or one it does not know, prints its usage", { skip }, () 
     assert.equal(r.code, 2, args.join(" "));
     assert.match(r.err, /usage: gas claude \[--new-work \| --resume LEASE\] \[--project DIR\] \| gas status \| gas work \| gas approve/, args.join(" "));
     assert.match(r.err, /\| gas ask \[list \| show ID \| answer ID TEXT \| approve ID \[DIGEST\] \| deny ID \| watch\]/, args.join(" "));
+    assert.match(r.err, /\| gas log \[SESSION \| --last\] \[--all\] \[--json\] \| gas help$/m, args.join(" "));
   }
 });
 

@@ -772,6 +772,9 @@ export async function handleRun({
       wallMs: Date.now() - enteredAt,
       trace,
       admission: admission.policyAdmission,
+      // A push or export refused after its receipt has an intent row to join.
+      commandId: receipt?.command_id,
+      handleId: receipt?.handle_id,
       harness,
       toolName,
       publishScan,
