@@ -3340,10 +3340,12 @@ its own.
 it asks each second which of their leases is stopped (`stoppedAmong`; the
 broker's `lease.stopped`, which only reads, when the broker holds the ledger):
 a lease, or a lease above it, that is `EXPIRED`, `ACTIVE` or `COMPLETING`
-past its expiry, or revoked by a stop. It kills those commands, which end
+past its expiry, revoked by a stop, or ended by a withdrawal of its catalog
+row (`axis.row.withdrawn`), also when its work ended first or the row was
+restored since. It kills those commands, which end
 `timed_out`; in the session sandbox only once the runner has killed their
 processes (`request cancelled`), or as a refused `timeout` with
-`executionUnknown` when the helper does not confirm that in 15 s. A lease that completed or ended as work ends is not stopped: its
+`executionUnknown` when the helper does not confirm that in 15 s. Any other lease that completed or ended as work ends is not stopped: its
 command finishes within its timeout, and the lease's next check refuses.
 
 **Dependencies.** When one lease receives another lease's output through a

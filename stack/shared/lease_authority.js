@@ -1370,8 +1370,10 @@ export class LeaseAuthority {
 
   /**
    * Of `lease_ids`, those whose running calls a stop ends now: the lease, or a
-   * lease above it, is past its deadline or was stopped (revoked, and not
-   * endedNormally). A lease that ended as work ends, completed, or that the
+   * lease above it, is past its deadline, was stopped (revoked, and not
+   * endedNormally), or is one a withdrawal of its catalog row ended
+   * (withdrawnLease), also when its work ended first or the row was restored
+   * since. Any other lease that ended as work ends, completed, or that the
    * ledger does not hold is left to finish: its next effect asks again.
    */
   stoppedAmong(lease_ids) {
@@ -1381,7 +1383,8 @@ export class LeaseAuthority {
     const stopped = (row) =>
       row.state === LEASE_STATE.EXPIRED ||
       (live.includes(row.state) && row.expiry != null && now >= row.expiry) ||
-      ([LEASE_STATE.DRAINING, LEASE_STATE.REVOKED].includes(row.state) && !this.endedNormally(row.lease_id));
+      ([LEASE_STATE.DRAINING, LEASE_STATE.REVOKED].includes(row.state) && !this.endedNormally(row.lease_id)) ||
+      Boolean(this.withdrawnLease(row.lease_id));
     const walk = (lease_id) => {
       const path = [];
       let hit = false;

@@ -205,6 +205,28 @@ test("the next admit of each session is blocked as row_withdrawn, not re-admitte
     assert.ok(refused.every((e) => e.reason === "row_withdrawn" && e.withdrawal_id === withdrawal.withdrawal_id));
   }));
 
+test("a withdrawal stops the running calls of the row's leases, also after their turn ended or a restore, and no others", () =>
+  withWriter((w) => {
+    const sink = w.sink();
+    const a = turn(sink, w);
+    const over = turn(sink, w);
+    const other = turn(sink, w, { category: "Investigation", labels: ["Investigation"] });
+    retireTurnCone(sink, over.turnLease, []);
+    const under = [a.turnLease, a.children.Testing, a.children.Investigation, over.turnLease, over.children.Testing];
+    const all = [...under, other.turnLease, other.children.Investigation, a.work];
+    const stopped = () => sink.leases().stoppedAmong(all);
+    assert.deepEqual(stopped(), []);
+
+    const { withdrawal } = withdraw(sink, w.loaded);
+    assert.deepEqual(stopped(), under);
+
+    const restored = restoreRow(sink, { label: "Testing", withdrawal_id: withdrawal.withdrawal_id, reason: WHY, approver: "ops", approver_uid: 1001, approver_source: "kernel" }, { loaded: w.loaded });
+    assert.equal(restored.ok, true, restored.error);
+    assert.deepEqual(stopped(), under, "a restore does not bring them back");
+    const fresh = turn(sink, w);
+    assert.deepEqual(sink.leases().stoppedAmong([fresh.turnLease, fresh.children.Testing]), []);
+  }));
+
 test("publish grants and pushes: the publisher's and the writer's rows are each checked", () =>
   withWriter((w) => {
     const sink = w.sink();

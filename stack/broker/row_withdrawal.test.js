@@ -22,6 +22,7 @@ import { SessionIdentity } from "../gateway/tool_plane/identity.js";
 import { BLOCK_REASON } from "../gateway/tool_plane/disposition.js";
 import { commitLineageStart, commitRunAdmit, commitTurnChild, rowWithdrawnChain } from "../gateway/tool_plane/broker.js";
 import { defaultCatalogPath, loadCatalogFile } from "../shared/catalog.js";
+import { registerInFlight, resetInFlight, startStopWatcher } from "../shared/in_flight.js";
 
 const WHY = "credential leak suspected on this row";
 
@@ -67,6 +68,14 @@ test("an approver withdraws a row on the admin socket; the broker records it and
   assert.equal((await requestOnce(sockets.admin, { op: "withdraw_row", label: "Nope", reason: WHY, approver: "ops" })).error, "the broker refused: unknown_row");
   assert.deepEqual(await requestOnce(sockets.admin, { op: "rows" }), { type: "rows", withdrawals: [] });
 
+  // A call of each session's turn is running, and one of a lease of no row.
+  const killed = [];
+  t.after(resetInFlight);
+  for (const lease_id of [a.lease.lease_id, c.lease.lease_id, a.identity.lineage.lease_id]) registerInFlight({ lease_id, kill: () => killed.push(lease_id) });
+  t.after(startStopWatcher(() => sink.leases(), { intervalMs: 20 }));
+  await new Promise((done) => setTimeout(done, 100));
+  assert.deepEqual(killed, []);
+
   const out = await requestOnce(sockets.admin, { op: "withdraw_row", label: "Testing", reason: WHY, approver: "ops" });
   assert.equal(out.type, "row_withdrawn", JSON.stringify(out));
   const { withdrawal_id } = out.withdrawal;
@@ -74,6 +83,9 @@ test("an approver withdraws a row on the admin socket; the broker records it and
   assert.equal(out.withdrawal.approver, "ops");
   assert.equal(out.replay, false);
   assert.deepEqual((await requestOnce(sockets.admin, { op: "rows" })).withdrawals.map((w) => [w.label, w.withdrawal_id]), [["Testing", withdrawal_id]]);
+
+  for (let i = 0; i < 100 && killed.length < 2; i += 1) await new Promise((done) => setTimeout(done, 20));
+  assert.deepEqual(killed.sort(), [a.lease.lease_id, c.lease.lease_id].sort());
 
   for (const [s, seq] of [[a, 1], [c, 0]]) {
     const r = admit(sink, s, seq);
