@@ -1474,20 +1474,21 @@ export function outsideAuthority(sink, { turn_id, siblings = [], offered, tool, 
   }
   // A tool-specific exception on this turn never widens a named ancestor. A
   // row that needs approval is never an extension: only the turn's approval,
-  // which the approver records here, mints it.
+  // which the approver records here, mints it. Nor is a withdrawn row.
   const extend = scoped && primary.stamp.label && !leaseRows(store, catalog, primary.row.parent_lease_id).length;
   const extensions = extend
-    ? catalog.rows.filter((row) => row.approval !== "require_approval" && rowsGrantTool(catalog, [row], offered))
+    ? catalog.rows.filter((row) => row.approval !== "require_approval" && !store.rowWithdrawal?.(row.label) && rowsGrantTool(catalog, [row], offered))
         .map((row) => ({ ...row, row_digest: rowDigest(catalog, row.label) }))
     : [];
   // A tool the approver added for this session is granted under the turn's
   // lease, on the approver's record here, while the row is unchanged. A yes
-  // given before the session read untrusted content does not count after it.
+  // given before the session read untrusted content does not count after it,
+  // nor one given before the row was withdrawn, also once it is restored.
   if (extend) {
     for (const rec of sink.outsideToolApprovals?.({ session, parent_lease_id: primary.row.parent_lease_id, tool }) ?? []) {
       if (taint_ref !== null && rec.taint_ref !== taint_ref) continue;
       const row = extensions.find((r) => r.label === rec.category);
-      if (!row || rec.row_digest !== row.row_digest) continue;
+      if (!row || rec.row_digest !== row.row_digest || store.rowWithdrawnSince?.(row.label, rec.recorded_at)) continue;
       grants.push({ lease_id: turn_id, label: row.label, row: { ...row }, by: "approved_row", approval_id: rec.approval_id });
       break;
     }

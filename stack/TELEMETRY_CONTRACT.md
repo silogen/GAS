@@ -1600,7 +1600,9 @@ Written by the broker process itself, in the transaction they record:
   before it, and every lease under one, is refused at its next admit,
   redeem, publish grant, push or fetch ticket, file grant and staging
   release with `row_withdrawn`, and no lease is minted under the row and no
-  approval of it is recorded. No lease row changes and no session is
+  approval of it is recorded, for a turn or an outside tool; an outside tool
+  added under the row before the withdrawal is not granted, also after a
+  restore. No lease row changes and no session is
   enumerated: each check reads the log in its own write.
 - **`axis.row.restored`:** the withdrawal `withdrawal_id` of `label` was
   lifted: `by` `approver` (`gas-approve restore-row`: `approver`,

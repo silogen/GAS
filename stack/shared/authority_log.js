@@ -402,6 +402,13 @@ export class AuthorityFold {
     return w && !w.restored ? w : null;
   }
 
+  /** The last withdrawal of row `label` recorded at `at` (epoch seconds) or
+   *  after, whether or not it has been restored since, or null. */
+  rowWithdrawnSince(label, at) {
+    const w = label ? this.#rows.get(label) : null;
+    return w && !(w.time < at) ? w : null;
+  }
+
   /** Every row withdrawal in force, oldest first. */
   rowWithdrawals() {
     return [...this.#rows.values()].filter((w) => !w.restored).sort((a, b) => a.seq - b.seq);

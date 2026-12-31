@@ -151,6 +151,7 @@ function outsideToolRecordFromWire(sink, msg, { now, catalog }) {
   const label = text(msg.category, 128);
   const row = label && catalog ? (catalog.rows ?? []).find((r) => r.label === label) : null;
   if (!row) return { ok: false, reason: "unknown_catalog_row" };
+  if (sink.leases()?.rowWithdrawal?.(label)) return { ok: false, reason: "row_withdrawn" };
   if (row.approval === "require_approval") return { ok: false, reason: "row_needs_turn_approval" };
   if (!rowsGrantTool(catalog, [row], tool.slice(0, at))) return { ok: false, reason: "row_does_not_grant_tool" };
   const row_digest = rowDigest(catalog, label);

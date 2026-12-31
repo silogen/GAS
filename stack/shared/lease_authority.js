@@ -1171,6 +1171,12 @@ export class LeaseAuthority {
     return this.#fold.sync(this.#db).rowWithdrawal(label);
   }
 
+  /** The last withdrawal of `label` recorded at `at` or after, restored since or not, or null. */
+  rowWithdrawnSince(label, at) {
+    if (this.#startBroken) return null;
+    return this.#fold.sync(this.#db).rowWithdrawnSince(label, at);
+  }
+
   /** Every row withdrawal in force; null when the log cannot be read. */
   rowWithdrawals() {
     if (this.#startBroken) return null;

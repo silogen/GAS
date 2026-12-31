@@ -643,6 +643,9 @@ or until the broker starts on a signed catalog whose manifest version is
 higher and that changes or removes the row; a catalog that carries the row
 unchanged, as it was signed or as it was in force at the withdrawal, leaves it
 withdrawn. Neither brings back a lease the withdrawal refused.
+An outside tool an approver added for a session under the row
+(`GAS_ROW_DESTINATIONS`) stops with it: the call is refused and nobody is
+asked, and after a restore the approver is asked again.
 `gas-approve rows` lists the withdrawals in force, and fails when the
 authority log cannot be read.
 
