@@ -20,6 +20,13 @@
 // within one audit cycle. A row count that disagrees with the tiles is found
 // at start.
 //
+// With an attestor (broker/attestation.js) each checkpoint goes to the witness
+// with a TPM quote over the writer's measurements, against a nonce the
+// witness issued for it; without one it goes marked unattested, with the
+// reason, and the witness says so in its cosignature. Each checkpoint names
+// what it was made under (`measured`), so sent again after a reboot it is not
+// taken for one made under what the writer runs then.
+//
 // Cadence: a checkpoint per interval when anything was written, a heartbeat
 // when idle, and one at start, stop and suspend. The witness treats silence
 // after a stop or suspend checkpoint as expected and any other silence as an
@@ -51,7 +58,9 @@ export const CHECKPOINT_LOGS = {
 export const LOG_NAMES = Object.keys(CHECKPOINT_LOGS);
 
 /** Witness answers that may clear once IT acts; everything else is an alarm. */
-const RETRYABLE = new Set(["not_enrolled", "unknown_key"]);
+const RETRYABLE = new Set(["not_enrolled", "unknown_key", "ak_unpinned"]);
+// The witness keeps nonces in memory: after it restarts, one issued before is unknown there.
+const RETRY_WITH_NEW_NONCE = new Set(["nonce_unknown", "nonce_expired"]);
 
 /** Seconds until a timed tick asks a witness that did not answer again: doubled per failure, capped. */
 const RETRY_FIRST_S = 30;
@@ -166,6 +175,51 @@ export function cosignatureOk(witnessPublicKeyPem, witnessed, { ledger_id, seq, 
   }
 }
 
+/**
+ * What the witness said about each local checkpoint, from the cosignatures
+ * the ledger kept: `attested` (with the AK's trust, the start generation and
+ * the measurements the witness matched to its pins), `witnessed_not_attested`
+ * (with why), `not_witnessed`, or `cosignature_invalid` under the pinned
+ * witness key. Consecutive checkpoints with the same verdict and measurements
+ * are one run. Without a witness key the cosignatures are read, not checked.
+ */
+export function attestationReport(rows, { ledgerId, witnessPublicKeyPem = null }) {
+  const runs = [];
+  const counts = { attested: 0, witnessed_not_attested: 0, not_witnessed: 0, cosignature_invalid: 0 };
+  for (const row of rows) {
+    let witnessed = null;
+    try {
+      witnessed = JSON.parse(row.witness ?? "null");
+    } catch {
+      witnessed = { unreadable: true };
+    }
+    let entry;
+    if (!witnessed) entry = { verdict: "not_witnessed" };
+    else if (!witnessed.statement || !cosignatureOk(witnessPublicKeyPem, witnessed, { ledger_id: ledgerId, seq: row.seq, body_hash: row.body_hash })) {
+      entry = { verdict: "cosignature_invalid" };
+    } else {
+      const a = witnessed.statement.attestation;
+      if (a?.status === "attested") {
+        entry = {
+          verdict: "attested",
+          trust: a.trust,
+          ak_key_id: a.ak_key_id,
+          generation: a.generation,
+          measurements: a.measurements,
+          catalog_manifest: a.catalog_manifest,
+        };
+      } else {
+        entry = { verdict: "witnessed_not_attested", reason: a?.reason ?? "cosigned without an attestation verdict (a witness from before attestation)" };
+      }
+    }
+    counts[entry.verdict] += 1;
+    const last = runs.at(-1);
+    if (last && last.to === row.seq - 1 && canonicalJson({ ...last, from: 0, to: 0 }) === canonicalJson({ ...entry, from: 0, to: 0 })) last.to = row.seq;
+    else runs.push({ from: row.seq, to: row.seq, ...entry });
+  }
+  return { cosignatures_checked: Boolean(witnessPublicKeyPem), counts, runs };
+}
+
 /** HTTP client for the witness (stack/witness/witnessd.mjs). */
 export class WitnessClient {
   #url;
@@ -215,6 +269,18 @@ export class WitnessClient {
     return res;
   }
 
+  /** A fresh nonce for one checkpoint's quote, for a request signed with the ledger key. Throws when the witness gives none. */
+  async challenge(ledgerId, signed) {
+    const { status, json } = await this.#call("POST", `/v1/ledgers/${encodeURIComponent(ledgerId)}/challenge`, signed);
+    if (status === 200 && /^[0-9a-f]{64}$/.test(String(json?.nonce))) return json.nonce;
+    const why = status === 404
+      ? "http 404: this witness is from before attested checkpoints and gives no nonces; upgrade it"
+      : `${json?.alarm || json?.error || `http ${status}`}${json?.alarm && json?.detail ? ` (${json.detail})` : ""}`;
+    const err = new Error(`witness challenge: ${why}`);
+    err.alarm = json?.alarm ?? null;
+    throw err;
+  }
+
   submit(payload) {
     return this.#post("/v1/checkpoints", payload);
   }
@@ -247,6 +313,7 @@ export class LedgerCheckpointer {
   #retryAt = 0;
   #unanswered = 0;
   #lastError = null;
+  #notSent = null;
   #audit = new Map();
   #auditProblems = [];
   #reported = new Set();
@@ -255,12 +322,17 @@ export class LedgerCheckpointer {
   #snapshotEveryS = 900;
   #snapshotAt = -Infinity;
   #snapshotSeq = 0;
+  #attestor = null;
+  #unattested = "this ledger's writer does not attest";
+  #begun = false;
 
   constructor({
     db,
     signer,
     witness = null,
     witnessPublicKeyPem = null,
+    attestor = null,
+    unattestedReason = null,
     intervalMs = 60_000,
     heartbeatMs = 300_000,
     auditRowsPerTick = 5_000,
@@ -284,6 +356,7 @@ export class LedgerCheckpointer {
     this.#auditRows = auditRowsPerTick;
     this.#snapshotDir = snapshotDir || null;
     this.#snapshotEveryS = snapshotIntervalMs / 1000;
+    this.attest({ attestor, reason: unattestedReason });
     this.#log = log;
     this.#emit = emit;
     this.#now = now;
@@ -298,6 +371,7 @@ export class LedgerCheckpointer {
         "SELECT seq, body, body_hash, signature FROM ledger_checkpoints WHERE witnessed_at IS NULL ORDER BY seq LIMIT 50",
       ),
       witnessed: db.prepare("UPDATE ledger_checkpoints SET witnessed_at = ?, witness = ? WHERE seq = ?"),
+      keepCosignature: db.prepare("UPDATE ledger_checkpoints SET witness = COALESCE(witness, ?) WHERE seq = ?"),
       witnessedUpTo: db.prepare(
         "UPDATE ledger_checkpoints SET witnessed_at = COALESCE(witnessed_at, ?) WHERE seq <= ?",
       ),
@@ -317,11 +391,18 @@ export class LedgerCheckpointer {
     return this.#ledgerId;
   }
 
+  /** Quote each checkpoint with `attestor`, or (null) send each marked unattested for `reason`. */
+  attest({ attestor = null, reason = null } = {}) {
+    this.#attestor = attestor;
+    if (reason) this.#unattested = String(reason);
+  }
+
   health() {
     const last = this.#stmts.last.get();
     return {
       ledger_id: this.#ledgerId,
       key_id: this.#signer.keyId,
+      attested: Boolean(this.#attestor),
       last_seq: last?.seq ?? 0,
       witnessed_seq: this.#witnessed?.seq ?? 0,
       refused: this.#refused,
@@ -340,9 +421,10 @@ export class LedgerCheckpointer {
    * witness. With enforce, a rollback, fork or rewrite throws (production
    * refuses to start) unless rollbackOverride names a reason, which is recorded;
    * so does a witness that cannot vouch for the ledger (unreachable, or an
-   * answer the pinned witness key did not cosign).
+   * answer the pinned witness key did not cosign). With begin false the first
+   * checkpoint waits for begin(): the broker measures what it runs under first.
    */
-  async start({ enforce = false, rollbackOverride = "" } = {}) {
+  async start({ enforce = false, rollbackOverride = "", begin = true } = {}) {
     const problems = this.#checkLocal();
     const witness = await this.#syncWitness();
     const all = [...problems, ...witness.problems];
@@ -356,6 +438,14 @@ export class LedgerCheckpointer {
       }
       if (override) this.#emit("axis.ledger.rollback_override", { ledger_id: this.#ledgerId, reason: override, problems: all });
     }
+    if (begin) await this.begin();
+    return { ok: all.length === 0, problems: all };
+  }
+
+  /** The start checkpoint, then one per interval. */
+  async begin() {
+    if (this.#halted || this.#begun) return;
+    this.#begun = true;
     this.#auditStep(Math.max(this.#auditRows, 100_000));
     await this.tick("start");
     if (!this.#halted && this.#intervalMs > 0) {
@@ -364,7 +454,6 @@ export class LedgerCheckpointer {
       }, this.#intervalMs);
       this.#timer.unref?.();
     }
-    return { ok: all.length === 0, problems: all };
   }
 
   #checkLocal() {
@@ -412,6 +501,7 @@ export class LedgerCheckpointer {
       if (e.alarm !== "not_enrolled") {
         this.#emit("axis.ledger.witness_unreachable", { ledger_id: this.#ledgerId, error: this.#lastError });
         this.#log(`witness: ${this.#lastError}`);
+        this.#notSent = this.#lastError;
         return { problems: [], unverified: `witness unreachable: ${this.#lastError}` };
       }
       latest = null;
@@ -457,7 +547,11 @@ export class LedgerCheckpointer {
       }
     }
     this.#witnessed = { seq: latest.seq, body_hash: latest.body_hash, logs: latest.body.logs };
-    if (problems.length === 0) this.#stmts.witnessedUpTo.run(this.#now(), latest.seq);
+    if (problems.length === 0) {
+      this.#stmts.witnessedUpTo.run(this.#now(), latest.seq);
+      // Its answer to this one may have been lost.
+      this.#stmts.keepCosignature.run(JSON.stringify(latest.witnessed), latest.seq);
+    }
     return { problems, unverified: null };
   }
 
@@ -549,6 +643,8 @@ export class LedgerCheckpointer {
       }
       why = "heartbeat";
     }
+    const measured = await this.#madeUnder();
+    if (this.#halted) return null;
     const body = {
       v: CHECKPOINT_VERSION,
       kind: CHECKPOINT_KIND,
@@ -558,6 +654,7 @@ export class LedgerCheckpointer {
       reason: why,
       prev: last?.body_hash ?? null,
       logs,
+      ...(measured ? { measured } : {}),
       key_id: this.#signer.keyId,
       alg: this.#signer.alg,
     };
@@ -701,6 +798,33 @@ export class LedgerCheckpointer {
     }
   }
 
+  /** What this checkpoint is made under. One is made even when the TPM does not answer; the witness then does not call it attested. */
+  async #madeUnder() {
+    if (!this.#attestor) return null;
+    try {
+      return await this.#attestor.state();
+    } catch (e) {
+      this.#lastError = e.message || String(e);
+      this.#reportNotSent(e);
+      return null;
+    }
+  }
+
+  /** A nonce for one quote; the request is signed, as the witness gives one to this desk only. */
+  async #challenge() {
+    const request = { kind: "gas.ledger.challenge", ledger_id: this.#ledgerId, key_id: this.#signer.keyId, id: randomUUID(), time: this.#now() };
+    return this.#witness.challenge(this.#ledgerId, { request, signature: await this.#signer.sign(checkpointBytes(request)) });
+  }
+
+  /** Why checkpoints wait unsent, in the log and the ledger once per reason until one is taken. */
+  #reportNotSent(e) {
+    const error = e.message || String(e);
+    if (this.#notSent === error) return;
+    this.#notSent = error;
+    this.#emit("axis.ledger.witness_unreachable", { ledger_id: this.#ledgerId, error });
+    this.#log(`checkpoints wait unwitnessed: ${error}`);
+  }
+
   /**
    * Send every unacknowledged checkpoint in order. One at or below what the
    * witness holds is either a replay it confirms or a fork it alarms on.
@@ -722,12 +846,23 @@ export class LedgerCheckpointer {
       }
       let res;
       try {
-        res = await this.#witness.submit({ checkpoint: body, signature: row.signature, proofs });
+        const attestation = this.#attestor
+          ? await this.#attestor.quote(await this.#challenge(), row.body_hash)
+          : { status: "unattested", reason: this.#unattested };
+        res = await this.#witness.submit({ checkpoint: body, signature: row.signature, proofs, attestation });
       } catch (e) {
-        this.#backOff(e);
+        this.#reportNotSent(e);
+        // A challenge refused until IT acts waits as a refused checkpoint does.
+        if (RETRYABLE.has(e.alarm)) {
+          this.#lastError = e.message || String(e);
+          this.#retryAt = this.#now() + 60;
+        } else {
+          this.#backOff(e);
+        }
         return;
       }
       this.#unanswered = 0;
+      this.#notSent = null;
       if (this.#halted) return;
       if (res.status === 200 && res.json?.ok) {
         if (!cosignatureOk(this.#witnessKey, res.json.witnessed, { ledger_id: this.#ledgerId, seq: body.seq, body_hash: row.body_hash })) {
@@ -751,8 +886,8 @@ export class LedgerCheckpointer {
         }
       }
       const alarm = res.json?.alarm || res.json?.error || `http_${res.status}`;
-      if (RETRYABLE.has(alarm)) {
-        if (this.#lastError !== alarm) this.#log(`witness: ${alarm} (waiting for IT enrollment)`);
+      if (RETRYABLE.has(alarm) || RETRY_WITH_NEW_NONCE.has(alarm)) {
+        if (this.#lastError !== alarm) this.#log(`witness: ${alarm} (${RETRYABLE.has(alarm) ? "waiting for IT enrollment" : "retrying with a new nonce"})`);
         this.#lastError = alarm;
         this.#retryAt = this.#now() + 60;
         return;
@@ -789,7 +924,7 @@ export class LedgerCheckpointer {
  * Gateway wiring from env. Off unless LEDGER_SIGNER is set (production
  * requires it, see gas_profile.js). Returns { checkpointer, ready }.
  */
-export function ledgerCheckpointsFromEnv({ sink, env = process.env, log = () => {}, emit = () => {}, enforce = false }) {
+export function ledgerCheckpointsFromEnv({ sink, env = process.env, log = () => {}, emit = () => {}, enforce = false, begin = true }) {
   if (String(env.LEDGER_CHECKPOINTS || "").trim() === "off") return { checkpointer: null, ready: Promise.resolve(null) };
   const signer = signerFromEnv(env);
   if (!signer) return { checkpointer: null, ready: Promise.resolve(null) };
@@ -807,7 +942,7 @@ export function ledgerCheckpointsFromEnv({ sink, env = process.env, log = () => 
     log,
     emit,
   });
-  const ready = checkpointer.start({ enforce, rollbackOverride: env.LEDGER_ROLLBACK_OVERRIDE || "" });
+  const ready = checkpointer.start({ enforce, rollbackOverride: env.LEDGER_ROLLBACK_OVERRIDE || "", begin });
   return { checkpointer, ready };
 }
 
@@ -816,9 +951,10 @@ export function ledgerCheckpointsFromEnv({ sink, env = process.env, log = () => 
  * before it serves: refuse a ledger that moved to another writer, check STATE
  * against the authority log (production refuses on a mismatch; otherwise each
  * mismatching row refuses on its own), then start checkpoints. Returns
- * ledgerCheckpointsFromEnv's { checkpointer, ready }.
+ * ledgerCheckpointsFromEnv's { checkpointer, ready }. With begin false the
+ * caller sends the first checkpoint (checkpointer.begin()) once it measured.
  */
-export function startLedgerChecks({ sink, env = process.env, log = () => {}, emit = () => {}, production = false }) {
+export function startLedgerChecks({ sink, env = process.env, log = () => {}, emit = () => {}, production = false, begin = true }) {
   if (sink.moved?.()) throw new Error(sink.health().lastError);
   const integrity = sink.integrity?.() ?? { ok: true };
   if (!integrity.ok) {
@@ -826,7 +962,7 @@ export function startLedgerChecks({ sink, env = process.env, log = () => {}, emi
     if (production) throw new Error(`ledger integrity: ${what}`);
     log(`integrity: ${what}`);
   }
-  return ledgerCheckpointsFromEnv({ sink, env, log, emit, enforce: production });
+  return ledgerCheckpointsFromEnv({ sink, env, log, emit, enforce: production, begin });
 }
 
 export { verifySignature };

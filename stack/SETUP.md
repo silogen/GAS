@@ -296,6 +296,20 @@ the witness's key that its cosignatures are checked against (production
 requires it, and refuses to start while the witness cannot vouch for the
 ledger). The installed services put these in `/etc/gas/broker.env`.
 
+**Attested checkpoints.** Production also requires an attestation key: the
+broker measures its code, catalog, AXIS policy and lease limits into TPM PCR
+15 at start, and the witness cosigns a checkpoint only with a quote of that
+PCR whose every measurement IT pinned.
+`sudo bash platforms/halo/install_attestation_key.sh $USER` makes the key
+(under the endorsement key, with its certificate when the TPM holds one) and
+prints IT's steps, in order: pin what the desk may run
+(`node scripts/attestation_pins.mjs` prints it), then `witness-admin.mjs
+enroll-ak`, the desk's `--activate`, and `confirm-ak`. Pass its directory to
+the installer as `--attest-key`. Outside production the broker runs
+unattested when `GAS_ATTEST` is off, and each such checkpoint is marked so.
+Details, and what this does not give, in
+[`witness/README.md`](./witness/README.md#attested-checkpoints).
+
 **Protected services (`GAS_LAYOUT`).** By default a gateway refuses to start
 unless it runs as the installed services: its own system account, code and
 Node owned by root in `/opt/gas`, keys in `/etc/gas`, its wallet and state
@@ -309,11 +323,12 @@ cannot write the ledger except through the broker. Root still can; the
 witness catches that. Running from a checkout is the opt-out,
 `GAS_LAYOUT=user`: the gateway warns at every start and records
 `axis.gateway.layout` in the ledger. The repo's scripts set it; production
-refuses it. To install, after `npm ci`, the microVM build and the ledger key:
+refuses it. To install, after `npm ci`, the microVM build, the ledger key and
+the attestation key:
 
 ```bash
 sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
-  --desk-user "$USER" [--desk-user <another>] --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+  --desk-user "$USER" [--desk-user <another>] --ledger-key <dir> --attest-key <dir> --witness-url <url> --witness-pubkey <file> \
   --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
   --env AXIS_SELECTOR_MODEL=<the selector model> \
   [--harness-argv "$HARNESS_ARGV"] \

@@ -6,7 +6,8 @@
 // The ledger witness. Runs on a host IT controls, never on a desk. Plain Node,
 // no native modules. See README.md beside this file.
 //
-//   POST /v1/checkpoints                     a desk's signed checkpoint + proofs
+//   POST /v1/ledgers/:id/challenge           a fresh nonce for the next checkpoint's TPM quote
+//   POST /v1/checkpoints                     a desk's signed checkpoint + proofs (+ quote)
 //   GET  /v1/ledgers/:id/latest              last accepted checkpoint (hashes only)
 //   POST /v1/ledgers/:id/self-report         a desk's own audit failure, signed
 //   GET  /v1/healthz
@@ -25,7 +26,8 @@ import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 import { WitnessStore } from "./store.js";
-import { acceptCheckpoint, acceptSelfReport, checkSilence } from "./core.js";
+import { acceptChallenge, acceptCheckpoint, acceptSelfReport, checkSilence } from "./core.js";
+import { Challenges } from "./attestation.js";
 
 const MAX_BODY = 1 << 20;
 
@@ -53,6 +55,7 @@ async function readJson(req) {
 export function createWitness({ store, maxSilenceS = 900, onAlarm = () => {}, now = () => Date.now() / 1000 }) {
   const queues = new Map();
   const silenceSeen = new Set();
+  const challenges = new Challenges();
 
   const record = (alarm, at = {}) => {
     const rec = store.alarm({ ...at, ...alarm });
@@ -86,10 +89,16 @@ export function createWitness({ store, maxSilenceS = 900, onAlarm = () => {}, no
         if (!rec) return send(res, 404, { ok: false, error: "no_checkpoints" });
         return send(res, 200, rec);
       }
+      const challenge = url.pathname.match(/^\/v1\/ledgers\/([^/]+)\/challenge$/);
+      if (req.method === "POST" && challenge) {
+        const ledgerId = decodeURIComponent(challenge[1]);
+        const out = acceptChallenge(store, ledgerId, await readJson(req), { now: now(), challenges });
+        return send(res, out.status, out.json);
+      }
       if (req.method === "POST" && url.pathname === "/v1/checkpoints") {
         const payload = await readJson(req);
         const ledgerId = String(payload?.checkpoint?.ledger_id || "");
-        const out = await serial(ledgerId, () => acceptCheckpoint(store, payload, { now: now() }));
+        const out = await serial(ledgerId, () => acceptCheckpoint(store, payload, { now: now(), challenges }));
         if (out.alarm) record(out.alarm);
         return send(res, out.status, out.json);
       }

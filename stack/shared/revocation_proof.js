@@ -79,6 +79,8 @@ export const NOT_CHECKS = Object.freeze({
   "axis.lineage.campaign_mismatch": "a report",
   "axis.terminal.detach": "an end",
   "broker.authority_manifest": "the broker's start",
+  "broker.attestation.measured": "a measurement of the broker, for the witness; it allows nothing",
+  "broker.attestation.unattested": "a report",
   "axis.ledger.audit_failed": "a report",
   "axis.ledger.integrity": "a report",
   "axis.ledger.revoke_unwitnessed": "a report",

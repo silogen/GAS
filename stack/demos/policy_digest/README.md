@@ -46,7 +46,10 @@ we do not attribute the failure to the fTPM. H0 does not require Level 3.
 We shipped Level 2, which still gives TPM-resident, non-exportable,
 hardware-signed evidence of PCR 16 and meets the H0 objective. After that
 fix, Halo quoted as `owner/ecc` and did not reach the `createek`+`createak`
-fallback. Level 3 remains future work, not a silent pass.
+fallback. This demo stays at Level 2. The ledger's attested checkpoints
+(`witness/README.md`, Attested checkpoints) use an EK-rooted AK and quote
+PCR 15, not this demo's PCR 16; whether the AMD fTPM holds an EK certificate
+is not yet verified on Halo.
 
 Question for Level 2: can the verifier prove the quote key is TPM-resident
 and non-exportable? Yes — `fixedtpm|restricted|sign` on a TPM-created object,
@@ -118,7 +121,7 @@ not start. Software still decides abort vs start. The chip does not mint
 **Needs:** `tpm2-tools` on PATH (`tpm2_pcrextend`, `tpm2_quote`,
 `tpm2_createprimary`, `tpm2_create`, `tpm2_load`, `tpm2_getrandom`) and a
 readable `/dev/tpmrm0` or `/dev/tpm0` (discrete TPM or fTPM). Halo used
-owner/ecc. EK→AK is Level 3, not this increment.
+owner/ecc. This demo does not do EK→AK (Level 3); the attested checkpoints do.
 
 **What the quote proves:** the digest was measured into PCR 16 and the TPM
 signed that PCR state. It is hardware-backed evidence of the same

@@ -21,6 +21,10 @@ import { LEASE_OP } from "./lease_authority.js";
 import { SoftwareSigner, writeSoftwareKey } from "./ledger_signer.js";
 import { WitnessClient, auditLedger, checkpointBytes, cosignatureOk, startLedgerChecks } from "./ledger_checkpoint.js";
 import { writeTombstone } from "./ledger_tombstone.js";
+import { authorityFixture } from "./authority_test_support.js";
+import { TpmAttestor, startMeasurements } from "../broker/attestation.js";
+import { fakeTpm } from "../broker/test_support.js";
+import { enrollAk, pinMeasurements } from "../witness/attestation.js";
 import { WitnessStore } from "../witness/store.js";
 import { checkSilence, enroll } from "../witness/core.js";
 import { createWitness } from "../witness/witnessd.mjs";
@@ -565,6 +569,242 @@ test("a key IT did not enroll is refused; a forked checkpoint number is an alarm
     assert.equal(r2.json.alarm, "fork");
     const kinds = w.store.alarms({ ledgerId: cp.ledgerId }).map((a) => a.alarm);
     assert.ok(kinds.includes("unknown_key") && kinds.includes("fork"));
+  });
+});
+
+test("once IT pins an AK the witness cosigns attested checkpoints only, and refuses one after the code changes", async (t) => {
+  const f = authorityFixture(t);
+  await withWorld(async (w) => {
+    const { sink, cp } = w.openDesk();
+    w.enrollDesk(cp.ledgerId);
+    work(sink);
+    await cp.start();
+    assert.equal(w.store.latest(cp.ledgerId).attestation.status, "unattested", "no AK pinned: recorded as unattested");
+
+    const start = startMeasurements(f.env);
+    const pinned = Object.fromEntries(start.map((m) => [m.component, m.digest]));
+    pinMeasurements(w.store, {
+      ledgerId: cp.ledgerId,
+      code: [pinned.code],
+      axisPolicy: [pinned.axis_policy],
+      leaseLimits: [pinned.lease_limits],
+      anchors: JSON.parse(readFileSync(f.anchorsPath, "utf8")),
+      by: "it-test",
+    });
+    const tpm = fakeTpm();
+    enrollAk(w.store, { ledgerId: cp.ledgerId, akPublic: tpm.akPublic, by: "it-test" });
+    work(sink, 1, "after-ak");
+    await cp.tick("manual");
+    assert.equal(cp.health().refused.alarm, "unattested");
+    await cp.tick("manual");
+    assert.equal(cp.health().witnessed_seq, 1, "refused until a restart");
+    await cp.stop("stop");
+    w.closeAll();
+
+    let code = pinned.code;
+    const attestor = new TpmAttestor({ akPublic: tpm.akPublic, eventLog: join(w.dir, "attest-events.jsonl"), tools: tpm, watch: async () => [{ component: "code", digest: code }] });
+    await attestor.open();
+    await attestor.measure(start);
+    // A witness that restarts between its challenge and the submit (when told to): that nonce is unknown to it then.
+    class RestartingWitness extends WitnessClient {
+      restartOnce = false;
+      async challenge(ledgerId, signed) {
+        const nonce = await super.challenge(ledgerId, signed);
+        if (!this.restartOnce) return nonce;
+        this.restartOnce = false;
+        return "0".repeat(64);
+      }
+    }
+    const witness = new RestartingWitness({ url: w.url });
+    const restarted = w.openDesk({ witness });
+    restarted.cp.attest({ attestor });
+    await restarted.cp.start();
+    const h = restarted.cp.health();
+    assert.equal(h.refused, null);
+    assert.equal(h.attested, true);
+    assert.equal(h.witnessed_seq, h.last_seq);
+    assert.equal(w.store.latest(cp.ledgerId).attestation.status, "attested");
+    assert.equal(w.store.latest(cp.ledgerId).attestation.trust, "owner-pinned");
+    assert.deepEqual(w.store.latest(cp.ledgerId).attestation.measurements, pinned);
+
+    witness.restartOnce = true;
+    work(restarted.sink, 1, "witness-restart");
+    await restarted.cp.tick("manual");
+    assert.equal(restarted.cp.health().refused, null, "a lost nonce is not a refusal");
+    assert.equal(restarted.cp.health().last_error, "nonce_unknown");
+    await restarted.cp.tick("manual");
+    assert.equal(restarted.cp.health().last_error, null);
+    assert.equal(restarted.cp.health().witnessed_seq, restarted.cp.health().last_seq, "resent with a new nonce");
+    const latest = w.store.latest(cp.ledgerId);
+    assert.equal(latest.attestation.status, "attested");
+    assert.equal(latest.witnessed.statement.attestation.pcr_value, await tpm.pcrRead(15));
+    assert.ok(cosignatureOk(w.witnessPub, latest.witnessed, { ledger_id: cp.ledgerId, seq: latest.seq, body_hash: latest.body_hash }));
+
+    code = `sha256:${"ab".repeat(32)}`;
+    work(restarted.sink, 1, "patched");
+    await restarted.cp.tick("manual");
+    assert.equal(restarted.cp.health().refused.alarm, "measurement_unpinned");
+    assert.equal(w.store.latest(cp.ledgerId).seq, latest.seq, "nothing after the change is cosigned");
+    assert.ok(w.store.alarms({ ledgerId: cp.ledgerId }).some((a) => a.alarm === "measurement_unpinned"));
+    assert.ok(restarted.events.some((e) => e.name === "axis.ledger.witness_refused" && e.alarm === "measurement_unpinned"));
+
+    const verify = async (...args) => {
+      const res = await run(process.execPath, [CLI, "verify", ...args], {
+        env: { ...process.env, AUDIT_DB: w.dbPath, LEDGER_WITNESS_URL: w.url, LEDGER_WITNESS_PUBKEY_FILE: join(w.dir, "witness", "witness-key.pub.pem") },
+      }).catch((e) => e);
+      return { code: res.code ?? 0, out: JSON.parse(res.stdout) };
+    };
+    const plain = await verify();
+    assert.equal(plain.code, 0, JSON.stringify(plain.out.problems));
+    const verdicts = plain.out.attestation.runs.map((r) => [r.verdict, r.from, r.to]);
+    assert.deepEqual(verdicts[0], ["witnessed_not_attested", 1, 1]);
+    assert.equal(plain.out.attestation.runs[0].reason, "this ledger's writer does not attest");
+    const attested = plain.out.attestation.runs.find((r) => r.verdict === "attested");
+    assert.deepEqual(attested.measurements, pinned);
+    assert.equal(attested.to, latest.seq);
+    assert.equal(plain.out.attestation.runs.at(-1).verdict, "not_witnessed", "the checkpoint after the code change");
+    assert.equal(plain.out.attestation.cosignatures_checked, true);
+
+    const strict = await verify("--require-attested");
+    assert.equal(strict.code, 1);
+    assert.deepEqual(strict.out.problems, [
+      "checkpoint 1: witnessed but not attested (this ledger's writer does not attest)",
+      `checkpoints 2-${attested.from - 1}: witnessed but not attested (the checkpoint does not say what it was made under)`,
+      `checkpoint ${latest.seq + 1}: not witnessed, so not attested`,
+    ]);
+
+    const db = new Database(w.dbPath);
+    const forged = JSON.parse(db.prepare("SELECT witness FROM ledger_checkpoints WHERE seq = 1").get().witness);
+    forged.statement.attestation = { ...attested, status: "attested" };
+    db.prepare("UPDATE ledger_checkpoints SET witness = ? WHERE seq = 1").run(JSON.stringify(forged));
+    db.close();
+    const edited = await verify();
+    assert.equal(edited.code, 1);
+    assert.deepEqual(edited.out.problems, ["checkpoint 1: the kept cosignature does not verify under the pinned witness key"]);
+  });
+});
+
+test("checkpoints made under unpinned limits stay unattested after a reboot and a clean start; --require-attested says so", async (t) => {
+  const f = authorityFixture(t);
+  await withWorld(async (w) => {
+    const start = startMeasurements(f.env);
+    const pinned = Object.fromEntries(start.map((m) => [m.component, m.digest]));
+    const tpm = fakeTpm();
+    const boot = async (measurements, tag) => {
+      const attestor = new TpmAttestor({ akPublic: tpm.akPublic, eventLog: join(w.dir, "attest-events.jsonl"), tools: tpm });
+      await attestor.open();
+      await attestor.measure(measurements);
+      const { sink, cp } = w.openDesk();
+      cp.attest({ attestor });
+      if (!w.store.enrolled().ledgers[cp.ledgerId]) {
+        w.enrollDesk(cp.ledgerId);
+        pinMeasurements(w.store, { ledgerId: cp.ledgerId, code: [pinned.code], axisPolicy: [pinned.axis_policy], leaseLimits: [pinned.lease_limits], anchors: JSON.parse(readFileSync(f.anchorsPath, "utf8")), by: "it-test" });
+        enrollAk(w.store, { ledgerId: cp.ledgerId, akPublic: tpm.akPublic, by: "it-test" });
+      }
+      work(sink, 1, tag);
+      await cp.start();
+      await cp.stop("stop");
+      const h = cp.health();
+      w.closeAll();
+      return h;
+    };
+    const verify = async (env = {}, ...args) => {
+      const res = await run(process.execPath, [CLI, "verify", ...args], {
+        env: { ...process.env, AUDIT_DB: w.dbPath, LEDGER_WITNESS_URL: w.url, LEDGER_WITNESS_PUBKEY_FILE: join(w.dir, "witness", "witness-key.pub.pem"), ...env },
+      }).catch((e) => e);
+      return { code: res.code ?? 0, out: JSON.parse(res.stdout) };
+    };
+    const good = await boot(start, "good");
+    assert.equal(good.witnessed_seq, good.last_seq);
+    assert.equal((await verify({}, "--require-attested")).code, 0);
+    const unpinned = await verify({ LEDGER_WITNESS_PUBKEY_FILE: "" }, "--require-attested");
+    assert.deepEqual([unpinned.code, /needs LEDGER_WITNESS_PUBKEY_FILE/.test(unpinned.out.problems.join())], [1, true]);
+
+    tpm.pcrs.clear();
+    const loose = await boot(start.map((m) => (m.component === "lease_limits" ? { ...m, digest: `sha256:${"ab".repeat(32)}` } : m)), "loose");
+    assert.equal(loose.refused.alarm, "measurement_unpinned");
+    assert.equal(loose.witnessed_seq, good.last_seq);
+    const waiting = await verify({}, "--require-attested");
+    assert.deepEqual([waiting.code, waiting.out.problems], [1, [`checkpoints ${good.last_seq + 1}-${loose.last_seq}: not witnessed, so not attested`]]);
+
+    tpm.pcrs.clear();
+    const clean = await boot(start, "clean");
+    assert.equal(clean.witnessed_seq, clean.last_seq, "the desk goes on");
+    const after = await verify({}, "--require-attested");
+    assert.equal(after.code, 1);
+    assert.deepEqual(after.out.attestation.runs.map((r) => [r.verdict, r.from, r.to]), [
+      ["attested", 1, good.last_seq],
+      ["witnessed_not_attested", good.last_seq + 1, loose.last_seq],
+      ["attested", loose.last_seq + 1, clean.last_seq],
+    ]);
+    assert.equal(w.store.alarms({ ledgerId: clean.ledger_id }).filter((a) => a.alarm === "made_unattested").length, 1);
+  });
+});
+
+test("a checkpoint is made while the TPM does not answer, and is not attested once it does", async (t) => {
+  const f = authorityFixture(t);
+  await withWorld(async (w) => {
+    const start = startMeasurements(f.env);
+    const pinned = Object.fromEntries(start.map((m) => [m.component, m.digest]));
+    const tpm = fakeTpm();
+    let down = false;
+    const attestor = new TpmAttestor({ akPublic: tpm.akPublic, eventLog: join(w.dir, "attest-events.jsonl"), tools: tpm, watch: async () => {
+      if (down) throw new Error("tpm: no answer");
+      return start;
+    } });
+    await attestor.open();
+    await attestor.measure(start);
+    const { sink, cp, events } = w.openDesk();
+    cp.attest({ attestor });
+    w.enrollDesk(cp.ledgerId);
+    pinMeasurements(w.store, { ledgerId: cp.ledgerId, code: [pinned.code], axisPolicy: [pinned.axis_policy], leaseLimits: [pinned.lease_limits], anchors: JSON.parse(readFileSync(f.anchorsPath, "utf8")), by: "it-test" });
+    enrollAk(w.store, { ledgerId: cp.ledgerId, akPublic: tpm.akPublic, by: "it-test" });
+    work(sink);
+    await cp.start();
+    const before = cp.health();
+    assert.equal(before.witnessed_seq, before.last_seq);
+    down = true;
+    work(sink);
+    await cp.tick("manual");
+    assert.deepEqual([cp.health().last_seq, cp.health().witnessed_seq], [before.last_seq + 1, before.last_seq]);
+    assert.equal(events.filter((e) => e.name === "axis.ledger.witness_unreachable" && /no answer/.test(e.error)).length, 1);
+    down = false;
+    work(sink);
+    await cp.tick("manual");
+    assert.equal(cp.health().witnessed_seq, before.last_seq + 2);
+    const latest = await new WitnessClient({ url: w.url }).latest(cp.ledgerId);
+    assert.equal(latest.witnessed.statement.attestation.status, "attested");
+    const lost = w.store.alarms({ ledgerId: cp.ledgerId });
+    assert.deepEqual(lost.map((a) => [a.alarm, a.seq]), [["made_unattested", before.last_seq + 1]]);
+    await cp.stop("stop");
+  });
+});
+
+test("a witness that gives no nonces is reported in the log and the ledger, once", async () => {
+  await withWorld(async (w) => {
+    const old = createServer((req, res) => {
+      const known = req.url.endsWith("/latest");
+      res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ ok: false, error: known ? "no_checkpoints" : "not_found" }));
+    });
+    await new Promise((r) => old.listen(0, "127.0.0.1", r));
+    try {
+      const { sink, cp, events } = w.openDesk({ witness: new WitnessClient({ url: `http://127.0.0.1:${old.address().port}` }) });
+      const tpm = fakeTpm();
+      const attestor = new TpmAttestor({ akPublic: tpm.akPublic, eventLog: join(w.dir, "attest-events.jsonl"), tools: tpm });
+      await attestor.open();
+      await attestor.measure([{ component: "code", digest: `sha256:${"ab".repeat(32)}` }]);
+      cp.attest({ attestor });
+      work(sink);
+      await cp.start();
+      await cp.tick("manual");
+      const said = events.filter((e) => e.name === "axis.ledger.witness_unreachable");
+      assert.equal(said.length, 1);
+      assert.match(said[0].error, /from before attested checkpoints.*upgrade it/);
+      assert.match(cp.health().last_error, /upgrade it/);
+      await cp.stop("stop");
+    } finally {
+      await new Promise((r) => old.close(r));
+    }
   });
 });
 

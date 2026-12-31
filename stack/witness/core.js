@@ -12,8 +12,12 @@
 //   - no log shrank (else rollback)
 //   - every log's proof shows the old tree is a prefix of the new one
 //     (else inconsistent: witnessed history was rewritten)
+//   - with an attestation key IT pinned for the ledger, a TPM quote binds this
+//     checkpoint to pinned measurements (attestation.js); without one the
+//     checkpoint is cosigned as unattested
 //
-// It then stores the checkpoint, cosigns it, and answers. Every refusal is an
+// It then stores the checkpoint, cosigns it with the attestation verdict in
+// the statement, and answers. Every refusal is an
 // alarm. A ledger that goes quiet without a stop or suspend checkpoint is an
 // alarm too (checkSilence). The witness never receives rows, only hashes.
 
@@ -23,6 +27,7 @@ import { canonicalJson } from "../shared/canonical_json.js";
 import { CHECKPOINT_KIND, LOG_NAMES, checkpointBytes, checkpointHash } from "../shared/ledger_checkpoint.js";
 import { CHECKPOINT_ALG, keyIdOf, verifySignature } from "../shared/ledger_signer.js";
 import { EMPTY_ROOT, verifyConsistency } from "../shared/merkle.js";
+import { CHALLENGE_KIND, CHALLENGE_SKEW_S, Challenges, judgeAttestation } from "./attestation.js";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const QUIET_REASONS = new Set(["stop", "suspend"]);
@@ -58,9 +63,9 @@ export function enrolledKey(store, ledgerId, keyId) {
   return { ledger, key: (ledger.keys || []).find((k) => k.key_id === keyId) ?? null };
 }
 
-function cosign(store, { ledger_id, seq, body_hash, witnessed_at }) {
+function cosign(store, { ledger_id, seq, body_hash, witnessed_at, attestation }) {
   const wk = store.witnessKey();
-  const statement = { kind: "gas.ledger.cosignature", ledger_id, seq, body_hash, witnessed_at, witness_key_id: wk.keyId };
+  const statement = { kind: "gas.ledger.cosignature", ledger_id, seq, body_hash, witnessed_at, witness_key_id: wk.keyId, attestation };
   const signature = sign(null, Buffer.from(canonicalJson(statement), "utf8"), wk.privateKey).toString("base64");
   return { statement, signature };
 }
@@ -74,7 +79,7 @@ function decode(proof) {
  * One submission. Returns { status, json, alarm? }; the caller records the
  * alarm (with ledger and seq) and answers with json.
  */
-export function acceptCheckpoint(store, payload, { now = Date.now() / 1000 } = {}) {
+export function acceptCheckpoint(store, payload, { now = Date.now() / 1000, challenges = new Challenges() } = {}) {
   const body = payload?.checkpoint;
   const problem = checkpointProblem(body);
   if (problem) return refuse(400, "malformed", problem);
@@ -143,7 +148,10 @@ export function acceptCheckpoint(store, payload, { now = Date.now() / 1000 } = {
     }
   }
 
-  const witnessed = cosign(store, { ledger_id: ledgerId, seq: body.seq, body_hash, witnessed_at: now });
+  const judged = judgeAttestation(ledger, { ledgerId, bodyHash: body_hash, measured: body.measured ?? null, attestation: payload?.attestation, challenges, now });
+  if (!judged.ok) return refuse(judged.status, judged.alarm, judged.detail, at);
+
+  const witnessed = cosign(store, { ledger_id: ledgerId, seq: body.seq, body_hash, witnessed_at: now, attestation: judged.statement });
   store.append(ledgerId, {
     seq: body.seq,
     body_hash,
@@ -152,8 +160,33 @@ export function acceptCheckpoint(store, payload, { now = Date.now() / 1000 } = {
     key_id: body.key_id,
     received_at: now,
     witnessed,
+    attestation: judged.statement,
+    attestation_evidence: judged.evidence,
   });
-  return { status: 200, json: { ok: true, witnessed } };
+  const out = { status: 200, json: { ok: true, witnessed } };
+  // One alarm for a run of checkpoints cosigned unattested for the same reason.
+  if (judged.alarm && last?.attestation?.reason !== judged.statement.reason) out.alarm = { alarm: judged.alarm, detail: judged.detail, ...at };
+  return out;
+}
+
+/**
+ * A nonce for the desk that signed the request with its active ledger key:
+ * { status, json }. Anyone can ask, so a refusal is not an alarm.
+ */
+export function acceptChallenge(store, ledgerId, payload, { now = Date.now() / 1000, challenges }) {
+  const no = (alarm, detail) => ({ status: 403, json: { ok: false, alarm, detail } });
+  if (!store.enrolled().ledgers[ledgerId]) return no("not_enrolled", "IT has not enrolled this ledger");
+  const r = payload?.request;
+  if (!r || r.kind !== CHALLENGE_KIND || r.ledger_id !== ledgerId || typeof r.time !== "number" || typeof r.id !== "string" || !r.id || r.id.length > 64) {
+    return no("challenge_unsigned", "a nonce is given to a request the desk signed with its ledger key");
+  }
+  const { key } = enrolledKey(store, ledgerId, r.key_id);
+  if (!key) return no("unknown_key", "this key is not enrolled for this ledger");
+  if (key.status !== "active") return no("revoked_key", key.reason || "key revoked");
+  if (!verifySignature(key.public_key_pem, checkpointBytes(r), payload.signature)) return no("challenge_unsigned", "the request's signature does not verify with the enrolled key");
+  if (Math.abs(now - r.time) > CHALLENGE_SKEW_S) return no("challenge_time", `the desk's clock is ${Math.round(Math.abs(now - r.time))} s from the witness's, more than ${CHALLENGE_SKEW_S}`);
+  if (!challenges.first(ledgerId, r.id, now)) return no("challenge_replayed", "this request was already answered");
+  return { status: 200, json: { ok: true, ...challenges.issue(ledgerId, now) } };
 }
 
 /** A desk reporting its own audit failure, signed with its enrolled key. */

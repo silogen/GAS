@@ -49,11 +49,13 @@ broker_owned(){
 # launch record (GAS_HARNESS_LAUNCH) are read and where the helper finds the
 # gateway's channel; --harness-argv whether it runs on a terminal (HARNESS_TTY).
 # --authority-manifest and --authority-anchors choose what the catalog and
-# policies are trusted as.
+# policies are trusted as; --attest-key and --attest-handle the broker's
+# attestation key, which the installed broker always uses.
 reserved_env(){
   case "${1%%=*}" in
     GAS_EXPERIMENTAL_AXIS_MODE) return 0 ;;
     GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV|HARNESS_TTY|GAS_HARNESS_LAUNCH|GAS_AUTHORITY_MANIFEST|GAS_AUTHORITY_ANCHORS) return 0 ;;
+    GAS_ATTEST|GAS_ATTEST_*) return 0 ;;
     GATEWAY_CHANNEL|GATEWAY_CHANNEL_GID|AXIS_CHANNEL_DIR|AXIS_CHANNEL_HTTP_SOCK) return 0 ;;
     *) return 1 ;;
   esac
@@ -306,6 +308,10 @@ broker_env(){
   echo "LEDGER_WITNESS_URL=$WITNESS_URL"
   echo "LEDGER_WITNESS_PUBKEY_FILE=$ETC/witness-key.pub.pem"
   echo "LEDGER_SNAPSHOT_DIR=$AUDIT"
+  # What the witness cosigns is attested: the broker measures itself into PCR 15 and quotes it (broker/attestation.js).
+  echo "GAS_ATTEST=tpm"
+  echo "GAS_ATTEST_AK_HANDLE=${ATTEST_HANDLE:-0x81010022}"
+  echo "GAS_ATTEST_AK_PUB_FILE=$ETC/attest-ak.pub"
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     reserved_env "$kv" && continue
     if broker_owned "$kv"; then echo "$kv"; fi

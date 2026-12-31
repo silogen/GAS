@@ -80,6 +80,8 @@ export const BROKER_EVENTS = new Set([
   "axis.terminal.detach",
   "axis.ticket.checked",
   "broker.authority_manifest",
+  "broker.attestation.measured",
+  "broker.attestation.unattested",
   "axis.policy_probe.admitted",
   "axis.ledger.audit_failed",
   "axis.ledger.integrity",

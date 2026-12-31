@@ -7,6 +7,7 @@
 // each call, so a broker in the same process could never answer.
 
 import { spawn } from "node:child_process";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -16,6 +17,37 @@ import Database from "better-sqlite3";
 import { RemoteLedger } from "./client.js";
 import { requestOnce } from "./protocol.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
+import { encodeEccPublic, encodeEcdsaSignature, encodeQuote } from "../shared/tpm_attest.js";
+
+/**
+ * The TPM tools broker/attestation.js drives, for tests: one SHA-256 PCR
+ * bank and an ECDSA AK whose quotes are the bytes tpm2_quote writes.
+ */
+export function fakeTpm(ak = generateKeyPairSync("ec", { namedCurve: "P-256" })) {
+  const sha = (b) => createHash("sha256").update(b).digest();
+  const pcrs = new Map();
+  const value = (p) => pcrs.get(p) ?? Buffer.alloc(32);
+  return {
+    ak,
+    akPublic: encodeEccPublic(ak.publicKey),
+    pcrs,
+    missing: false,
+    async pcrRead(p) {
+      return value(p).toString("hex");
+    },
+    async pcrExtend(p, hex) {
+      pcrs.set(p, sha(Buffer.concat([value(p), Buffer.from(hex, "hex")])));
+    },
+    async readPublic() {
+      if (this.missing) throw new Error("tpm2_readpublic: the handle is not loaded");
+      return this.akPublic;
+    },
+    async quote(_handle, p, qualifyingHex) {
+      const quote = encodeQuote({ signerName: Buffer.alloc(34), extraData: Buffer.from(qualifyingHex, "hex"), pcrs: [p], pcrDigest: sha(value(p)) });
+      return { quote, signature: encodeEcdsaSignature(sign("sha256", quote, { key: ak.privateKey, dsaEncoding: "ieee-p1363" })) };
+    },
+  };
+}
 
 const BROKERD = fileURLToPath(new URL("./brokerd.mjs", import.meta.url));
 

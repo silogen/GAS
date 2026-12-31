@@ -47,6 +47,8 @@ const EXACT = new Map([
   ["axis.terminal.detach", "authority"],
   ["axis.desk_mcp", "authority"],
   ["broker.authority_manifest", "ledger"],
+  ["broker.attestation.measured", "ledger"],
+  ["broker.attestation.unattested", "ledger"],
 ]);
 
 const PREFIX = [
