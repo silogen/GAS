@@ -9,7 +9,8 @@
 // the time of asking, so a lease revoked after admission stops the exec, the
 // push or the write.
 
-import { egressHasAudience, pushRefsAllow } from "../shared/catalog.js";
+import { leaseFits, parseStamp } from "../shared/authority_epoch.js";
+import { destOnLease, egressHasAudience, pushRefsAllow } from "../shared/catalog.js";
 import { pullRequestDest } from "../shared/pull_request.js";
 import { EFFECT_TYPE, grantExpired } from "../shared/effect_grant.js";
 import {
@@ -73,6 +74,30 @@ export function liveLease(sink, lease_id, { now = null } = {}) {
 export function authorityAt(sink) {
   const authority = sink.leases?.()?.authorityTip?.() ?? null;
   return authority ? { authority } : {};
+}
+
+/**
+ * liveLease for an action about to happen: deadlines count, whatever the rows
+ * still say. Nothing marks a lease EXPIRED at its deadline when the broker is
+ * its own process, so one found past it here is marked, with the leases under
+ * it, and the ledger agrees with the refusal. One already marked is refused by
+ * the same name. The answer never depends on the marking.
+ */
+function liveNow(sink, lease_id, now) {
+  const live = liveLease(sink, lease_id, { now });
+  if (live.reason === "lease_not_active" && live.row?.state === LEASE_STATE.EXPIRED) return { ...live, reason: "lease_expired" };
+  if (live.reason !== "lease_expired" && live.reason !== "parent_expired") return live;
+  const store = sink.leases?.();
+  try {
+    const seen = new Set();
+    for (let at = live.row; at && !seen.has(at.lease_id); at = at.parent_lease_id ? store.get(at.parent_lease_id) : null) {
+      seen.add(at.lease_id);
+      store.evaluateExpiry?.(at.lease_id);
+    }
+  } catch {
+    /* refused either way; the next check marks it */
+  }
+  return live;
 }
 
 /**
@@ -354,8 +379,8 @@ export function checkTicket(sink, msg = {}, { now = Date.now() / 1000 } = {}) {
   if (purpose === "fetch") {
     const handle = sink.receiptHandle(cid);
     if (!handle) return refuse("unknown_receipt");
-    const run = liveLease(sink, handle.lease_id);
-    if (!run.ok) return refuse(run.reason);
+    const run = liveNow(sink, handle.lease_id, now);
+    if (!run.ok) return { ...refuse(run.reason), lease_id: handle.lease_id };
     if (!egressHasAudience(run.row.egress, "github")) return refuse("no_github_egress");
     const campaign = run.row.campaign_id || run.row.lease_id;
     if (campaign_id != null && campaign_id !== campaign) return refuse("wrong_campaign");
@@ -363,11 +388,13 @@ export function checkTicket(sink, msg = {}, { now = Date.now() / 1000 } = {}) {
     const frozen = sink.campaignPublishExport(campaign, repo);
     if (!frozen?.ok) return refuse(frozen?.reason || "no_export");
     if (frozen.writer_lease_id === handle.lease_id) return refuse("writer_is_publisher");
-    const writer = liveLease(sink, frozen.writer_lease_id);
-    if (!writer.ok) return refuse(`writer_${writer.reason}`);
+    const named = { lease_id: handle.lease_id, writer_lease_id: frozen.writer_lease_id };
+    const writer = liveNow(sink, frozen.writer_lease_id, now);
+    if (!writer.ok) return { ...refuse(`writer_${writer.reason}`), ...named };
     return {
       ok: true,
       reason: null,
+      ...named,
       leases: [handle.lease_id, frozen.writer_lease_id],
       scope: { purpose: "fetch", command_id: cid, campaign_id: campaign },
     };
@@ -378,14 +405,10 @@ export function checkTicket(sink, msg = {}, { now = Date.now() / 1000 } = {}) {
     if ((grant.effect_type || EFFECT_TYPE.gitPush) !== EFFECT_TYPE.gitPush) return refuse("not_a_push_grant");
     if (grant.consumed_at) return refuse("grant_spent");
     if (grantExpired(grant, now)) return refuse("grant_expired");
-    const publisher = liveLease(sink, grant.publish_lease_id);
-    if (!publisher.ok) return refuse(publisher.reason);
-    const writer = liveLease(sink, grant.writer_lease_id);
-    if (!writer.ok) return refuse(`writer_${writer.reason}`);
+    const live = grantLeasesLive(sink, grant, now);
+    if (!live.ok) return live;
     return {
-      ok: true,
-      reason: null,
-      leases: [grant.publish_lease_id, grant.writer_lease_id],
+      ...live,
       scope: {
         purpose: "push",
         command_id: cid,
@@ -417,7 +440,7 @@ export function checkPullRequest(sink, { approval_id, repo, base, head, head_sha
   if (pr.repo !== repo || pr.base !== base || pr.head !== head || pr.head_sha !== head_sha || pr.digest !== digest) {
     return refuse("not_what_was_approved");
   }
-  const held = liveLease(sink, rec.held_lease_id);
+  const held = liveNow(sink, rec.held_lease_id, now);
   if (!held.ok) return refuse(held.reason);
   const dest = pullRequestDest((held.row.egress ?? []).find((item) => item?.audience === "github"));
   if (!dest.ok) return refuse(dest.reason);
@@ -477,9 +500,94 @@ export function checkFileGrant(
     if (grant.consumed_at) return refuse("grant_spent");
     if (grantExpired(grant, now)) return refuse("grant_expired");
   }
-  const publisher = liveLease(sink, grant.publish_lease_id);
-  if (!publisher.ok) return refuse(publisher.reason);
-  const writer = liveLease(sink, grant.writer_lease_id);
-  if (!writer.ok) return refuse(`writer_${writer.reason}`);
-  return { ok: true, reason: null, leases: [grant.publish_lease_id, grant.writer_lease_id] };
+  // A resolve finishes a write that already started: a deadline since then
+  // does not strand it half done.
+  return grantLeasesLive(sink, grant, finishing ? null : now);
+}
+
+/**
+ * A grant's publish and writer leases, each with every ancestor, ACTIVE and
+ * inside its deadline. With `turnOver`, one that ended only because its turn
+ * was over also counts (endedOnlyWithTurn), and is named in `turn_over`.
+ */
+function grantLeasesLive(sink, grant, now, { turnOver = false } = {}) {
+  const named = { lease_id: grant.publish_lease_id ?? null, writer_lease_id: grant.writer_lease_id ?? null };
+  const ended = [];
+  const holds = (id) => {
+    const live = liveNow(sink, id, now);
+    if (live.ok || !turnOver || live.reason !== "lease_not_active" || !endedOnlyWithTurn(sink, live.row, now)) return live;
+    ended.push(live.row.lease_id);
+    return { ok: true };
+  };
+  const publisher = holds(grant.publish_lease_id);
+  if (!publisher.ok) return { ...refuse(publisher.reason), ...named };
+  const writer = holds(grant.writer_lease_id);
+  if (!writer.ok) return { ...refuse(`writer_${writer.reason}`), ...named };
+  return { ok: true, reason: null, ...named, leases: [grant.publish_lease_id, grant.writer_lease_id], ...(ended.length ? { turn_over: ended } : {}) };
+}
+
+/**
+ * Whether a lease would be in force had its turn not ended: the turn was over
+ * and nothing else stopped the lease, before or since; it is inside its own
+ * deadline; what it was minted under is live; and the catalog now still grants
+ * what it held, which no sweep asks of a lease already stopped.
+ */
+function endedOnlyWithTurn(sink, row, now) {
+  if (!row.parent_lease_id || (row.expiry != null && Number(row.expiry) <= now)) return false;
+  return (
+    sink.leases().endedWithTurn?.(row.lease_id, { over: true }) === true &&
+    liveNow(sink, row.parent_lease_id, now).ok &&
+    leaseFits(row, parseStamp(row.authority_epoch), sink.authorityCatalog?.current?.()?.catalog ?? null).ok
+  );
+}
+
+/**
+ * `live`, unless what the applier is about to act on is not what the publish
+ * lease holds for the slot, or it did not say. Asked last: a lease that
+ * stopped is the reason given first.
+ */
+function onLeaseDest(sink, live, audience, slot, digest) {
+  if (!live.ok) return live;
+  const named = { lease_id: live.lease_id, writer_lease_id: live.writer_lease_id };
+  if (typeof digest !== "string" || !digest) return { ...refuse("dest_missing"), ...named };
+  const egress = liveLease(sink, live.lease_id).row?.egress;
+  return destOnLease(egress, audience, slot, digest) ? live : { ...refuse("dest_mismatch"), ...named };
+}
+
+function grantEffectId(grant) {
+  return String(grant.effect_id || grant.manifest?.[0]?.hash || "");
+}
+
+/**
+ * The SQL hop's question immediately before it runs a grant's statement: an
+ * sql.update grant for exactly this slot, resource, from and effect,
+ * unspent and unexpired, with its publish and writer leases ACTIVE, and
+ * `dest_digest` the database and statement the publish lease holds.
+ */
+export function checkSqlGrant(sink, { grant_id, slot, resource, from, effect_id, dest_digest } = {}, { now = Date.now() / 1000 } = {}) {
+  const grant = typeof grant_id === "string" && grant_id ? sink.publishGrantById(grant_id) : null;
+  if (!grant) return refuse("unknown_grant");
+  if (grant.effect_type !== EFFECT_TYPE.sqlUpdate) return refuse("not_a_sql_grant");
+  if (grant.dest?.slot !== slot || grant.dest?.resource !== resource) return refuse("grant_mismatch");
+  if (grant.precondition !== from || !effect_id || grantEffectId(grant) !== effect_id) return refuse("grant_mismatch");
+  if (grant.consumed_at) return refuse("grant_spent");
+  if (grantExpired(grant, now)) return refuse("grant_expired");
+  return onLeaseDest(sink, grantLeasesLive(sink, grant, now), "sql", slot, dest_digest);
+}
+
+/**
+ * The mail hop's question immediately before it hands a confirmed hold to
+ * SMTP: a mail.send grant for exactly this slot and message, with its
+ * publish and writer leases ACTIVE, and `dest_digest` the sender and
+ * recipient the publish lease holds. The grant was spent when the hold was
+ * reserved, and a person confirmed the hold since; neither stands for a
+ * lease that was stopped. A turn that is simply over stops nothing here: the
+ * hold outlives it by design, and the person's next message is not a no.
+ */
+export function checkMailGrant(sink, { grant_id, slot, effect_id, dest_digest } = {}, { now = Date.now() / 1000 } = {}) {
+  const grant = typeof grant_id === "string" && grant_id ? sink.publishGrantById(grant_id) : null;
+  if (!grant) return refuse("unknown_grant");
+  if (grant.effect_type !== EFFECT_TYPE.mailSend) return refuse("not_a_mail_grant");
+  if (grant.dest?.slot !== slot || !effect_id || grantEffectId(grant) !== effect_id) return refuse("grant_mismatch");
+  return onLeaseDest(sink, grantLeasesLive(sink, grant, now, { turnOver: true }), "mail", slot, dest_digest);
 }

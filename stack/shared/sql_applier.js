@@ -45,6 +45,20 @@
 // One bad catalog row refuses to start (not skip → unknown_slot).
 // Same-uid is not a boundary.
 // SQLite 3.35.0+ (RETURNING).
+// With a broker (GAS_BROKER_PROXY_SOCKET), an apply runs only when the
+// broker, asked immediately before the statement, confirms an sql grant for
+// exactly this slot, resource, from and body whose publish and writer leases
+// are live, and whose publish lease holds the very database, statement and
+// parameters about to run: this process reads its own catalog, which can
+// differ from the broker's. The ticket names the slot; it does not authorise the apply. The
+// broker's check_id goes into the intent and the receipt. No answer is a no.
+// A busy database is waited for before the broker is asked, never after: once
+// it says yes, the apply runs at once or is asked about again. That wait, and
+// every other one in this mode, leaves the event loop free, so no request
+// holds back the broker's answer to another. An apply whose receipt is already
+// in the database for this grant, resource, from and effect is reported as
+// applied without asking: it writes nothing, and a lease that stopped since
+// does not undo it.
 
 import http from "node:http";
 import { createHash, randomBytes } from "node:crypto";
@@ -74,6 +88,7 @@ import { join, resolve as pathResolve } from "node:path";
 import {
   assertCatalog,
   assertHeldCatalogDests,
+  egressDestDigest,
   holdDestDir,
   isPinnedDestRoot,
   normalizeEgress,
@@ -85,6 +100,7 @@ const require = createRequire(import.meta.url);
 
 export const SQL_TICKET_TTL_MS = 60 * 1000;
 export const SQL_BUSY_TIMEOUT_MS = 5000;
+const SQL_BUSY_POLL_MS = 25;
 export const MIN_SQLITE_VERSION = "3.35.0";
 export const SQL_EMPTY = "0";
 export const SQL_DB_NAME = "effects.sqlite";
@@ -93,6 +109,12 @@ const SLOT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const RESOURCE = /^[A-Za-z0-9._-]+$/;
 const GRANT_ID = /^[a-f0-9]{8,64}$/;
 const FROM_VERSION = /^\d{1,15}$/;
+
+/** The effect an sql grant names: canonical JSON of { slot, resource, body }. */
+export function sqlEffectId({ slot, resource, body }) {
+  const payload = JSON.stringify({ slot: String(slot), resource: String(resource), body: String(body) });
+  return `sha256:${createHash("sha256").update(payload).digest("hex")}`;
+}
 const DEST_TABLE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_BODY = 12 * 1024 * 1024;
 
@@ -276,8 +298,15 @@ export const GRANT_RECEIPT_SQL = `CREATE TABLE IF NOT EXISTS gas_grant_receipt (
   grant_id TEXT PRIMARY KEY NOT NULL,
   resource TEXT NOT NULL,
   from_version TEXT NOT NULL,
-  to_version TEXT NOT NULL
+  to_version TEXT NOT NULL,
+  effect_id TEXT
 )`;
+
+/** A receipt table made before `effect_id` gains it with the next receipt; earlier rows have none. */
+function ensureReceiptEffect(db) {
+  const has = db.pragma("table_info(gas_grant_receipt)").some((c) => c.name === "effect_id");
+  if (!has) db.exec("ALTER TABLE gas_grant_receipt ADD COLUMN effect_id TEXT");
+}
 
 /** Operator/test provision. Closes before return. Dest must exist before the applier starts. */
 export function provisionSqlDest(destRoot, dbName = SQL_DB_NAME) {
@@ -636,7 +665,7 @@ function grantReceipt(db, grant_id) {
   const want = String(grant_id || "");
   if (!GRANT_ID.test(want)) return null;
   return (
-    db.prepare("SELECT grant_id, resource, from_version, to_version FROM gas_grant_receipt WHERE grant_id = ?").get(want) ||
+    db.prepare("SELECT * FROM gas_grant_receipt WHERE grant_id = ?").get(want) ||
     null
   );
 }
@@ -652,6 +681,8 @@ function destGrantApplied(slotRow, grant_id) {
           status: APPLY_STATUS.applied,
           dest_hash: String(rec.to_version),
           resource: rec.resource,
+          from: rec.from_version,
+          effect_id: rec.effect_id ?? null,
         };
       }
       return { ok: false, reason: "unmatched", status: null };
@@ -821,7 +852,9 @@ function reasonError(reason) {
   return err;
 }
 
+/** `slotRow.busyMs` is how long SQLite blocks on another connection's lock. */
 function openDest(Database, slotRow) {
+  const busyMs = slotRow.busyMs ?? SQL_BUSY_TIMEOUT_MS;
   const destRoot = slotRow.dest_root;
   const dbName = slotRow.db;
   let dirFd = null;
@@ -839,7 +872,7 @@ function openDest(Database, slotRow) {
   let db;
   try {
     db = new Database(sqlitePathThroughDir(dirFd, destRoot, dbName), {
-      timeout: SQL_BUSY_TIMEOUT_MS,
+      timeout: busyMs,
       fileMustExist: true,
     });
   } catch (e) {
@@ -852,7 +885,7 @@ function openDest(Database, slotRow) {
     if (!sqliteVersionAtLeast(ver)) {
       throw reasonError("sqlite_version");
     }
-    db.pragma(`busy_timeout = ${SQL_BUSY_TIMEOUT_MS}`);
+    db.pragma(`busy_timeout = ${busyMs}`);
     /* DELETE conversion is reliable because this connection is not held across applies.
      * Sidecars were refused on the held dirfd before this connection existed. */
     db.pragma("journal_mode = DELETE");
@@ -894,6 +927,29 @@ function withDest(slotRow, fn) {
       /* closed */
     }
     closeFd(opened?.dirFd);
+  }
+}
+
+/** Whether a write could commit now: no other connection reads or writes. */
+function destFree(slotRow) {
+  try {
+    return withDest(slotRow, (db) => {
+      db.exec("BEGIN EXCLUSIVE");
+      db.exec("ROLLBACK");
+      return { ok: true, reason: null };
+    });
+  } catch (e) {
+    return { ok: false, reason: e?.reason || "io", status: null, source: "applier" };
+  }
+}
+
+/** Repeat `attempt` while the database is busy, for as long as SQLite would wait. */
+async function whileBusy(attempt) {
+  const deadline = Date.now() + SQL_BUSY_TIMEOUT_MS;
+  for (;;) {
+    const out = await attempt();
+    if (out.reason !== "busy" || Date.now() >= deadline) return out;
+    await new Promise((resolve) => setTimeout(resolve, SQL_BUSY_POLL_MS));
   }
 }
 
@@ -1042,7 +1098,8 @@ function receiptMatchesResource(rec, resource) {
   return rec && rec.resource === resource;
 }
 
-function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_id, ttlMs }) {
+function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_id, ttlMs, check_id = null }) {
+  const checked = check_id ? { check_id } : {};
   const destRoot = slotRow.dest_root;
   if (slotRow.op === "insert" && String(from) !== SQL_EMPTY) {
     return { ok: false, reason: "unmatched", status: null, source: "applier" };
@@ -1081,6 +1138,7 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
     db: slotRow.db,
     catalog_id,
     last_lease_id: lease_id,
+    ...checked,
   };
   let locked;
   try {
@@ -1114,10 +1172,11 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
             source: "applier",
           };
         }
+        ensureReceiptEffect(db);
         try {
           db.prepare(
-            "INSERT INTO gas_grant_receipt (grant_id, resource, from_version, to_version) VALUES (?, ?, ?, ?)",
-          ).run(grant_id, resource, String(from), String(to));
+            "INSERT INTO gas_grant_receipt (grant_id, resource, from_version, to_version, effect_id) VALUES (?, ?, ?, ?, ?)",
+          ).run(grant_id, resource, String(from), String(to), sqlEffectId({ slot: slotRow.slot, resource, body }));
         } catch (e) {
           if (isConstraint(e) && grantReceipt(db, grant_id)) {
             db.exec("COMMIT");
@@ -1203,6 +1262,7 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
       catalog_id,
       last_lease_id: lease_id,
       status: APPLY_STATUS.applied,
+      ...checked,
     });
   } else {
     appendLeaf(destRoot, {
@@ -1216,6 +1276,7 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
       catalog_id,
       last_lease_id: lease_id,
       status: out.reason,
+      ...checked,
     });
   }
   reapLock(destRoot);
@@ -1266,6 +1327,9 @@ function runResolve(slotRow, { resource, from, grant_id, catalog_id }) {
       }
       return { ...applied, source: "applier" };
     }
+    if (slotRow.busyMs === 0 && applied.reason === "busy") {
+      return { ok: false, reason: "busy", source: "applier" };
+    }
     if (lock?.ours) {
       return { ok: false, reason: "stale_lock", source: "applier" };
     }
@@ -1280,6 +1344,19 @@ function runResolve(slotRow, { resource, from, grant_id, catalog_id }) {
   } catch (e) {
     return { ok: false, reason: e?.reason || "io", source: "applier" };
   }
+}
+
+/** Without a broker, yes. With one, its answer; no answer is a no. */
+async function brokerAllows(ctx, check) {
+  if (!ctx.broker) return { ok: true, reason: null, check_id: null };
+  let answer;
+  try {
+    answer = await ctx.broker({ op: "sql.check", ...check });
+  } catch {
+    return { ok: false, reason: "broker_unavailable" };
+  }
+  if (!answer?.ok) return { ok: false, reason: answer?.error || "broker_refused" };
+  return { ok: true, reason: null, check_id: answer.check_id ?? null };
 }
 
 async function handle(req, res, ctx) {
@@ -1369,13 +1446,15 @@ async function handle(req, res, ctx) {
     sendJson(res, 403, { ok: false, reason: "unknown_slot" });
     return;
   }
-  const slotRow = ctx.slots.get(redeemed.slot);
-  if (!slotRow) {
+  const slot = ctx.slots.get(redeemed.slot);
+  if (!slot) {
     sendJson(res, 403, { ok: false, reason: "unknown_slot" });
     return;
   }
+  const slotRow = ctx.broker ? { ...slot, busyMs: 0 } : slot;
+  const waited = ctx.broker ? whileBusy : (attempt) => attempt();
   if (url === "/precondition") {
-    const out = hashDest(slotRow, resource);
+    const out = await waited(() => hashDest(slotRow, resource));
     sendJson(res, out.ok ? 200 : 400, out);
     return;
   }
@@ -1391,15 +1470,48 @@ async function handle(req, res, ctx) {
       sendJson(res, 401, { ok: false, reason: "unknown_ticket" });
       return;
     }
-    const out = runApply(slotRow, {
-      resource,
-      body,
-      from,
-      grant_id,
-      lease_id: `lse_${randomBytes(16).toString("hex")}`,
-      catalog_id: ctx.catalog_id,
-      ttlMs: ctx.ttlMs,
+    const effect_id = sqlEffectId({ slot: redeemed.slot, resource, body });
+    let refused = null;
+    const out = await waited(async () => {
+      if (ctx.broker) {
+        const done = destGrantApplied(slotRow, grant_id);
+        if (done.ok && done.resource === resource && done.from === from && done.effect_id === effect_id) {
+          // Reports and clears a leftover lock; it never runs the statement.
+          return runResolve(slotRow, { resource, from, grant_id, catalog_id: ctx.catalog_id });
+        }
+        const free = destFree(slotRow);
+        if (!free.ok) return free;
+      }
+      const check = await brokerAllows(ctx, {
+        grant_id,
+        slot: redeemed.slot,
+        resource,
+        from,
+        effect_id,
+        // Of the row runApply is given below, not of a second lookup.
+        dest_digest: egressDestDigest({ ...slotRow, audience: "sql" }),
+      });
+      if (!check.ok) {
+        refused = check.reason;
+        return { ok: false, reason: null };
+      }
+      // Nothing awaits between the broker's answer and the statement, and a
+      // database taken since then is busy at once.
+      return runApply(slotRow, {
+        resource,
+        body,
+        from,
+        grant_id,
+        lease_id: `lse_${randomBytes(16).toString("hex")}`,
+        catalog_id: ctx.catalog_id,
+        ttlMs: ctx.ttlMs,
+        check_id: check.check_id,
+      });
     });
+    if (refused) {
+      sendJson(res, 403, { ok: false, reason: refused, status: null, source: "applier" });
+      return;
+    }
     const status =
       out.status === APPLY_STATUS.applied || out.status === APPLY_STATUS.stale ? out.status : null;
     sendJson(res, out.ok ? 200 : out.reason === "stale" ? 409 : out.reason === "busy" ? 503 : 400, {
@@ -1412,19 +1524,21 @@ async function handle(req, res, ctx) {
     return;
   }
   if (url === "/resolve") {
-    const out = runResolve(slotRow, {
-      resource,
-      from: String(json.from || SQL_EMPTY),
-      grant_id: String(json.grant_id || ""),
-      catalog_id: ctx.catalog_id,
-    });
+    const out = await waited(() =>
+      runResolve(slotRow, {
+        resource,
+        from: String(json.from || SQL_EMPTY),
+        grant_id: String(json.grant_id || ""),
+        catalog_id: ctx.catalog_id,
+      }),
+    );
     sendJson(res, out.ok ? 200 : 400, out);
     return;
   }
   sendJson(res, 404, { ok: false, reason: "not_found" });
 }
 
-export async function startSqlApplier({ catalog, ttlMs = SQL_TICKET_TTL_MS, env = process.env } = {}) {
+export async function startSqlApplier({ catalog, ttlMs = SQL_TICKET_TTL_MS, env = process.env, broker = null } = {}) {
   if (!loadSqlNative()) return Promise.reject(new Error("no_sqlite"));
   /* One bad sql row throws here. Do not skip it into unknown_slot at apply. */
   const slots = sqlSlotsFromCatalog(catalog, env);
@@ -1443,7 +1557,7 @@ export async function startSqlApplier({ catalog, ttlMs = SQL_TICKET_TTL_MS, env 
   writeRegistryFile(slots, registryPath);
   const catalog_id = catalogIdOf(registryPath);
   const tickets = new SqlTickets({ ttlMs });
-  const ctx = { slots, registryPath, catalog_id, tickets, ttlMs };
+  const ctx = { slots, registryPath, catalog_id, tickets, ttlMs, broker };
   const path = ticketSockPath(dir);
   if (process.platform !== "win32") {
     try {

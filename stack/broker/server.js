@@ -41,6 +41,7 @@
 // (LEDGER_* in this process's env). It serves once those checks pass.
 
 import net from "node:net";
+import { randomBytes } from "node:crypto";
 import { chmodSync, chownSync, existsSync, unlinkSync } from "node:fs";
 import { isMainThread } from "node:worker_threads";
 
@@ -59,7 +60,9 @@ import {
   attachTerminal,
   authorityAt,
   checkFileGrant,
+  checkMailGrant,
   checkPersonLease,
+  checkSqlGrant,
   checkTerminal,
   checkTicket,
   detachTerminal,
@@ -440,9 +443,9 @@ export async function startBroker({
       return { ok: true, result };
     },
     retireLeaseCone: ({ lease_id }) => ({ ok: true, result: writers.retireLeaseCone(sink, str(lease_id)) }),
-    retireTurnCone: ({ lease_id, keep }) => ({
+    retireTurnCone: ({ lease_id, keep, over }) => ({
       ok: true,
-      result: writers.retireTurnCone(sink, str(lease_id), Array.isArray(keep) ? keep.map(str).filter(Boolean) : []),
+      result: writers.retireTurnCone(sink, str(lease_id), Array.isArray(keep) ? keep.map(str).filter(Boolean) : [], { over: over === true }),
     }),
     // The start gate's probe receipts; the policies are this process's own.
     commitPolicyProbe: ({ args = {} }) => ({
@@ -508,26 +511,38 @@ export async function startBroker({
   };
 
   // One request at a time: the tip read here is the one the check just used.
+  // Each answer is recorded before it is given: a yes the ledger did not
+  // take is a no, so no effect runs on a decision that is not on record.
   const checked = (kind, msg, out) => {
-    sink.emit({
+    const row = {
       event: "axis.ticket.checked",
       time: Date.now() / 1000,
+      check_id: `chk_${randomBytes(12).toString("hex")}`,
       kind,
+      stage: msg.stage === "effect" || kind === "file" || kind === "sql" || kind === "mail" ? "effect" : "issue",
       purpose: str(msg.purpose),
       command_id: str(msg.command_id),
       grant_id: str(msg.grant_id),
       ...(str(msg.approval_id) ? { approval_id: str(msg.approval_id) } : {}),
       ...(kind === "person" ? { lease_id: str(msg.lease_id), server: str(msg.server), uid: out.uid ?? null } : {}),
+      ...(out.lease_id !== undefined ? { lease_id: out.lease_id, writer_lease_id: out.writer_lease_id ?? null } : {}),
+      ...(out.turn_over?.length ? { turn_over: out.turn_over } : {}),
       ok: out.ok,
       reason: out.reason ?? null,
       // The leases a yes was given on: a fetch or a pull request has no grant to find them by.
       ...(out.ok && out.leases ? { leases: out.leases } : {}),
       ...authorityAt(sink),
-    });
+    };
+    if (!recorded(() => sink.emit(row))) {
+      log(`${kind} ${row.command_id ?? row.grant_id ?? "?"}: the decision was not recorded, so it is a refusal`);
+      return { ok: false, error: "decision_not_recorded" };
+    }
     if (!out.ok) {
       const what = str(msg.command_id) ?? str(msg.approval_id) ?? str(msg.grant_id) ?? str(msg.lease_id) ?? "?";
       log(`${kind} ${str(msg.purpose) ?? str(msg.server) ?? ""} ${what} refused: ${out.reason}`);
+      return { ok: false, error: out.reason, check_id: row.check_id };
     }
+    return { ok: true, check_id: row.check_id, checked_at: row.time };
   };
 
   const proxy = {
@@ -535,19 +550,25 @@ export async function startBroker({
     "ticket.check": (msg) => {
       writers.sweepAuthority(sink, env);
       const out = checkTicket(sink, msg);
-      checked("ticket", msg, out);
-      return out.ok ? { ok: true, scope: out.scope } : { ok: false, error: out.reason };
+      const answer = checked("ticket", msg, out);
+      return answer.ok ? { ...answer, scope: out.scope } : answer;
     },
     "file.check": (msg) => {
       writers.sweepAuthority(sink, env);
-      const out = checkFileGrant(sink, msg);
-      checked("file", msg, out);
-      return out.ok ? { ok: true } : { ok: false, error: out.reason };
+      return checked("file", msg, checkFileGrant(sink, msg));
+    },
+    "sql.check": (msg) => {
+      writers.sweepAuthority(sink, env);
+      return checked("sql", msg, checkSqlGrant(sink, msg));
+    },
+    "mail.check": (msg) => {
+      writers.sweepAuthority(sink, env);
+      return checked("mail", msg, checkMailGrant(sink, msg));
     },
     "person.check": (msg) => {
       const out = checkPersonLease(sink, msg);
-      checked("person", msg, out);
-      return out.ok ? { ok: true, uid: out.uid } : { ok: false, error: out.reason };
+      const answer = checked("person", msg, out);
+      return answer.ok ? { ...answer, uid: out.uid } : answer;
     },
   };
 

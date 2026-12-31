@@ -821,6 +821,27 @@ setting and `--unset KEY` to drop one; the old file stays as
 installed, and `--fresh` one with an install. `./install.sh --check` lists the
 services and the commit `/opt/gas` was built from.
 
+**SQL and mail appliers, when you run them.** The installer does not install
+`scripts/sql_applier_server.mjs` or `scripts/mail_applier_server.mjs`. They
+ask the broker right before each statement and each mail, so upgrade in this
+order:
+
+1. Upgrade and restart the broker. One from before this check refuses the
+   question (`op_not_allowed`): no SQL update runs, and a confirmed mail waits.
+2. Set `GAS_BROKER_PROXY_SOCKET` and `GAS_BROKER_UID` for each applier.
+3. Restart the appliers.
+
+With `GAS_PROFILE=production` an applier without them does not start
+(`GAS_BROKER_PROXY_SOCKET unset`). With any other profile it starts without
+the check and says so in its log. An applier's catalog must give each slot the
+destination the broker's gives it, or the broker answers `dest_mismatch`:
+restart the appliers after a catalog edit too.
+
+On a desk with the installed service accounts, that socket is the credential
+proxy's alone, and the broker refuses to start with a second account in its
+group. An SQL or mail applier under an account of its own cannot be used there
+until it has a socket of its own.
+
 The operator running the upgrade need not be the desk user. Without
 `--microvm` or `--defenseclaw`, the installer takes the microVM artifacts and
 DefenseClaw from the desk user's `~/halo-toolchain`, then the operator's, and

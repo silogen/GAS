@@ -29,7 +29,9 @@
 // A turn's end is a revoke too, and the one kind that leaves something allowed:
 // the next turn may release what the ended turn had staged, while the lease it
 // was minted under is live (stagingAuthority). Such a release is reported in
-// `turn_releases`, not as a violation; see turnRelease for what it takes.
+// `turn_releases`, not as a violation; see turnRelease for what it takes. Once
+// the turn is over, a mail it had confirmed may still be sent; that check is
+// reported in `turn_mails` (turnMail).
 //
 // The cone is R and every lease minted under it (mint and hop records):
 // turns, sub-agents and their turns alike.
@@ -378,21 +380,36 @@ function prove(db, { lease_id, witnessKeyPem = null, witnessLatest = null, lates
   // lease_commands has it, which no checkpoint covers: it can take the
   // allowance away, and its absence is the desk's word.
   const parentOf = new Map(rows.filter((row) => row.type === "mint" || row.type === "hop").map((row) => [row.lease_id, row.parent_lease_id]));
+  // The turn's end while it goes on (turn-end) or once it is over (turn-over).
   const turnEnd = `turn-end:${lease_id}`;
+  const turnOver = `turn-over:${lease_id}`;
+  const endedBy = JSON.parse(revoke.payload).command_id;
   const stoppedAt = has(db, "lease_commands")
-    ? db.prepare("SELECT MIN(created_at) AS t FROM lease_commands WHERE lease_id = ? AND op = 'revoke' AND ok = 1 AND command_id <> ?").get(lease_id, turnEnd).t
+    ? db.prepare("SELECT MIN(created_at) AS t FROM lease_commands WHERE lease_id = ? AND op = 'revoke' AND ok = 1 AND command_id NOT IN (?, ?)").get(lease_id, turnEnd, turnOver).t
     : null;
+  const above = new Set();
+  for (let id = parentOf.get(lease_id); id && !above.has(id); id = parentOf.get(id)) above.add(id);
+  // Nothing else stopped R before `time`, and nothing R was minted under by `at`.
+  const onlyTheTurn = (time, at) =>
+    (stoppedAt === null || stoppedAt > time) && !rows.some((row) => row.type === "revoke" && row.seq <= at && above.has(row.lease_id));
   const turnRelease = (data, at) => {
-    if (JSON.parse(revoke.payload).command_id !== turnEnd) return false;
+    if (endedBy !== turnEnd && endedBy !== turnOver) return false;
     if (!(data.sources ?? []).includes(lease_id)) return false;
     if ([data.lease_id, data.asking].some((id) => id && cone.has(id))) return false;
     if ([...data.sources, ...(data.writers ?? [])].some((id) => id !== lease_id && cone.has(id))) return false;
-    if (stoppedAt !== null && !(stoppedAt > data.time)) return false;
-    const above = new Set();
-    for (let id = parentOf.get(lease_id); id && !above.has(id); id = parentOf.get(id)) above.add(id);
-    return !rows.some((row) => row.type === "revoke" && row.seq <= at && above.has(row.lease_id));
+    return onlyTheTurn(data.time, at);
   };
+  // A confirmed mail sent after its turn was over (broker/checks.js
+  // checkMailGrant): the broker's yes names R in `turn_over`, and R alone of
+  // the cone. A lease under R never qualifies.
+  const turnMail = (data, at, leases) =>
+    endedBy === turnOver &&
+    data.kind === "mail" &&
+    (data.turn_over ?? []).includes(lease_id) &&
+    leases.every((id) => !id || id === lease_id || !cone.has(id)) &&
+    onlyTheTurn(data.time, at);
   const turnReleases = [];
+  const turnMails = [];
 
   // Every check, in the order written. `n` is the event's place in the log,
   // which is what a checkpoint's size counts. The name is read from data,
@@ -466,6 +483,8 @@ function prove(db, { lease_id, witnessKeyPem = null, witnessLatest = null, lates
       }
     } else if (at >= r && ev.name === "axis.staging.fence" && turnRelease(data, at)) {
       turnReleases.push({ event_id: ev.id, authority_seq: at, staging_id: data.staging_id, generation: data.generation, digest: data.digest });
+    } else if (at >= r && ticket && turnMail(data, at, leases)) {
+      turnMails.push({ event_id: ev.id, authority_seq: at, grant_id: data.grant_id ?? null, check_id: data.check_id ?? null });
     } else if (at >= r) {
       violations.push({ kind: "admitted_after_revoke", event: ev.name, event_id: ev.id, command_id: command, authority_seq: at });
     }
@@ -505,6 +524,6 @@ function prove(db, { lease_id, witnessKeyPem = null, witnessLatest = null, lates
     `${count.unordered} check(s) in the cone carry no authority position, and no checkpoint from before the revoke has them`,
   );
   show("checks_witnessed", count.unwitnessed === 0, `${count.unwitnessed} check(s) in the cone are after the last witnessed checkpoint these rows match`);
-  out.effects = { ...count, in_flight: inFlight, not_landed: notLanded, turn_releases: turnReleases, violations };
+  out.effects = { ...count, in_flight: inFlight, not_landed: notLanded, turn_releases: turnReleases, turn_mails: turnMails, violations };
   return judge(violations);
 }

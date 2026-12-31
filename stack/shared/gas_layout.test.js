@@ -409,6 +409,10 @@ test("each broker socket is open to its one client; a group two services share i
     brokerProblems(() => {}, { group: widen("gas-broker-helper:x:962:gas-broker,gas-sandbox", "gas") }),
     /group gas-broker-helper holds gas-sandbox, gas; it is for one client/,
   );
+  some(
+    brokerProblems(() => {}, { group: widen("gas-broker-proxy:x:963:gas-broker,gas-cred", "gas-sql") }),
+    /group gas-broker-proxy holds gas-cred, gas-sql; it is for one client/,
+  );
   some(brokerProblems(() => {}, { env: { ...BROKER_ENV, BROKER_PROXY_GID: "" } }), /BROKER_PROXY_GID unset/);
   some(brokerProblems(() => {}, { env: { ...BROKER_ENV, BROKER_APPROVER_GID: "" } }), /BROKER_APPROVER_GID unset/);
   some(

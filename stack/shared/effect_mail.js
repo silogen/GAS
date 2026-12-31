@@ -9,8 +9,6 @@
 // cred://smtp is the catalog audience name, not a standing secret in the
 // git proxy. The broker mints mail.send grants and does not learn SMTP.
 
-import { createHash } from "node:crypto";
-
 import {
   APPLY_STATUS,
   EFFECT_TYPE,
@@ -26,12 +24,9 @@ import {
   mailApplierApply,
   mailApplierSock,
   mailBodyForbidden,
+  mailEffectId,
   revokeMailTicket,
 } from "./mail_applier.js";
-
-function sha256(text) {
-  return `sha256:${createHash("sha256").update(String(text)).digest("hex")}`;
-}
 
 function hasSmtp(args) {
   if (!args || typeof args !== "object") return false;
@@ -66,7 +61,7 @@ export function freezeMail(args = {}) {
   if (/[\r\n]/.test(subject) || mailBodyForbidden(body)) return { ok: false, reason: "usage", manifest: [] };
   const canonical = JSON.stringify({ slot: dest.slot, subject, body });
   if (destLooksLikeSecret(canonical)) return { ok: false, reason: "secret_in_mail", manifest: [] };
-  const hash = sha256(canonical);
+  const hash = mailEffectId({ slot: dest.slot, subject, body });
   return { ok: true, reason: null, manifest: [{ path: "message", hash }], hash, canonical, subject, body, dest };
 }
 

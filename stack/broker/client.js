@@ -273,8 +273,8 @@ export class BrokerRemote {
     return Array.isArray(r?.result) ? r.result : [];
   }
 
-  retireTurnCone(lease_id, keep = []) {
-    const r = this.#write("retireTurnCone", { lease_id, keep });
+  retireTurnCone(lease_id, keep = [], { over = false } = {}) {
+    const r = this.#write("retireTurnCone", { lease_id, keep, over });
     return {
       revoked: Array.isArray(r?.result?.revoked) ? r.result.revoked : [],
       kept: Array.isArray(r?.result?.kept) ? r.result.kept : [],
@@ -479,7 +479,11 @@ export function brokerChecker({ socketPath, uid = null, timeoutMs = DEFAULT_TIME
       if (!v.ok) return { ok: false, error: `broker_${v.reason}` };
     }
     const reply = await requestOnce(socketPath, msg, { timeoutMs });
-    return reply?.ok === true ? reply : { ok: false, error: reply?.error || "broker_refused" };
+    if (reply?.ok === true) return reply;
+    const refused = { ok: false, error: reply?.error || "broker_refused" };
+    // A refusal the broker recorded names its row; one it never gave does not.
+    if (typeof reply?.check_id === "string") refused.check_id = reply.check_id;
+    return refused;
   };
 }
 

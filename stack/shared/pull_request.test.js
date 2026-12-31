@@ -207,6 +207,7 @@ async function withProxy({ broker = undefined, minterAnswer = null, branchAt = S
           return ok
             ? {
                 ok: true,
+                check_id: "chk_pr",
                 scope: { purpose: "pull_request", approval_id: "a1", repo: PR.repo, repository_id: 1, base: PR.base, head: PR.head, head_sha: msg.head_sha, digest: msg.digest },
               }
             : { ok: false, error: "not_what_was_approved" };
@@ -229,17 +230,20 @@ async function withProxy({ broker = undefined, minterAnswer = null, branchAt = S
       return { ok: true, reason: null, value, repo };
     },
   };
-  const proxy = await startCredentialProxy({ secret: "unused", minter, broker: brokerFn });
+  const logged = [];
+  const proxy = await startCredentialProxy({ secret: "unused", minter, broker: brokerFn, log: (line) => logged.push(line) });
   try {
-    await fn({ open: (ask) => openPullRequestHttp(proxy.ticketSock, ask), asked, called });
+    await fn({ open: (ask) => openPullRequestHttp(proxy.ticketSock, ask), asked, called, logged });
   } finally {
     await proxy.close();
   }
 }
 
 test("/pull-request opens exactly the approved pull request, once the broker says so", { skip: process.platform === "win32" }, async () => {
-  await withProxy({}, async ({ open, asked, called }) => {
+  await withProxy({}, async ({ open, asked, called, logged }) => {
     assert.deepEqual(await open({ approval_id: "a1", ...PR }), { ok: true, number: 7, html_url: "https://github.com/octocat/hello/pull/7" });
+    const line = "credential proxy: check_id=chk_pr pull_request a1 POST octocat/hello";
+    assert.deepEqual(logged, [`${line} sending`, `${line} -> 201`]);
     assert.deepEqual(asked, [
       { op: "ticket.check", purpose: "pull_request", approval_id: "a1", repo: PR.repo, base: PR.base, head: PR.head, head_sha: SHA, digest: pullRequestDigest(PR) },
     ]);

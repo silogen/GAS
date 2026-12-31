@@ -12,8 +12,6 @@
 // catalog statement identity (caller SQL is refused). resource and body are
 // the bound parameters. Hashing statement text only would leave params free.
 
-import { createHash } from "node:crypto";
-
 import {
   APPLY_STATUS,
   EFFECT_TYPE,
@@ -30,14 +28,11 @@ import {
   sqlApplierApply,
   sqlApplierPrecondition,
   sqlApplierSock,
+  sqlEffectId,
   SQL_EMPTY as APPLIER_EMPTY,
 } from "./sql_applier.js";
 
 export const SQL_EMPTY = APPLIER_EMPTY;
-
-function sha256(text) {
-  return `sha256:${createHash("sha256").update(String(text)).digest("hex")}`;
-}
 
 function hasSqlText(args) {
   if (!args || typeof args !== "object") return false;
@@ -104,7 +99,7 @@ export function freezeSql(args = {}) {
   const body = String(args.body);
   const payload = JSON.stringify({ slot: dest.slot, resource: dest.resource, body });
   if (destLooksLikeSecret(payload)) return { ok: false, reason: "secret_in_sql", manifest: [] };
-  const hash = sha256(payload);
+  const hash = sqlEffectId({ slot: dest.slot, resource: dest.resource, body });
   return { ok: true, reason: null, manifest: [{ path: "params", hash }], hash, body, dest };
 }
 
