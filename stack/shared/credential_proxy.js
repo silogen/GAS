@@ -479,7 +479,7 @@ async function handleTicket(req, res, vault, broker = null) {
       campaign_id: typeof json.campaign_id === "string" ? json.campaign_id : null,
     });
     if (!checked.ok || checked.scope?.purpose !== json.purpose) {
-      sendJson(res, 403, { ok: false, reason: checked.error || "broker_refused" });
+      sendJson(res, 403, { ok: false, reason: checked.error || "broker_refused", ...(checked.withdrawal ? { withdrawal: checked.withdrawal } : {}) });
       return;
     }
     scope = checked.scope;

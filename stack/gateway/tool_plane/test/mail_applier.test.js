@@ -1488,10 +1488,10 @@ test("with a broker, only a refusal that will not change cancels a confirmed hol
       answer = { ok: true, check_id: "chk_yes" };
       assert.equal((await applier.drain())[0].status, MAIL_STATES.receipted, `${reason} passed`);
     }
-    const final = ["lease_not_active", "parent_not_active", "lease_expired", "parent_expired"];
+    const final = ["lease_not_active", "parent_not_active", "lease_expired", "parent_expired", "row_withdrawn"];
     const sent = smtp.messages.length;
     for (const [i, reason] of [...final, ...final.map((r) => `writer_${r}`), "not_a_mail_grant", "grant_mismatch"].entries()) {
-      await due(`${i}e`.repeat(32));
+      await due(`${i.toString(16)}e`.repeat(32));
       answer = no(reason);
       assert.deepEqual((await applier.drain()).map((out) => [out.reason, out.status]), [[reason, MAIL_STATES.canceled]]);
     }

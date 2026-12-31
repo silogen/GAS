@@ -979,12 +979,13 @@ function eligibleConfirmed(ctx, grant_id) {
 }
 
 // The refusals that do not change: a lease that was stopped or expired, or
-// one whose work it received (dependency_not_active), a
+// one whose work it received (dependency_not_active), or whose catalog row
+// was withdrawn (row_withdrawn: a restore does not bring the lease back), a
 // grant read and found to be for something else, or a hold whose sender or
 // recipient is not the lease's (both are fixed when made). After any other, such as a
 // grant the broker could not read this time, the hold waits and is asked about
 // again.
-const LEASE_STOPPED = ["lease_not_active", "parent_not_active", "lease_expired", "parent_expired", "dependency_not_active"];
+const LEASE_STOPPED = ["lease_not_active", "parent_not_active", "lease_expired", "parent_expired", "dependency_not_active", "row_withdrawn"];
 const BROKER_FINAL = new Set([...LEASE_STOPPED, ...LEASE_STOPPED.map((r) => `writer_${r}`), "not_a_mail_grant", "grant_mismatch", "dest_mismatch"]);
 
 /**

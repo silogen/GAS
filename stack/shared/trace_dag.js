@@ -80,7 +80,7 @@ const CROSS = new Set(["next_turn", "cited", "continued", "stopped"]);
 // Edges drawn dashed: placed by turn or session only, or not "inside".
 const DASHED = new Set(["in_turn", "in_session", "cited", "continued", "stopped"]);
 // A call a revoke refused.
-const STOPPED_BY = new Set(["lease_revoked", "authority_changed"]);
+const STOPPED_BY = new Set(["lease_revoked", "authority_changed", "row_withdrawn"]);
 
 const clip = (s, n) => {
   const t = String(s ?? "").replace(/\s+/g, " ").trim();
@@ -112,7 +112,8 @@ function loadLeases(db) {
   if (has("authority_log")) {
     const log = db.prepare("SELECT seq, type, lease_id, parent_lease_id, epoch, state, payload, time FROM authority_log ORDER BY seq").all();
     for (const r of log) {
-      if (!r.lease_id) continue;
+      // A row withdrawal is filed under row:<label>, which no lease id can be.
+      if (!r.lease_id || r.lease_id.startsWith("row:")) continue;
       const l = lease(r.lease_id);
       l.parent ??= r.parent_lease_id ?? null;
       if (r.epoch != null) l.epochs.push(Number(r.epoch));

@@ -100,14 +100,15 @@ is refused as `dependency_limit`.
 
 A command already running when its lease ends is killed only when the lease,
 or one above it, was stopped (an approver's stop, `scripts/revoke_lease.mjs`,
-with the broker or without) or expired: while a `run` or native Bash command
+with the broker or without), expired, or had its catalog row withdrawn
+(`gas-approve withdraw-row`): while a `run` or native Bash command
 runs, the gateway asks the ledger each second (`shared/in_flight.js`, the
 broker's `lease.stopped` when `GAS_BROKER_SOCKET` is set) and kills it within
 about a second. In the session sandbox the runner kills the command's
 processes, and the call is reported killed (`timed_out`) once they are dead;
 a helper that does not confirm in 15 s leaves a `timeout` whose command may
 still run. A lease that ends as work ends (with its turn, replaced,
-withdrawn, its authority changed, a subagent that answered) kills nothing:
+no longer granted, its authority changed, a subagent that answered) kills nothing:
 the command finishes within its timeout (at most 120 s for `run` and native
 Bash), and its lease's next effect is refused, since the broker is asked
 before each one. A killed command's half-written files stay in its lease's
@@ -641,6 +642,46 @@ While held, each release requires an approver's digest decision under that
 hold. Neither `gas-ask` (`session_held`) nor the developer's session door
 (`approver_hold`) can approve it. `gas-approve unhold <session> <reason>`
 lifts the hold; it publishes nothing and does not decide pending requests.
+
+### Withdrawing a catalog row
+
+`gas-approve withdraw-row <label> --reason <reason>` withdraws one catalog
+row for every session at once, without a new catalog and without naming
+sessions. The approver service, on its admin socket only (never the
+requester's), sends it with the approver the kernel named to the broker's
+approver socket; the broker writes one record to the authority log, and
+`axis.row.withdrawn` with it (`broker/row_withdrawal.js`). From then on every
+lease minted under the row before it, and every lease under one, is refused
+at its next call, receipt redeem, publish grant (as publisher or as writer),
+push or fetch ticket and staging release, with `row_withdrawn` naming the
+withdrawal; each check reads the record in its own write, beside the
+ACTIVE check. No lease is minted under the row and no approval of it is
+recorded until `gas-approve restore-row <label> [<withdrawal_id>] --reason <reason>`,
+or until the broker starts on a signed catalog whose manifest version is
+higher and that changes or removes the row; a catalog that carries the row
+unchanged, as it was signed or as it was in force at the withdrawal, leaves it
+withdrawn. Neither brings back a lease the withdrawal refused.
+An outside tool an approver added for a session under the row
+(`GAS_ROW_DESTINATIONS`) stops with it: the call is refused and nobody is
+asked, and after a restore the approver is asked again.
+`gas-approve rows` lists the withdrawals in force, and fails when the
+authority log cannot be read.
+
+A `run` or native Bash command already running under the row is killed within
+about a second, as at a stop.
+What runs beside the calls stops too, though the lease stays `ACTIVE`: an open
+service closes and a running sub-agent is stopped at their next check, Claude
+Code's own file edits (`GAS_NATIVE_FILE_TOOLS=staged`) are no longer kept, and
+a confirmed mail not sent yet is canceled, also when its turn is over. A later
+turn that asks for the row is told of the withdrawal at each call.
+
+A withdrawal is per ledger and immediate; follow it with a signed catalog
+that narrows or removes the row, so a fresh ledger, another desk or a
+reinstall does not grant it again. A withdrawal is a stop, not a normal end:
+a version a withdrawn lease staged is not released, also when its turn
+ended before the withdrawal, and a lease that received work from one,
+directly or through other leases, is refused too (`dependency_not_active`),
+also after a restore.
 
 ## Decisions
 

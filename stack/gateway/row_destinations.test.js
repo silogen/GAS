@@ -617,6 +617,52 @@ test("brokered: an outside tool counts only once the approver recorded it with t
   }, { approver, brokerTest: t, brokerApprover: true });
 });
 
+test("brokered: withdrawing the row an approver added ends the tool for the session, and a restore does not bring the yes back", async (t) => {
+  let broker = null;
+  let early = null;
+  const approver = fakeApprover(async (a) => {
+    if (early) await early(a);
+    else await recordWith(broker, a);
+    return "approved";
+  });
+  await world(async (w) => {
+    broker = w.broker;
+    const { gw, call, calls, bank } = w;
+    const update = async (password) => (await call("bank__update_password", { password })).error;
+    const row = (op, extra = {}) => broker.approver({ op, label: "Admin", reason: "the credential leaked", approver: "bob", approver_source: "kernel", approver_uid: 1002, ...extra });
+    await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+    assert.equal(await update("a"), false);
+    assert.equal(await update("b"), false);
+    assert.equal(approver.asked.length, 1);
+
+    assert.equal((await row("row.withdraw")).ok, true);
+    assert.equal(await update("c"), true, "in the same turn");
+    await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
+    assert.equal(await update("d"), true, "and in a later one");
+    assert.equal(approver.asked.length, 1, "nobody is asked to add a withdrawn row");
+    assert.equal(calls().at(-1).decision, "refused");
+    assert.equal((await call("bank__send_money", { recipient: "DE55GYM", amount: 1 })).error, false, "the turn's own row carries on");
+
+    assert.equal((await row("row.restore")).ok, true);
+    await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+    assert.equal(await update("e"), false);
+    assert.equal(approver.asked.length, 2, "asked again: the yes from before the withdrawal does not count");
+
+    // Withdrawn while the approver decides on a new session tool: the broker does not record the yes.
+    early = async (a) => {
+      assert.equal((await row("row.withdraw")).ok, true);
+      const out = await broker.approver({
+        op: "approval.record", kind: "outside_tool", approval_id: a.approval_id, session: a.session, turn: a.turn, held_lease_id: a.call.lease_id,
+        category: a.call.row, tool: a.call.tool_id, row_digest: a.call.row_digest, taint_ref: a.call.taint_ref, approver: "bob",
+      });
+      assert.deepEqual([out.ok, out.error], [false, "row_withdrawn"]);
+    };
+    assert.equal((await call("bank__close_account")).error, true);
+    assert.equal(approver.asked.length, 3);
+    assert.deepEqual(bank.sent.map((s) => s.args.password ?? s.name), ["a", "b", "send_money", "e"]);
+  }, { approver, brokerTest: t, brokerApprover: true });
+});
+
 test("off: outside calls are decided as before, by the turn's grant only", async () => {
   await world(
     async ({ gw, call, calls, bank }) => {

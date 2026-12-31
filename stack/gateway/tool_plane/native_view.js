@@ -57,7 +57,7 @@ const viewMissing = (e) => {
  *   sandbox's baked one is never used); onRecord gets each llm.native_commit record,
  *   with the lease written.
  */
-export function createNativeView({ session, executor, prepare, leaseState, endedHere, policyFor = null, onRecord = () => {}, log = () => {} }) {
+export function createNativeView({ session, executor, prepare, leaseState, endedHere, withdrawn = () => false, policyFor = null, onRecord = () => {}, log = () => {} }) {
   let lease = null;
   let filling = null;
 
@@ -116,6 +116,7 @@ export function createNativeView({ session, executor, prepare, leaseState, ended
       if (session.stopText) return { refuse: session.stopText };
       if (lease && session.isSyncPoint(body)) {
         if (executor.viewLeaseId !== lease) drop("lease_gone");
+        else if (withdrawn(lease)) drop("row_withdrawn");
         else if (!endedHere(lease) && leaseState(lease) !== LEASE_STATE.ACTIVE) drop("lease_revoked");
         else {
           const startedAt = Date.now();
@@ -141,7 +142,7 @@ export function createNativeView({ session, executor, prepare, leaseState, ended
       while (filling) await filling.catch(() => {});
       if (!turnLease) return false;
       if (turnLease === lease && executor.viewLeaseId === lease) return true;
-      if (leaseState(turnLease) !== LEASE_STATE.ACTIVE) return false;
+      if (leaseState(turnLease) !== LEASE_STATE.ACTIVE || withdrawn(turnLease)) return false;
       filling = (async () => {
         if (lease && session.pending().length) drop(executor.viewLeaseId === lease ? "turn_ended" : "lease_gone");
         await prepare(turnLease);
