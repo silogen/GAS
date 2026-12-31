@@ -70,6 +70,9 @@ function withWriter(fn) {
   const edit = (change) => {
     const raw = JSON.parse(readFileSync(catalog, "utf8"));
     raw.rows = change(raw.rows);
+    // The session block names only rows the catalog has.
+    const kept = new Set(raw.rows.map((r) => r.label));
+    for (const k of ["ceiling", "default"]) if (raw.session) raw.session[k] = raw.session[k].filter((l) => kept.has(l));
     writeFileSync(catalog, JSON.stringify(raw, null, 2));
   };
   // A writer that starts again loads the file as it is then.

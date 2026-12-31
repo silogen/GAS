@@ -544,6 +544,38 @@ call it would have made is blocked with that `block_reason`. The resume offer
 `acting_uid` is `null` when the session's uid is unknown (no door, and a
 platform without `getuid`), which no owner the kernel named admits.
 
+### 3.3.4 `axis.ceiling.outside`
+
+The catalog rows a work may reach are recorded on its work-root when it
+starts (the root lease's `ceiling`, in the authority log with the mint;
+`shared/session_ceiling.js`). They are the catalog `session` block's
+`default`, or what whoever started the work named (`--ceiling`, the session
+door's `ceiling`, `GAS_WORK_CEILING`) as the block's `developer` lets them:
+`none` (the default only), `narrow` (rows of the default) or `choose` (rows
+of the `ceiling`). `GAS_SESSION_CEILING` in the writer's own env narrows the
+block's ceiling for every work, the ones already started included. A start
+that asks for more is refused (`ceiling_outside`, `ceiling_not_chosen`) and
+mints nothing; a resume that names other rows than its work started with is
+refused (`ceiling_mismatch`); a `GAS_SESSION_CEILING` outside the catalog's
+ceiling refuses the broker's start.
+
+A turn whose row is outside those rows is minted ReadOnly with no egress, no
+AXIS capability and no row, and is not held: no approval grants a row the
+work cannot reach. The writer records this event with that lease. A sibling
+whose row is outside them is not minted (`reason` `ceiling_outside` in
+`axis.catalog.admit`).
+
+```json
+{
+  "event": "axis.ceiling.outside",
+  "identity": { "session": "cc-…", "user": "alice", "…": "…" },
+  "lease_id": "<the-turn-lease>",
+  "campaign_id": "<its-root>",
+  "label": "Publish",
+  "rows": ["Investigation", "Research"]
+}
+```
+
 ### 3.4 `axis.sandbox_release` (session sandbox, `SANDBOX_SOCKET`)
 
 Before export the gateway requires a matching `release_lease` acknowledgment.
@@ -631,6 +663,12 @@ The retire keeps a lease of the turn that froze an export, as the turn's end
 does (§3.16): `narrowed.kept` names those, and is absent when nothing was
 kept. A narrowed turn is held: it acts ReadOnly and is submitted to the approver,
 whose `axis.approval.pending` row carries the same taint summary.
+Within the cap, a tainted session still does not widen on its own: a later
+turn that asks for a wider envelope, or egress, than the session held as the
+taint began (its turn lease and siblings then; nothing, for a session that
+starts tainted) is held the same way, and such a sibling is not minted
+(`axis.catalog.admit` `reason` `tainted_widen`). A clear lifts this with the
+taint; the next taint takes what the session holds then.
 
 An approver who approves a held turn with `clear_taint` (`gas-approve approve
 <id> --clear-taint <reason>`) lifts the taint until the next result that

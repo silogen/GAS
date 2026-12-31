@@ -200,6 +200,7 @@ import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { AUTHORITY_MISMATCH_REASON, catalogSessionView, claimedRow } from "../shared/run_authority.js";
 import { leastPrivileged } from "../shared/route.js";
 import { approverRuleFor, catalogRoleHelp, catalogScopesTools, rowApprover, rowEnvelopeFor, stagingCatalogRefusal } from "../shared/catalog.js";
+import { parseCeiling } from "../shared/session_ceiling.js";
 import { destinationCheck, destinationKey, embeddedDestinationsOn, ownRecordValues } from "../shared/destinations.js";
 import { capMintForPlan, capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
 import { workTaint } from "../shared/work_taint.js";
@@ -468,6 +469,9 @@ export function createUnifiedGateway({
   // Every turn, session admit, and run in this process uses this one copy.
   const gatewayCatalog = loadPinnedCatalog(env, { log });
   const catalogPath = catalogPathFromEnv(env);
+  // The rows a job's launcher asks its work to have when the session door's
+  // start names none (shared/session_ceiling.js); the writer decides.
+  const workCeiling = parseCeiling(env.GAS_WORK_CEILING);
   // Without a broker this process is the ledger's writer: it grants under the
   // catalog it verified, narrowed by any later edit of the file, and checks
   // the leases it finds against it first (shared/authority_epoch.js).
@@ -640,7 +644,9 @@ export function createUnifiedGateway({
   // The last approved turn's grant (carryTo): its approval, turn, envelope,
   // category, egress, the lease it minted, and when.
   let grant = null;
-  const carryMs = Math.max(0, Number(env.GAS_APPROVAL_CARRY_S ?? 900) || 0) * 1000;
+  // The catalog's session block caps it; GAS_APPROVAL_CARRY_S can only lower that.
+  const carryS = Math.max(0, Number(env.GAS_APPROVAL_CARRY_S ?? 900) || 0);
+  const carryMs = Math.min(carryS, gatewayCatalog?.session?.approval_carry_s ?? carryS) * 1000;
   // GAS_TURN_LEASE: `authority` (the default) keeps the turn's lease while
   // the next turn asks for the same authority (keepTo); `turn` mints one per
   // turn, as before.
@@ -957,7 +963,7 @@ export function createUnifiedGateway({
   // only: newWork is AXIS_NEW_WORK, which the configuration cannot carry, and
   // resume presents that lease as AXIS_LEASE_ID would. A resume that does not
   // bind leaves the lineage as it was, so the session can still ask for new work.
-  function startLineage({ newWork = false, resume = null } = {}) {
+  function startLineage({ newWork = false, resume = null, ceiling = null } = {}) {
     const before = { lease_id: identity.lineage.lease_id, campaign_id: identity.lineage.campaign_id };
     if (resume && before.lease_id && before.lease_id !== resume) {
       // The configuration names other work (AXIS_LEASE_ID).
@@ -965,7 +971,12 @@ export function createUnifiedGateway({
       return lineageStart;
     }
     if (resume) identity.lineage.lease_id = resume;
-    const s = commitLineageStart(sink, { identity, env: newWork ? { ...env, AXIS_NEW_WORK: "1" } : env });
+    const s = commitLineageStart(sink, {
+      identity,
+      env: newWork ? { ...env, AXIS_NEW_WORK: "1" } : env,
+      ceiling: ceiling ?? workCeiling,
+      catalog: gatewayCatalog,
+    });
     if (resume && !identity.lineageBound) Object.assign(identity.lineage, before);
     lineageStart = s;
     if (s?.ok && typeof identity.rememberWallet === "function") {
@@ -1464,7 +1475,8 @@ export function createUnifiedGateway({
       turnAuthority = key ? { leaseId: r.lease.lease_id, turn, key, envelope: r.envelope, category: r.category ?? null } : null;
       log(
         `turn ${turn}: minted child ${r.lease.lease_id} ` +
-          `envelope=${r.envelope} category=${r.category || "?"}`,
+          `envelope=${r.envelope} category=${r.category || "?"}` +
+          (r.outside_ceiling ? ` (${r.outside_ceiling} is outside the rows this work started with: ReadOnly)` : ""),
       );
       if (r.held) requestTurnApproval(turn, r.lease.lease_id);
     } else if (r.held) {
@@ -1666,6 +1678,7 @@ export function createUnifiedGateway({
       live: cls.source === "laya" || Boolean(cls.source && cls.source !== "keyword" && cls.source !== "replay" && cls.source !== "fail_closed"),
       task_digest: cls.task_digest,
       task_source: cls.task_source || "chat",
+      catalog: gatewayCatalog,
       env,
     });
     identity.catalogAdmit = {
@@ -1690,8 +1703,16 @@ export function createUnifiedGateway({
   // The decisions a turn's siblings are admitted from: capped for taint,
   // unless approved, and to the plan cap, but for the turn lease's own `row`.
   function siblingDecisions(decisions, { approved = false, cap = null, row = null } = {}) {
-    const tainted = isTainted() && !approved ? capMintForTaint(decisions) : decisions;
+    const tainted = isTainted() && !approved ? capToTainted(capMintForTaint(decisions), row) : decisions;
     return capMintForPlan(tainted, cap, row);
+  }
+
+  // A sibling that asks for more than the session held when it was tainted is
+  // not minted; the turn's own `row` was held to that by turnSource.
+  function capToTainted(decisions, row) {
+    return decisions.map((d) =>
+      d?.mint && d.label !== row && widerThanTainted(d) ? { ...d, mint: false, action: "skip", reason: "tainted_widen" } : d,
+    );
   }
 
   // An approval links to the root span of the turn it is about: the turn it
@@ -2357,8 +2378,9 @@ export function createUnifiedGateway({
 
   // Untrusted content can only narrow authority (shared/ingress.js). Once a
   // tool result taints the session, a turn that wants more than ExecuteLocal
-  // without egress is proposed held, with no egress, whatever the selector or
-  // GATEWAY_APPROVER said; the approver can still grant what the turn asked for.
+  // without egress, or more than the session held when it was tainted, is
+  // proposed held, with no egress, whatever the selector or GATEWAY_APPROVER
+  // said; the approver can still grant what the turn asked for.
   // An approver's clear lifts that until the next result that taints.
   function isTainted() {
     return Boolean(identity.taint && !identity.taint.cleared);
@@ -2566,9 +2588,45 @@ export function createUnifiedGateway({
       // Plan first: the turn plans under ReadOnly whatever it was classified
       // as; more comes only from an approved plan (submitPlan).
       if (cls && planFirst && cls.envelope !== "ReadOnly") cls = { ...cls, envelope: "ReadOnly", approval: null, egress: [], plan_first: true };
-      if (!cls || !isTainted() || !exceedsTaintCap(cls)) return cls;
-      return narrowForTaint(cls) ?? { ...cls, approval: "require_approval", egress: [] };
+      if (!cls || !isTainted()) return cls;
+      const hold = { ...cls, approval: "require_approval", egress: [] };
+      const capped = exceedsTaintCap(cls) ? (narrowForTaint(cls) ?? hold) : cls;
+      // Nor more than the session held when it was tainted, without the approver.
+      return capped.approval !== "require_approval" && widerThanTainted(capped) ? hold : capped;
     };
+  }
+
+  // What the session holds now: the widest envelope of the turn's lease and
+  // its siblings, and their egress. ReadOnly with none before a turn lease.
+  function heldNow() {
+    const leases = sink.leases?.();
+    const ids = [identity.presentedLeaseId, identity.turnLeaseId, ...siblingsOf(identity.catalogAdmit).map((s) => s.lease_id)].filter(Boolean);
+    let envelope = ENVELOPE.ReadOnly;
+    const egress = new Set();
+    for (const id of ids) {
+      const lease = leases?.get?.(id);
+      if (!lease || lease.state !== LEASE_STATE.ACTIVE) continue;
+      if ((ENVELOPE_RANK[lease.envelope] ?? 0) > ENVELOPE_RANK[envelope]) envelope = lease.envelope;
+      for (const e of lease.egress ?? []) egress.add(egressKey(e));
+    }
+    return { envelope, egress };
+  }
+
+  // An egress item as held, whatever the taint cap narrowed of its scopes.
+  function egressKey(e) {
+    const { scopes: _scopes, ...rest } = e ?? {};
+    return JSON.stringify(rest);
+  }
+
+  // Whether `d` (a classification or a catalog decision) asks for more than
+  // the session held when it was tainted: a wider envelope, or egress it did
+  // not hold. A session that started tainted (inherited) held what it had at
+  // its first check: the lease it was given, else nothing.
+  function widerThanTainted(d) {
+    if (!identity.taint) return false;
+    const held = (identity.taint.held ??= heldNow());
+    if ((ENVELOPE_RANK[d?.envelope ?? "ReadOnly"] ?? 0) > (ENVELOPE_RANK[held.envelope] ?? 0)) return true;
+    return (Array.isArray(d?.egress) ? d.egress : []).some((e) => !held.egress.has(egressKey(e)));
   }
 
   // What the approver sees: why, from which tools, and per tainting result
@@ -2990,6 +3048,8 @@ export function createUnifiedGateway({
     const retainted = t.cleared;
     t.cleared = null;
     if (retainted) t.wrote = null;
+    // What the session holds as the taint begins, before narrowTurnForTaint: no turn widens past it on its own.
+    if (!t.held || retainted) t.held = heldNow();
     const why = ingress.taint.includes("consult_unreachable") ? (ingress.consult?.reason ?? null) : null;
     if (!t.began || retainted) {
       t.began = { tool: ingress.tool ?? null, reasons: [...ingress.taint], at: Date.now() / 1000, ...(why ? { consult_reason: why } : {}) };
@@ -3378,9 +3438,9 @@ export function createUnifiedGateway({
       isEnding: () => closing,
       deskMcp: (ask) => deskApi(ask),
       // A later start that finds no work-root asks again, as a call would, with its own ask.
-      start: async ({ newWork = false, resume = null, first = false } = {}) => {
+      start: async ({ newWork = false, resume = null, ceiling = null, first = false } = {}) => {
         await ensureSession();
-        if (!first && !identity.lineageBound && startLineage({ newWork, resume })?.ok) await warmSessionSandbox();
+        if (!first && !identity.lineageBound && startLineage({ newWork, resume, ceiling })?.ok) await warmSessionSandbox();
         else if (warmFailed && identity.lineageBound) await warmSessionSandbox();
         await startPersonServers();
         return lineageStart;
@@ -3945,6 +4005,7 @@ export function createUnifiedGateway({
       jev_source: cls.source || "unknown",
       task_digest: cls.task_digest,
       task_source: cls.task_source || "chat",
+      catalog: gatewayCatalog,
       env,
     });
     const byLabel = new Map((again.authorities || []).map((a) => [a.label, a]));

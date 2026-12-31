@@ -595,6 +595,39 @@ YAML document. Only the named scalar fields of a record or of records in
 a top-level list count. `*` takes direct scalar list items. Nested records,
 block text, duplicate fields and aliases do not supply destinations.
 
+**The rows a work may reach.** A catalog at `schema_version` 2 or 3 may
+say, in a `session` block, which rows a work may reach at all, whatever
+its turns are classified as (`shared/session_ceiling.js`):
+
+```json
+"session": {
+  "ceiling": ["Investigation", "Research", "Testing"],
+  "default": ["Investigation", "Research"],
+  "developer": "narrow",
+  "approval_carry_s": 900
+}
+```
+
+`ceiling` is the most any work gets; `default` (the ceiling when left out)
+is what a work starts with when nobody names rows; `developer` is how much
+the person starting it may say with `gas claude --ceiling ROW,...` (or
+`none`): `none` (only the default), `narrow` (rows of the default) or
+`choose` (rows of the ceiling). A job's launcher names them with
+`GAS_WORK_CEILING`. The rows a work starts with are recorded on its
+work-root, so a resume and its subagents keep them. A turn whose row is
+outside them is ReadOnly, and not held: no approval grants it; a sibling
+outside them is not minted. `approval_carry_s` caps how long an approval
+carries to the next turn (`GAS_APPROVAL_CARRY_S` only lowers it). A
+deployment narrows the ceiling further with `GAS_SESSION_CEILING` in the
+broker's env, never widens it. The production profile refuses a catalog
+with no `session` block; without one, under `dev`, every row is the
+ceiling and the default. The shipped catalogs start relaxed, every row in
+both, `developer` `choose` on the interactive catalog and `narrow` on the
+production one: narrow them for a deployment. Within the rows, a row's own
+`approval` still decides whether its turn waits for an approver. A GAS from
+before the block loads such a catalog and ignores it: upgrade the broker and
+the gateways before relying on a narrower ceiling.
+
 Every row a turn needs gets a lease of its own. The row the turn is
 classified as is the turn's lease; every other row is a sibling of it,
 minted under the same parent (the lease the session presented, else the work

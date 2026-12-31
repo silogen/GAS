@@ -57,6 +57,7 @@ import { ENVELOPE_RANK, envelopeWithin } from "./catalog_admit.js";
 import { normalizeDestinations } from "./destinations.js";
 import { egressForTaint } from "./ingress.js";
 import { digestFile } from "./policy_digest.js";
+import { overlapSession } from "./session_ceiling.js";
 
 const MAX_TOOLS = 512;
 const TOOL_ID = /^[A-Za-z0-9_.:-]{1,220}@[0-9a-f]{16}$/;
@@ -362,7 +363,8 @@ export function overlapCatalogs(a, b) {
     });
   // No surviving tool rows means deny-all, never the legacy unscoped mode.
   const denyTools = !rows.length && (catalogScopesTools(a) || catalogScopesTools(b));
-  return { ...a, rows, ...(denyTools ? { denyTools: true } : {}) };
+  const session = overlapSession(a?.session, b?.session, rows.map((r) => r.label));
+  return { ...a, rows, ...(session ? { session } : {}), ...(denyTools ? { denyTools: true } : {}) };
 }
 
 /**

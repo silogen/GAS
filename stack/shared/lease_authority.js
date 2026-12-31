@@ -131,7 +131,7 @@ export function isResumable(row) {
 
 const LEASE_COLUMNS =
   "lease_id, parent_lease_id, campaign_id, lease_epoch, state, expiry, envelope, policy_digest, egress, axis, cred_ref, " +
-  "principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, authority_version, subagent_depth, plan_digest, authority_epoch, succeeds";
+  "principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, authority_version, subagent_depth, plan_digest, authority_epoch, succeeds, ceiling";
 
 const OPS = new Set(Object.values(LEASE_OP));
 /** The most leases there may be above one. Mint, renew and broker/checks.js liveLease refuse a longer chain. */
@@ -167,7 +167,26 @@ function payloadOf(cmd) {
       ? { plan_digest: cmd.plan_digest }
       : {}),
     ...(successorOf(cmd) ? { succeeds: successorOf(cmd) } : {}),
+    ...(ceilingOf(cmd) != null ? { ceiling: ceilingOf(cmd) } : {}),
   };
+}
+
+/** A work-root's rows (shared/session_ceiling.js), as sorted JSON; null on
+ *  every other lease, and on a root minted without one. */
+function ceilingOf(cmd) {
+  if (cmd.parent_lease_id || !Array.isArray(cmd.ceiling)) return null;
+  if (!cmd.ceiling.every((l) => typeof l === "string" && l)) return null;
+  return JSON.stringify([...new Set(cmd.ceiling)].sort());
+}
+
+function parseCeiling(raw) {
+  if (raw == null) return null;
+  try {
+    const list = JSON.parse(raw);
+    return Array.isArray(list) ? list : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The lease a mint replaces because its authority changed; null for a new lease. */
@@ -250,6 +269,7 @@ function snapshot(row) {
     subagent_depth: row.subagent_depth ?? null,
     authority_epoch: row.authority_epoch ?? null,
     succeeds: row.succeeds ?? null,
+    ceiling: parseCeiling(row.ceiling),
   };
 }
 
@@ -385,7 +405,8 @@ export function migrateLeaseAuthority(db) {
       subagent_depth   INTEGER,
       plan_digest      TEXT,
       authority_epoch  TEXT,
-      succeeds         TEXT
+      succeeds         TEXT,
+      ceiling          TEXT
     );
     CREATE TABLE IF NOT EXISTS lease_commands (
       command_id       TEXT PRIMARY KEY,
@@ -448,6 +469,11 @@ export function migrateLeaseAuthority(db) {
   // lease_epoch it continues; null on every other lease.
   if (!cols.includes("succeeds")) {
     db.exec("ALTER TABLE leases ADD COLUMN succeeds TEXT");
+  }
+  // The rows a work-root's work may reach (shared/session_ceiling.js), as
+  // JSON; null on every other lease and on roots from before it.
+  if (!cols.includes("ceiling")) {
+    db.exec("ALTER TABLE leases ADD COLUMN ceiling TEXT");
   }
   const after = db.prepare("PRAGMA table_info(leases)").all().map((r) => r.name);
   for (const col of ["principal_user", "principal_tenant", "principal_workspace"]) {
@@ -657,11 +683,11 @@ export class LeaseAuthority {
       INSERT INTO leases (
         lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, expiry,
         envelope, policy_digest, egress, axis, cred_ref,
-        principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, authority_version, subagent_depth, plan_digest, authority_epoch, succeeds
+        principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, authority_version, subagent_depth, plan_digest, authority_epoch, succeeds, ceiling
       ) VALUES (
         @lease_id, @parent_lease_id, @campaign_id, @lease_epoch, @created_at, @state, @expiry,
         @envelope, @policy_digest, @egress, @axis, @cred_ref,
-        @principal_user, @principal_tenant, @principal_workspace, @principal_uid, @principal_source, @authority_version, @subagent_depth, @plan_digest, @authority_epoch, @succeeds
+        @principal_user, @principal_tenant, @principal_workspace, @principal_uid, @principal_source, @authority_version, @subagent_depth, @plan_digest, @authority_epoch, @succeeds, @ceiling
       )
     `);
     this.#updateLease = db.prepare(`
@@ -1442,6 +1468,8 @@ export class LeaseAuthority {
       if (raw.authority_epoch != null) payload.authority_epoch = raw.authority_epoch;
       // And only on a lease that replaces another: the log names its predecessor.
       if (raw.succeeds != null) payload.succeeds = raw.succeeds;
+      // And only on a work-root minted with its rows.
+      if (raw.ceiling != null) payload.ceiling = raw.ceiling;
       payload.principal_user = raw.principal_user ?? null;
       payload.principal_tenant = raw.principal_tenant ?? null;
       payload.principal_workspace = raw.principal_workspace ?? null;
@@ -1608,6 +1636,7 @@ export class LeaseAuthority {
       subagent_depth: subagentDepthOf(cmd),
       authority_epoch: typeof cmd.authority_epoch === "string" ? cmd.authority_epoch : parent?.authority_epoch ?? null,
       succeeds,
+      ceiling: ceilingOf(cmd),
     });
     this.#appendLog(cmd);
     return okResult(this.get(lease_id));

@@ -73,7 +73,8 @@ function leaseIdForFromEnv(env = {}) {
  * decision instead of minting one, after checking it against `beside` (the
  * siblingFits arguments for this turn). Without
  * `turn`, children are minted under `parent_lease_id`, no wider than
- * `maxEnvelope`.
+ * `maxEnvelope`. `catalog` is the writer's own, for the rows the work
+ * started with (shared/session_ceiling.js).
  */
 export function commitTurnCatalogAdmit({
   sink,
@@ -89,6 +90,7 @@ export function commitTurnCatalogAdmit({
   task_digest = null,
   task_source = "chat",
   leaseIdFor = null,
+  catalog = null,
   env = {},
 } = {}) {
   const jev = { source: jev_source, replay, live };
@@ -116,6 +118,7 @@ export function commitTurnCatalogAdmit({
     maxEnvelope,
     presented_lease_id: identity.presentedLeaseId ?? null,
     turn_lease_id: turn?.lease_id ?? null,
+    catalog,
     env,
   });
   const byDecision = new Map(toMint.map((d, i) => [d, minted[i]]));

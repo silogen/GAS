@@ -52,7 +52,7 @@ const PLACED = [
   "axis.receipt.redeemed", "axis.harness.redeemed", "axis.policy_probe.admitted", "axis.catalog.admit",
   "axis.lineage.authority_mismatch", "axis.ticket.checked", "axis.lineage.resume_offer", "axis.session_door",
   "axis.terminal.attach", "axis.terminal.detach", "axis.model_auth_denied", "axis.policy.changed", "axis.desk_mcp",
-  "axis.publish_grant",
+  "axis.publish_grant", "axis.ceiling.outside",
 ];
 const EFFECTS = ["axis.project_out", "axis.project_landed", "axis.sandbox_release"];
 const EVENTS = [
@@ -211,6 +211,8 @@ function authorityLabel(n) {
       return `ticket ${[a.ticket_kind, a.purpose].filter(Boolean).join(" ") || "?"}: ${a.ok ? "good" : `refused (${a.reason ?? "?"})`}`;
     case "axis.publish_grant":
       return `publish ${a.decision === "refuse" ? "refused" : (a.decision ?? "?")}${a.reason ? `: ${a.reason}` : ""}`;
+    case "axis.ceiling.outside":
+      return `${a.label ?? "?"} is outside the work's rows (${(a.rows ?? []).join(", ") || "none"}): ReadOnly`;
     case "axis.lineage.resume_offer":
       return `resume offered: ${a.candidates} root(s)`;
     case "axis.session_door":
@@ -597,6 +599,11 @@ export function traceDag(db) {
         to = callOfCommand.get(e.command_id) ?? nodes.get(leaseId(e.lease_id)) ?? turnOfLease.get(e.lease_id) ?? null;
         kind = "publish";
         attrs = { lease_id: e.lease_id ?? null, decision: e.admission?.decision ?? null, reason: e.admission?.reason ?? null };
+        break;
+      case "axis.ceiling.outside":
+        to = turnOfLease.get(e.lease_id) ?? nodes.get(leaseId(e.lease_id)) ?? sessionNode(r.session);
+        kind = "ceiling";
+        attrs = { lease_id: e.lease_id ?? null, label: e.label ?? null, rows: e.rows ?? [] };
         break;
       case "axis.lineage.resume_offer":
         to = sessionNode(r.session);

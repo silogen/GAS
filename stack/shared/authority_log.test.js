@@ -365,6 +365,35 @@ test("a subagent's depth is in the log, and an edit to it outside the broker is 
   });
 });
 
+test("a work-root's rows are in the log, only on the root, and an edit to them outside the broker is refused", async () => {
+  await withDb((db) => {
+    const store = new LeaseAuthority(db);
+    mint(store, "R", null, { ceiling: ["Research", "Investigation", "Research"] });
+    mint(store, "C", "R", { ceiling: ["Publish"] });
+    mint(store, "Q");
+    const payloads = Object.fromEntries(logRows(db).map((r) => [r.lease_id, JSON.parse(r.payload)]));
+    assert.equal(payloads.R.ceiling, '["Investigation","Research"]');
+    assert.equal("ceiling" in payloads.C, false, "a child carries none: the root's rows hold its whole work");
+    assert.equal("ceiling" in payloads.Q, false, "a root minted without rows records none, as before");
+    assert.deepEqual(store.get("R").ceiling, ["Investigation", "Research"]);
+    assert.equal(store.get("C").ceiling, null);
+    assert.equal(store.integrityReport().ok, true);
+    db.prepare(`UPDATE leases SET ceiling = '["Investigation","Publish","Research"]' WHERE lease_id = 'R'`).run();
+    db.prepare(`UPDATE leases SET ceiling = '[]' WHERE lease_id = 'Q'`).run();
+    for (const id of ["R", "Q"]) {
+      const r = store.apply({ command_id: `r:${id}`, op: LEASE_OP.renew, lease_id: id, expected_epoch: 1 });
+      assert.equal(r.code, LEASE_CODE.state_mismatch, id);
+    }
+    assert.deepEqual(
+      store.integrityReport().mismatches.map((m) => [m.lease_id, m.field]),
+      [
+        ["R", "ceiling"],
+        ["Q", "ceiling"],
+      ],
+    );
+  });
+});
+
 test("first open adopts a subagent's depth with its lease", async () => {
   await withDb((db) => {
     migrateLeaseAuthority(db);

@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { copyFile, mkdtemp, writeFile, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -289,6 +289,20 @@ test("loadPinnedCatalog: production refuses a bad pin or file; dev logs and keep
     assert.throws(() => loadPinnedCatalog(prod));
     assert.equal(loadPinnedCatalog(env, { log }), null);
     assert.match(logs.at(-1), /catalog load failed/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadPinnedCatalog: production refuses a pinned catalog with no session block; dev gives it every row", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cat-session-"));
+  try {
+    const cat = join(dir, "c.json");
+    const { session: _, ...bare } = JSON.parse(await readFile(defaultCatalogPath(), "utf8"));
+    await writeFile(cat, JSON.stringify(bare));
+    await writeFile(join(dir, "c.digest"), `${digestFile(cat)}\n`);
+    assert.throws(() => loadPinnedCatalog({ AXIS_CATALOG: cat, GAS_PROFILE: "production" }), /no session block/);
+    assert.equal(loadPinnedCatalog({ AXIS_CATALOG: cat }).session, undefined);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

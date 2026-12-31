@@ -85,6 +85,7 @@ export function mintTurnChild({ sink, identity, turn, env = process.env, envelop
       lease: res.lease,
       policyDigest: res.policyDigest ?? null,
       ...(res.approval_refused ? { approval_refused: res.approval_refused } : {}),
+      ...(res.outside_ceiling ? { outside_ceiling: res.outside_ceiling } : {}),
     };
   }
 

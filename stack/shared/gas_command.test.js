@@ -75,7 +75,7 @@ test("gas: no command, or one it does not know, prints its usage", { skip }, () 
   for (const args of [[], ["start"], ["status", "extra"], ["work", "extra"]]) {
     const r = gas(args);
     assert.equal(r.code, 2, args.join(" "));
-    assert.match(r.err, /usage: gas claude \[--new-work \| --resume LEASE\] \[--project DIR\] \| gas status \| gas work \| gas approve/, args.join(" "));
+    assert.match(r.err, /usage: gas claude \[--new-work \| --resume LEASE\] \[--ceiling ROW,...\|none\] \[--project DIR\] \| gas status \| gas work \| gas approve/, args.join(" "));
     assert.match(r.err, /\| gas ask \[list \| show ID \| answer ID TEXT \| approve ID \[DIGEST\] \| deny ID \| watch\]/, args.join(" "));
     assert.match(r.err, /\| gas log \[SESSION \| --last\] \[--all\] \[--json\] \| gas help$/m, args.join(" "));
   }
@@ -108,13 +108,17 @@ test("gas claude: nothing, --new-work or --resume LEASE; a stray or missing argu
     [["--resume", "--new-work"], /--resume needs a LEASE/],
     [["--resume", "lease-1", "typo"], /--resume takes one LEASE \(typo is extra\)/],
     [["--resume", "lease-1", "--new-work"], /one of --new-work or --resume LEASE \(--new-work is extra\)/],
+    [["--ceiling"], /--ceiling needs ROW,ROW,... or none/],
+    [["--ceiling", "--new-work"], /--ceiling needs ROW,ROW,... or none/],
+    [["--ceiling", "Research", "--ceiling", "none"], /one --ceiling ROWS \(--ceiling is extra\)/],
+    [["--ceiling", "Research", "Testing"], /--ceiling takes one list of ROWS \(Testing is extra\)/],
   ]) {
     const r = gas(["claude", ...args]);
     assert.equal(r.code, 2, JSON.stringify(args));
     assert.match(r.err, why, JSON.stringify(args));
     assert.doesNotMatch(r.err, /needs a terminal/, `${JSON.stringify(args)} is refused before anything else`);
   }
-  for (const args of [[], ["--new-work"], ["--resume", "lease-1"]]) {
+  for (const args of [[], ["--new-work"], ["--resume", "lease-1"], ["--new-work", "--ceiling", "Investigation,Research"], ["--ceiling", "none"]]) {
     assert.match(gas(["claude", ...args]).err, /needs a terminal/, `${JSON.stringify(args)} parses`);
   }
 });

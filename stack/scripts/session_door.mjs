@@ -7,7 +7,7 @@
 // whoever runs this: the gateway reads this process's uid from the kernel and
 // the session is that account's.
 //
-//   node scripts/session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--token-file PATH] [--door PATH]   start it, or get it again
+//   node scripts/session_door.mjs start [--new-work | --resume LEASE] [--ceiling ROW,...|none] [--project DIR] [--interactive [--quiet]] [--token-file PATH] [--door PATH]   start it, or get it again
 //   node scripts/session_door.mjs show  [--door PATH]                                                  the session, and who the kernel says you are
 //   node scripts/session_door.mjs work  [--top N] [--door PATH]                                        your work you can resume
 //   node scripts/session_door.mjs status [--door PATH]                                                 whether the current turn is held for an approver, in one line
@@ -47,7 +47,10 @@
 // ended (an approver's stop, a revoke, its expiry) says so.
 // --new-work starts new work even beside live work of yours in the ledger
 // (AXIS_NEW_WORK, for this start). --resume resumes that work, if it is yours
-// (AXIS_LEASE_ID, for this start). --interactive then puts this terminal on
+// (AXIS_LEASE_ID, for this start). --ceiling names the catalog rows the work
+// may reach at all, `none` for none (shared/session_ceiling.js): the
+// catalog's session block says whether you may choose, and from which rows;
+// a resume must name the rows the work started with. --interactive then puts this terminal on
 // the harness's own interface, through the door: the broker checks the attach
 // against the work's lease and records it, and Ctrl-Space (or GAS_DETACH_KEY) detaches while the
 // harness goes on (scripts/terminal_client.mjs). While attached, the turn's
@@ -94,6 +97,7 @@ import {
   writeBackup,
 } from "../gateway/session_door.js";
 import { baselinePath, bringIn, pull, watch } from "../gateway/project_client.js";
+import { parseCeiling } from "../shared/session_ceiling.js";
 import { readAnswer } from "../isolation_sandbox/client/terminal.js";
 import { detachKeyOrExit, runTerminal, sizeNow } from "./terminal_client.mjs";
 
@@ -105,6 +109,14 @@ const valueOf = (flag) => {
 const door = (valueOf("--door") ?? process.env.GATEWAY_SESSION_DOOR ?? "").trim();
 const newWork = rest.includes("--new-work");
 const resume = valueOf("--resume");
+const ceilingArg = valueOf("--ceiling");
+let ceiling = null;
+try {
+  ceiling = parseCeiling(ceilingArg);
+} catch (e) {
+  console.error(`[session-door] --ceiling ${ceilingArg}: ${e.message}`);
+  process.exit(2);
+}
 const interactive = rest.includes("--interactive");
 const interval = Number(valueOf("--interval") ?? 1);
 const projectArg = valueOf("--project");
@@ -130,7 +142,8 @@ const topN = top === null ? Infinity : Number(top);
 if (
   !["start", "show", "work", "status", "watch", "project"].includes(cmd) ||
   !door ||
-  ((newWork || resume !== null || interactive) && cmd !== "start") ||
+  ((newWork || resume !== null || interactive || ceilingArg !== null) && cmd !== "start") ||
+  ceilingArg === "" ||
   (quiet && !interactive) ||
   (newWork && resume !== null) ||
   resume === "" ||
@@ -150,7 +163,7 @@ if (
   (top !== null && (cmd !== "work" || !Number.isInteger(topN) || topN < 1))
 ) {
   console.error(
-    "usage: node session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--token-file PATH] [--door PATH] | show [--door PATH] | work [--top N] [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]\n" +
+    "usage: node session_door.mjs start [--new-work | --resume LEASE] [--ceiling ROW,...|none] [--project DIR] [--interactive [--quiet]] [--token-file PATH] [--door PATH] | show [--door PATH] | work [--top N] [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]\n" +
       "       node session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH] | project status [--door PATH] | project release|discard ID [--door PATH]\n" +
       "       node session_door.mjs project backup ID --into DIR [--door PATH] | project show ID [--file PATH | --all] [--door PATH] | project approve|deny ID DIGEST [--door PATH]  (or set GATEWAY_SESSION_DOOR)",
   );
@@ -429,7 +442,7 @@ for (;;) {
     }
     // Older gateways do not have the readiness check.
     if (!starting || answer.status === 200 || answer.status === 405) {
-      answer = await askSessionDoor(door, { start: starting, newWork, resume });
+      answer = await askSessionDoor(door, { start: starting, newWork, resume, ceiling });
     }
     if (!starting || answer.status !== 503 || answer.body?.error !== "session_ending" || Date.now() >= waitUntil) break;
   } catch (e) {

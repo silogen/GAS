@@ -123,7 +123,7 @@ async function withGateway(fn, extra = {}) {
   }
 }
 
-test("unreviewed project memory taints the session from its start: a write turn is held, a turn within the cap keeps its envelope, and every command cites the memory", async () => {
+test("unreviewed project memory taints the session from its start: it held nothing, so a write turn and an exec turn are both held, and every command cites the memory", async () => {
   await withGateway(
     async ({ gw, post, rows, memoryCited }) => {
       assert.equal(await post(request(FIX)), 200);
@@ -143,15 +143,9 @@ test("unreviewed project memory taints the session from its start: a write turn 
       const more = [{ role: "assistant", content: [{ type: "text", text: "done" }] }, { role: "user", content: "run the tests" }];
       assert.equal(await post(request(FIX, MEMORY, more)), 200);
       const tests = await gw.runTool("pytest -q");
-      assert.equal(tests.event.envelope, "ExecuteLocal");
+      assert.equal(tests.event.envelope, "ReadOnly", "ExecuteLocal is within the taint cap, but wider than the session held when it started tainted");
       assert.deepEqual(memoryCited(tests.event), [{ kind: "memory", digest: `sha256:${MEMORY_SHA}` }]);
-      const after = rows("axis.taint");
-      assert.equal(after.filter((r) => !r.taint.wrote_on).length, 1, "the memory is recorded once");
-      assert.deepEqual(
-        after.filter((r) => r.taint.wrote_on).map((r) => [r.taint.wrote, r.taint.wrote_on]),
-        [[true, tests.event.lease_id]],
-        "the tainted session's first call that can change files is marked",
-      );
+      assert.equal(rows("axis.taint").length, 1, "the memory is recorded once, and nothing ran that could change files");
     },
     { GAS_HARNESS_LAUNCH: launchRecord("work_start") },
   );
