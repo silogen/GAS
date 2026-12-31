@@ -26,7 +26,7 @@ import { LEASE_CODE, LEASE_OP } from "../shared/lease_authority.js";
 import { SoftwareSigner, signerFromEnv, writeSoftwareKey } from "../shared/ledger_signer.js";
 import { WitnessClient, auditLedger, checkpointBytes } from "../shared/ledger_checkpoint.js";
 import { WitnessStore } from "../witness/store.js";
-import { checkSilence, enroll } from "../witness/core.js";
+import { checkSilence, enroll, recover } from "../witness/core.js";
 import { createWitness } from "../witness/witnessd.mjs";
 
 const { values: opts } = parseArgs({ options: { signer: { type: "string", default: "software" }, keep: { type: "boolean" } } });
@@ -194,7 +194,7 @@ await probe("P5", "deleting witnessed rows stops a production start", async () =
   return refused.slice(0, 120);
 });
 
-await probe("P6", "restoring an older copy of the ledger is a rollback, then a fork at the witness", async () => {
+await probe("P6", "restoring an older copy of the ledger is a rollback; only IT's recovery on the witness lets it start", async () => {
   let d = freshDesk();
   work(d.sink, 3);
   await d.cp.start();
@@ -215,9 +215,20 @@ await probe("P6", "restoring an older copy of the ledger is a rollback, then a f
   expect(refused && /rollback/.test(refused), `start did not refuse: ${refused}`);
   closeAll();
   d = desk(d.dbPath);
-  await d.cp.start({ enforce: true, rollbackOverride: "probe: restored from backup" });
-  expect(d.cp.health().refused?.alarm === "fork", `after override refused=${JSON.stringify(d.cp.health().refused)}`);
-  return "start refused (rollback); with an override the witness alarms fork";
+  let overridden = null;
+  try {
+    await d.cp.start({ enforce: true, rollbackOverride: "probe: restored from backup" });
+  } catch (e) {
+    overridden = e.message;
+  }
+  expect(overridden && /LEDGER_ROLLBACK_OVERRIDE is refused/.test(overridden), `override was not refused: ${overridden}`);
+  const named = /--seq (\d+)(?: --body-hash ([0-9a-f]{64}))?/.exec(refused);
+  expect(named, `the refusal names no recovery: ${refused}`);
+  const seq = Number(named[1]);
+  recover(store, { ledgerId: d.cp.ledgerId, seq, bodyHash: named[2] ?? null, by: "probe", reason: "restored from backup" });
+  await d.cp.start({ enforce: true });
+  expect(d.cp.health().witnessed_seq > seq && !d.cp.health().refused, `after recovery ${JSON.stringify(d.cp.health())}`);
+  return "start refused (rollback), override refused; after IT's recovery it starts and is witnessed again";
 });
 
 await probe("P7", "a key IT did not enroll is refused", async () => {

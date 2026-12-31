@@ -166,6 +166,9 @@ function ledgerReasons(env) {
   }
   if (!/^https?:\/\/.+/.test(String(env.LEDGER_WITNESS_URL || "").trim())) reasons.push("LEDGER_WITNESS_URL unset");
   if (!existsSync(String(env.LEDGER_WITNESS_PUBKEY_FILE || ""))) reasons.push("LEDGER_WITNESS_PUBKEY_FILE missing");
+  if (String(env.LEDGER_ROLLBACK_OVERRIDE || "").trim()) {
+    reasons.push("LEDGER_ROLLBACK_OVERRIDE (IT recovers a ledger with witness-admin recover; LEDGER_RECOVERY_FILE)");
+  }
   return reasons;
 }
 

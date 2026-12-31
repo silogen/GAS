@@ -7,7 +7,8 @@
 //   enrolled.json        which keys may sign for which ledger. Written only by
 //                        witness-admin on this host; desks cannot enroll.
 //   ledgers/<id>.jsonl   accepted checkpoints, append-only, one per line, each
-//                        line carrying the hash of the line before it
+//                        line carrying the hash of the line before it; a
+//                        recovery's line (`rewind_to`) sets those after it aside
 //   alarms.jsonl         every refusal, self-report and silence, append-only
 //   witness-key.pem      Ed25519 key that cosigns accepted checkpoints
 //
@@ -102,8 +103,11 @@ export class WitnessStore {
       h = { bySeq: new Map(), last: null, lastLineHash: null };
       for (const line of lines) {
         const rec = JSON.parse(line);
-        h.bySeq.set(rec.seq, rec);
-        h.last = rec;
+        if (rec.rewind_to != null) this.#rewound(h, rec.rewind_to);
+        else {
+          h.bySeq.set(rec.seq, rec);
+          h.last = rec;
+        }
         h.lastLineHash = sha256hex(line);
       }
       this.#histories.set(ledgerId, h);
@@ -128,6 +132,21 @@ export class WitnessStore {
     h.last = rec;
     h.lastLineHash = sha256hex(line);
     return rec;
+  }
+
+  /** Checkpoints after `seq` no longer count; their lines stay in the file. */
+  #rewound(h, seq) {
+    for (const s of [...h.bySeq.keys()]) if (s > seq) h.bySeq.delete(s);
+    h.last = h.bySeq.get(seq) ?? null;
+  }
+
+  /** IT's recovery (core.js recover): the ledger's history goes on from checkpoint `rewind_to`. */
+  rewind(ledgerId, record) {
+    const h = this.#history(ledgerId);
+    const line = JSON.stringify({ ...record, prev_line: h.lastLineHash });
+    appendLine(this.ledgerPath(ledgerId), line);
+    this.#rewound(h, record.rewind_to);
+    h.lastLineHash = sha256hex(line);
   }
 
   alarm(alarm) {

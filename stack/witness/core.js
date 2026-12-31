@@ -17,16 +17,18 @@
 // alarm. A ledger that goes quiet without a stop or suspend checkpoint is an
 // alarm too (checkSilence). The witness never receives rows, only hashes.
 
-import { createPublicKey, sign } from "node:crypto";
+import { createPublicKey, randomUUID, sign } from "node:crypto";
 
 import { canonicalJson } from "../shared/canonical_json.js";
-import { CHECKPOINT_KIND, LOG_NAMES, checkpointBytes, checkpointHash } from "../shared/ledger_checkpoint.js";
+import { CHECKPOINT_KIND, LOG_NAMES, RECOVERY_KIND, checkpointBytes, checkpointHash } from "../shared/ledger_checkpoint.js";
 import { CHECKPOINT_ALG, keyIdOf, verifySignature } from "../shared/ledger_signer.js";
 import { EMPTY_ROOT, verifyConsistency } from "../shared/merkle.js";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const QUIET_REASONS = new Set(["stop", "suspend"]);
 const MAX_PROOF = 64;
+/** A recovery is for a start about to happen, not a standing pass. */
+const MAX_RECOVERY_S = 86_400;
 
 const isNat = (n) => Number.isInteger(n) && n >= 0;
 
@@ -223,6 +225,62 @@ export function enroll(store, { ledgerId, publicKeyPem, desk = "", owner = "", b
   });
   store.saveEnrolled(doc);
   return { ledger_id: ledgerId, key_id };
+}
+
+/**
+ * IT's recovery of a ledger whose desk now holds it up to checkpoint `seq`
+ * (`bodyHash`; 0 and null when it holds none): restored from a backup, or
+ * starting while it cannot reach this witness. The ledger's history here goes
+ * back to the last checkpoint held at or before `seq`, so its next checkpoints
+ * are accepted, not refused as a fork; the ones set aside stay in its file.
+ * A different checkpoint `seq` held here is a fork, not a restore: refused.
+ * Returns a statement signed with the witness key that lets that ledger start
+ * despite what its start finds (LEDGER_RECOVERY_FILE) until `validForS` passes.
+ */
+export function recover(store, { ledgerId, seq, bodyHash = null, by, reason, validForS = 3600, now = Date.now() / 1000 }) {
+  if (!by || !reason) throw new Error("recover needs --by and --reason");
+  if (!store.enrolled().ledgers[ledgerId]) throw new Error(`ledger ${ledgerId} is not enrolled`);
+  if (!isNat(seq)) throw new Error("--seq must be a whole number");
+  if (seq === 0 ? bodyHash != null : !HEX64.test(String(bodyHash))) {
+    throw new Error(seq === 0 ? "checkpoint 0 has no --body-hash" : "--body-hash must be the checkpoint's sha256");
+  }
+  if (!(Number.isInteger(validForS) && validForS > 0 && validForS <= MAX_RECOVERY_S)) {
+    throw new Error(`--valid-for must be 1 to ${MAX_RECOVERY_S} seconds`);
+  }
+  const held = seq > 0 ? store.at(ledgerId, seq) : null;
+  if (held && held.body_hash !== bodyHash) {
+    throw new Error(`checkpoint ${seq} held here differs: a fork, not a restore; collect the desk's ledger`);
+  }
+  const wk = store.witnessKey();
+  const last = store.latest(ledgerId);
+  let to = Math.min(seq, last?.seq ?? 0);
+  while (to > 0 && !store.at(ledgerId, to)) to -= 1;
+  const recovery_id = randomUUID();
+  const rewound = last && to < last.seq ? { from: last.seq, to } : null;
+  if (rewound) store.rewind(ledgerId, { rewind_to: to, recovery_id, by, reason, at: now, set_aside: [to + 1, last.seq] });
+  const statement = {
+    kind: RECOVERY_KIND,
+    recovery_id,
+    ledger_id: ledgerId,
+    seq,
+    body_hash: bodyHash,
+    by,
+    reason,
+    issued_at: now,
+    expires_at: now + validForS,
+    witness_key_id: wk.keyId,
+  };
+  const signature = sign(null, Buffer.from(canonicalJson(statement), "utf8"), wk.privateKey).toString("base64");
+  store.alarm({
+    alarm: "recovery",
+    ledger_id: ledgerId,
+    seq,
+    recovery_id,
+    by,
+    detail: reason,
+    ...(rewound ? { rewound_from: rewound.from, rewound_to: rewound.to } : {}),
+  });
+  return { statement, signature, rewound };
 }
 
 export function revokeKey(store, { ledgerId, keyId, by, reason, now = Date.now() / 1000 }) {

@@ -11,7 +11,7 @@ import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -22,7 +22,7 @@ import { SoftwareSigner, writeSoftwareKey } from "./ledger_signer.js";
 import { WitnessClient, auditLedger, checkpointBytes, cosignatureOk, startLedgerChecks } from "./ledger_checkpoint.js";
 import { writeTombstone } from "./ledger_tombstone.js";
 import { WitnessStore } from "../witness/store.js";
-import { checkSilence, enroll } from "../witness/core.js";
+import { checkSilence, enroll, recover } from "../witness/core.js";
 import { createWitness } from "../witness/witnessd.mjs";
 
 const CLI = fileURLToPath(new URL("../scripts/ledger_checkpoint.mjs", import.meta.url));
@@ -457,10 +457,11 @@ test("readers get a snapshot: written at start, at most once per interval, and a
   });
 });
 
-test("a restored older copy refuses to start, and the witness sees the fork", async () => {
+test("a restored older copy refuses to start, an override too; IT's recovery rewinds the witness, and it starts and is witnessed", async () => {
   await withWorld(async (w) => {
     let desk = w.openDesk();
-    w.enrollDesk(desk.cp.ledgerId);
+    const ledgerId = desk.cp.ledgerId;
+    w.enrollDesk(ledgerId);
     work(desk.sink, 3);
     await desk.cp.start();
     w.closeAll();
@@ -474,19 +475,37 @@ test("a restored older copy refuses to start, and the witness sees the fork", as
     copyFileSync(join(w.dir, "old.db"), w.dbPath);
 
     const restored = w.openDesk();
-    await assert.rejects(restored.cp.start({ enforce: true }), /rollback/);
+    const refusal = await restored.cp.start({ enforce: true }).then(() => null, (e) => e.message);
+    assert.match(refusal, /rollback/);
+    const [, at, bodyHash] = /witness-admin recover --ledger \S+ --seq (\d+) --body-hash ([0-9a-f]{64}) --by/.exec(refusal);
+    const seq = Number(at);
+    assert.ok(seq < witnessed);
     w.closeAll();
 
     const overridden = w.openDesk();
-    const res = await overridden.cp.start({ enforce: true, rollbackOverride: "restored from backup by ops" });
-    assert.equal(res.ok, false);
-    assert.ok(overridden.events.some((e) => e.name === "axis.ledger.rollback_override"));
-    assert.ok(overridden.cp.health().last_seq <= witnessed);
-    assert.equal(overridden.cp.health().refused?.alarm, "fork");
+    await assert.rejects(
+      overridden.cp.start({ enforce: true, rollbackOverride: "restored from backup by ops" }),
+      /LEDGER_ROLLBACK_OVERRIDE is refused in production/,
+    );
+    assert.equal(overridden.cp.health().last_seq, seq, "nothing was checkpointed");
+    w.closeAll();
+
+    assert.throws(
+      () => recover(w.store, { ledgerId, seq: witnessed, bodyHash, by: "it-test", reason: "wrong checkpoint" }),
+      /a fork, not a restore/,
+    );
+    const out = recover(w.store, { ledgerId, seq, bodyHash, by: "it-test", reason: "restored from backup" });
+    assert.deepEqual(out.rewound, { from: witnessed, to: seq });
+    const again = w.openDesk();
+    assert.equal((await again.cp.start({ enforce: true })).ok, true, "the witness now holds what the desk holds");
+    assert.equal(again.cp.health().witnessed_seq, seq + 1);
+    assert.equal(again.cp.health().refused, null);
+    assert.equal(new WitnessStore(join(w.dir, "witness")).latest(ledgerId).seq, seq + 1, "the rewind is read back from the file");
+    assert.ok(w.store.alarms({ ledgerId }).some((a) => a.alarm === "recovery" && a.rewound_to === seq && a.by === "it-test"));
   });
 });
 
-test("in production a witness that cannot vouch for the ledger stops the start, unless an override says why", async () => {
+test("in production a witness that cannot vouch for the ledger stops the start, unless IT signed a recovery for this ledger as it is now", async () => {
   await withWorld(async (w) => {
     const refused = async () => {
       throw new Error("connect ECONNREFUSED 127.0.0.1:13470");
@@ -494,8 +513,14 @@ test("in production a witness that cannot vouch for the ledger stops the start, 
     const down = { latest: refused, submit: refused, selfReport: refused };
 
     let desk = w.openDesk({ witness: down });
+    const ledgerId = desk.cp.ledgerId;
+    w.enrollDesk(ledgerId);
+    w.enrollDesk("other-ledger");
     work(desk.sink);
-    await assert.rejects(desk.cp.start({ enforce: true }), /ledger integrity: witness unreachable: connect ECONNREFUSED/);
+    await assert.rejects(
+      desk.cp.start({ enforce: true }),
+      /ledger integrity: witness unreachable: connect ECONNREFUSED.*witness-admin recover --ledger \S+ --seq 0 --by/,
+    );
     w.closeAll();
 
     desk = w.openDesk({ witness: down });
@@ -503,28 +528,88 @@ test("in production a witness that cannot vouch for the ledger stops the start, 
     assert.ok(desk.events.some((e) => e.name === "axis.ledger.witness_unreachable"));
     w.closeAll();
 
-    desk = w.openDesk({ witness: down });
-    const res = await desk.cp.start({ enforce: true, rollbackOverride: "witness host down for maintenance" });
-    assert.equal(res.ok, false);
-    const override = desk.events.find((e) => e.name === "axis.ledger.rollback_override");
-    assert.equal(override.reason, "witness host down for maintenance");
-    assert.match(override.problems.join("; "), /witness unreachable/);
-    w.closeAll();
-
-    desk = w.openDesk();
-    w.enrollDesk(desk.cp.ledgerId);
-    await desk.cp.start({ enforce: true });
-    assert.ok(desk.cp.health().witnessed_seq > 0);
-    w.closeAll();
-
+    // What the refusal names: the checkpoint this ledger ends at now.
+    const endsAt = async () => {
+      const d = w.openDesk({ witness: down });
+      const msg = await d.cp.start({ enforce: true }).then(() => "", (e) => e.message);
+      w.closeAll();
+      const [, seq, bodyHash] = /--seq (\d+) --body-hash ([0-9a-f]{64})/.exec(msg);
+      return { ledgerId, seq: Number(seq), bodyHash, by: "it-test", reason: "witness link down" };
+    };
+    const now = await endsAt();
+    assert.equal(now.seq, 1);
+    const signed = recover(w.store, now);
     const other = new WitnessStore(join(w.dir, "other-witness"));
     other.initKey();
+    enroll(other, { ledgerId, publicKeyPem: w.publicKeyPem, by: "it-test" });
+    const refusedWith = async (recovery, why, opts = {}) => {
+      const d = w.openDesk({ witness: down, ...opts });
+      await assert.rejects(d.cp.start({ enforce: true, recovery }), why);
+      w.closeAll();
+    };
+    await refusedWith({ ...signed, statement: { ...signed.statement, expires_at: signed.statement.expires_at + 86_400 } }, /not signed by the pinned witness key/);
+    await refusedWith(recover(other, now), /not signed by the pinned witness key/);
+    await refusedWith(recover(w.store, { ...now, ledgerId: "other-ledger" }), /it is for ledger other-ledger/);
+    await refusedWith(signed, /it has expired/, { now: () => signed.statement.expires_at + 1 });
+    await refusedWith({ statement: { kind: "gas.ledger.checkpoint" } }, /not a recovery statement/);
+
+    // The TPM fails after the recovery was taken: the ledger still ends where it did, and the statement is spent.
+    const failing = { keyId: w.signer.keyId, alg: w.signer.alg, sign: async () => { throw new Error("tpm busy"); } };
+    await refusedWith(signed, /tpm busy/, { signer: failing });
+    await refusedWith(signed, /already used on this ledger/);
+
+    const fresh = recover(w.store, now);
+    desk = w.openDesk({ witness: down });
+    assert.equal((await desk.cp.start({ enforce: true, recovery: fresh })).ok, false);
+    const started = desk.events.find((e) => e.name === "axis.ledger.rollback_override");
+    assert.equal(started.recovery_id, fresh.statement.recovery_id);
+    assert.equal(started.by, "it-test");
+    assert.match(started.problems.join("; "), /witness unreachable/);
+    w.closeAll();
+    await refusedWith(fresh, /names checkpoint 1; this ledger ends at checkpoint 2/);
+
+    desk = w.openDesk();
+    await desk.cp.start({ enforce: true });
+    assert.ok(desk.cp.health().witnessed_seq > 0, "once the witness answers, what was checkpointed meanwhile is witnessed");
+    w.closeAll();
+
     desk = w.openDesk({ witnessPublicKeyPem: readFileSync(join(w.dir, "other-witness", "witness-key.pub.pem"), "utf8") });
     await assert.rejects(desk.cp.start({ enforce: true }), /not cosigned by the pinned witness key/);
     w.closeAll();
 
     desk = w.openDesk({ witness: { ...down, latest: async () => null } });
     await assert.rejects(desk.cp.start({ enforce: true }), /holds no checkpoint for this ledger, but acknowledged checkpoint \d+/);
+  });
+});
+
+test("the writer reads IT's recovery from LEDGER_RECOVERY_FILE, and production refuses LEDGER_ROLLBACK_OVERRIDE", async () => {
+  await withWorld(async (w) => {
+    const pub = join(w.dir, "witness", "witness-key.pub.pem");
+    const env = {
+      LEDGER_SIGNER: "software",
+      LEDGER_SIGNING_KEY_FILE: join(w.dir, "desk.key"),
+      LEDGER_WITNESS_URL: "http://127.0.0.1:9",
+      LEDGER_WITNESS_PUBKEY_FILE: pub,
+    };
+    const startWith = async (extra) => {
+      const sink = new SqliteSink({ dbPath: w.dbPath });
+      try {
+        const { checkpointer, ready } = startLedgerChecks({ sink, env: { ...env, ...extra }, production: true });
+        await ready;
+        await checkpointer.stop("stop");
+      } finally {
+        sink.close();
+      }
+    };
+    const sink = new SqliteSink({ dbPath: w.dbPath });
+    const ledgerId = sink.createCheckpointer({ signer: w.signer }).ledgerId;
+    sink.close();
+    w.enrollDesk(ledgerId);
+    await assert.rejects(startWith({ LEDGER_ROLLBACK_OVERRIDE: "witness down" }), /LEDGER_ROLLBACK_OVERRIDE is refused in production/);
+    await assert.rejects(startWith({ LEDGER_RECOVERY_FILE: join(w.dir, "none.json") }), /LEDGER_RECOVERY_FILE is refused: cannot read it/);
+    const file = join(w.dir, "recovery.json");
+    writeFileSync(file, JSON.stringify(recover(w.store, { ledgerId, seq: 0, by: "it-test", reason: "witness link down" })));
+    await startWith({ LEDGER_RECOVERY_FILE: file });
   });
 });
 

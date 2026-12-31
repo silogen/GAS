@@ -3966,10 +3966,10 @@ extends what it already holds. Alarms: `not_enrolled`, `unknown_key`,
 |-------|------|
 | `axis.ledger.state_mismatch` | A lease or grant row disagrees with the authority log: `lease_id` or `command_id`, `field`, `row_value`, `log_value` |
 | `axis.ledger.integrity` | Start found problems: `problems[]` (row counts vs tree, checkpoint chain, rollback, fork, a witness holding nothing for a ledger it acknowledged; in production also a witness that could not vouch for the ledger) |
-| `axis.ledger.rollback_override` | Started despite those, with `LEDGER_ROLLBACK_OVERRIDE`: `reason`, `problems[]` |
+| `axis.ledger.rollback_override` | Started despite those: `reason`, `problems[]`. In production only on IT's recovery (`LEDGER_RECOVERY_FILE`, signed by the pinned witness key for this ledger at its last checkpoint, unexpired, used once), which adds `recovery_id` and `by`; outside production also with `LEDGER_ROLLBACK_OVERRIDE`, which production refuses |
 | `axis.ledger.audit_failed` | The rolling audit found a row that differs from what was checkpointed: `log`, `leaf`, `row_key`, `problem` (also self-reported to the witness; held and resent while the witness is unreachable) |
 | `axis.ledger.witness_refused` | The witness refused a checkpoint (a 4xx): `seq`, `alarm`, `detail`. Submission stops until restart. No answer, or a 5xx from it or a proxy, is not a refusal: the same checkpoint is sent again, by the timed ticks after 30 s doubling to at most 300 s, and by the next revoke at once |
-| `axis.ledger.witness_unreachable` | Start could not ask the witness for its latest checkpoint: `error`. Production then refuses to start unless `LEDGER_ROLLBACK_OVERRIDE` names a reason |
+| `axis.ledger.witness_unreachable` | Start could not ask the witness for its latest checkpoint: `error`. Production then refuses to start without IT's recovery (`LEDGER_RECOVERY_FILE`) |
 | `axis.ledger.witness_untrusted` | A witness answer was not cosigned by `LEDGER_WITNESS_PUBKEY_FILE`: `seq`. At start, production then refuses as above |
 | `axis.ledger.revoke_unwitnessed` | A revoke's checkpoint was not acknowledged by the witness, or could not be made (the TPM did not sign; `seq` is then null): `seq`, `authority_size`, `error`. The revoke holds regardless; the checkpoint is sent, or made, with the next ones |
 | `axis.gateway.layout` | A gateway started as a program: `layout` (`system` or `user`), `uid`, `code_root`. `user` is a run the desk user could change (`shared/gas_layout.js`) |

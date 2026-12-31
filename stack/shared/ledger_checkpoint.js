@@ -42,6 +42,8 @@ import { signerFromEnv, verifySignature } from "./ledger_signer.js";
 
 export const CHECKPOINT_KIND = "gas.ledger.checkpoint";
 export const CHECKPOINT_VERSION = 1;
+/** IT's recovery of a ledger, signed on the witness host (witness/core.js recover). */
+export const RECOVERY_KIND = "gas.ledger.recovery";
 
 export const CHECKPOINT_LOGS = {
   authority: { table: "authority_log", key: "seq", leaf: "record" },
@@ -159,11 +161,33 @@ export function cosignatureOk(witnessPublicKeyPem, witnessed, { ledger_id, seq, 
   if (!s || s.kind !== "gas.ledger.cosignature" || s.ledger_id !== ledger_id || s.seq !== seq || s.body_hash !== body_hash) {
     return false;
   }
+  return witnessSigned(witnessPublicKeyPem, s, witnessed.signature);
+}
+
+function witnessSigned(witnessPublicKeyPem, statement, signature) {
   try {
-    return verify(null, Buffer.from(canonicalJson(s), "utf8"), createPublicKey(witnessPublicKeyPem), Buffer.from(String(witnessed.signature || ""), "base64"));
+    return verify(null, Buffer.from(canonicalJson(statement), "utf8"), createPublicKey(witnessPublicKeyPem), Buffer.from(String(signature || ""), "base64"));
   } catch {
     return false;
   }
+}
+
+/**
+ * Why `recovery` ({statement, signature} from witness-admin recover) does not
+ * let this ledger start, or null: it must be signed by the pinned witness
+ * key, name this ledger and the last checkpoint it holds (`seq`, `body_hash`;
+ * 0 and null for none), and be unexpired at `now`.
+ */
+export function recoveryProblem(witnessPublicKeyPem, recovery, { ledger_id, seq, body_hash, now }) {
+  if (recovery?.unreadable) return `cannot read it: ${recovery.unreadable}`;
+  const s = recovery?.statement;
+  if (!s || s.kind !== RECOVERY_KIND || typeof s.recovery_id !== "string" || !s.recovery_id) return "it is not a recovery statement";
+  if (!witnessPublicKeyPem) return "no witness key is pinned (LEDGER_WITNESS_PUBKEY_FILE) to check it with";
+  if (!witnessSigned(witnessPublicKeyPem, s, recovery.signature)) return "it is not signed by the pinned witness key";
+  if (s.ledger_id !== ledger_id) return `it is for ledger ${s.ledger_id}`;
+  if (s.seq !== seq || (s.body_hash ?? null) !== (body_hash ?? null)) return `it names checkpoint ${s.seq}; this ledger ends at checkpoint ${seq}`;
+  if (!(typeof s.expires_at === "number" && now < s.expires_at)) return "it has expired";
+  return null;
 }
 
 /** HTTP client for the witness (stack/witness/witnessd.mjs). */
@@ -289,6 +313,8 @@ export class LedgerCheckpointer {
     this.#now = now;
     this.#stmts = {
       last: db.prepare("SELECT seq, body, body_hash, signature FROM ledger_checkpoints ORDER BY seq DESC LIMIT 1"),
+      meta: db.prepare("SELECT value FROM ledger_meta WHERE key = ?"),
+      setMeta: db.prepare("INSERT INTO ledger_meta (key, value) VALUES (?, ?)"),
       at: db.prepare("SELECT seq, body, body_hash, signature, witnessed_at FROM ledger_checkpoints WHERE seq = ?"),
       all: db.prepare("SELECT seq, body, body_hash FROM ledger_checkpoints ORDER BY seq"),
       insert: db.prepare(
@@ -338,11 +364,19 @@ export class LedgerCheckpointer {
   /**
    * Check the ledger against its own tiles and checkpoints, then against the
    * witness. With enforce, a rollback, fork or rewrite throws (production
-   * refuses to start) unless rollbackOverride names a reason, which is recorded;
-   * so does a witness that cannot vouch for the ledger (unreachable, or an
-   * answer the pinned witness key did not cosign).
+   * refuses to start), and so does a witness that cannot vouch for the ledger
+   * (unreachable, or an answer the pinned witness key did not cosign), unless
+   * `recovery`, a statement IT signed on the witness host, is for this ledger
+   * as it is now (recoveryProblem) and was not used on it before; it is then
+   * recorded as used. With enforce, rollbackOverride is refused: anyone who
+   * sets the writer's environment could name one. Without enforce it is only
+   * recorded.
    */
-  async start({ enforce = false, rollbackOverride = "" } = {}) {
+  async start({ enforce = false, rollbackOverride = "", recovery = null } = {}) {
+    const override = String(rollbackOverride || "").trim();
+    if (enforce && override) {
+      throw new Error("LEDGER_ROLLBACK_OVERRIDE is refused in production: IT recovers the ledger on the witness host (witness-admin recover)");
+    }
     const problems = this.#checkLocal();
     const witness = await this.#syncWitness();
     const all = [...problems, ...witness.problems];
@@ -350,11 +384,8 @@ export class LedgerCheckpointer {
     if (all.length) {
       this.#emit("axis.ledger.integrity", { ledger_id: this.#ledgerId, problems: all });
       this.#log(`ledger integrity: ${all.join("; ")}`);
-      const override = String(rollbackOverride || "").trim();
-      if (enforce && !override) {
-        throw new Error(`ledger integrity: ${all.join("; ")}`);
-      }
-      if (override) this.#emit("axis.ledger.rollback_override", { ledger_id: this.#ledgerId, reason: override, problems: all });
+      if (enforce) this.#recover(recovery, all);
+      else if (override) this.#emit("axis.ledger.rollback_override", { ledger_id: this.#ledgerId, reason: override, problems: all });
     }
     this.#auditStep(Math.max(this.#auditRows, 100_000));
     await this.tick("start");
@@ -365,6 +396,33 @@ export class LedgerCheckpointer {
       this.#timer.unref?.();
     }
     return { ok: all.length === 0, problems: all };
+  }
+
+  /** Start despite `problems` only on IT's recovery for this ledger as it is now; throws otherwise. */
+  #recover(recovery, problems) {
+    const last = this.#lastCheckpoint();
+    const at = { ledger_id: this.#ledgerId, seq: last?.seq ?? 0, body_hash: last?.body_hash ?? null };
+    let why = recovery ? recoveryProblem(this.#witnessKey, recovery, { ...at, now: this.#now() }) : null;
+    const used = `recovery:${recovery?.statement?.recovery_id}`;
+    if (recovery && !why && this.#stmts.meta.get(used)) why = "it was already used on this ledger";
+    if (!recovery || why) {
+      const hash = at.seq ? ` --body-hash ${at.body_hash}` : "";
+      throw new Error(
+        `ledger integrity: ${problems.join("; ")}. ` +
+          (why ? `LEDGER_RECOVERY_FILE is refused: ${why}. ` : "") +
+          `IT recovers it on the witness host: witness-admin recover --ledger ${at.ledger_id} --seq ${at.seq}${hash} --by <you> --reason <why>`,
+      );
+    }
+    const s = recovery.statement;
+    this.#stmts.setMeta.run(used, JSON.stringify({ at: this.#now(), seq: at.seq }));
+    this.#emit("axis.ledger.rollback_override", {
+      ledger_id: this.#ledgerId,
+      reason: s.reason,
+      problems,
+      recovery_id: s.recovery_id,
+      by: s.by,
+    });
+    this.#log(`ledger: started on IT's recovery ${s.recovery_id} (${s.by}: ${s.reason})`);
   }
 
   #checkLocal() {
@@ -807,8 +865,19 @@ export function ledgerCheckpointsFromEnv({ sink, env = process.env, log = () => 
     log,
     emit,
   });
-  const ready = checkpointer.start({ enforce, rollbackOverride: env.LEDGER_ROLLBACK_OVERRIDE || "" });
+  const ready = checkpointer.start({ enforce, rollbackOverride: env.LEDGER_ROLLBACK_OVERRIDE || "", recovery: recoveryFromEnv(env) });
   return { checkpointer, ready };
+}
+
+/** LEDGER_RECOVERY_FILE's statement; `unreadable` says why when it cannot be read. */
+function recoveryFromEnv(env) {
+  const path = String(env.LEDGER_RECOVERY_FILE || "").trim();
+  if (!path) return null;
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch (e) {
+    return { unreadable: `${path}: ${e.message || e}` };
+  }
 }
 
 /**
