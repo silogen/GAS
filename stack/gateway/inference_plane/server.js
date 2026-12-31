@@ -955,6 +955,7 @@ export function createInferenceProxy({
     let nativeCalls = [];
     let parsed = { completionText: "", promptTokens: null, completionTokens: null, stopReason: null, toolUseIds: [] };
     let providerRefusal = null;
+    let streamError = false;
 
     // A usage-policy refusal arrives as one JSON 400, not a stream. Read it
     // before anything is written, keep the status, and send one line instead
@@ -1005,6 +1006,7 @@ export function createInferenceProxy({
         clientBody = openAISSEtoAnthropic(oaiRaw, reqInfo.model, meta);
         parsed = parseAnthropicSSE(clientBody);
         if (!parsed.completionText && meta.completionText) parsed.completionText = meta.completionText;
+        streamError = meta.failed === true;
       } else {
         let oai = {};
         try { oai = JSON.parse(oaiRaw || "{}"); } catch { /* best-effort */ }
@@ -1081,7 +1083,7 @@ export function createInferenceProxy({
     }
 
     const durationMs = Date.now() - started;
-    const decision = upstream.status < 400 ? "allow" : "unknown";
+    const decision = upstream.status < 400 && !streamError ? "allow" : "unknown";
     const gpu = gpuBlock(gpuStart, onLocalGpu ? sampleGpu() : null, durationMs);
 
     emitLlmRequest({

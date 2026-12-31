@@ -29,6 +29,39 @@ test("anthropicToOpenAI: system as block array is flattened", () => {
   assert.match(oai.messages[0].content, /sys A[\s\S]*sys B/);
 });
 
+test("anthropicToOpenAI: system messages inside `messages` leave a single leading system message", () => {
+  const oai = anthropicToOpenAI(
+    {
+      system: "base",
+      messages: [
+        { role: "system", content: [{ type: "text", text: "# Environment" }] },
+        { role: "user", content: "fix it" },
+        { role: "assistant", content: "ok" },
+        { role: "system", content: "reminder" },
+      ],
+    },
+    "m",
+  );
+  assert.deepEqual(oai.messages.map((x) => x.role), ["system", "user", "assistant", "user"]);
+  assert.match(oai.messages[0].content, /base[\s\S]*# Environment/);
+  assert.equal(oai.messages[3].content, "reminder");
+
+  const bare = anthropicToOpenAI(
+    {
+      messages: [
+        { role: "system", content: [{ type: "image" }] },
+        { role: "system", content: "# Environment" },
+        { role: "user", content: "fix it" },
+      ],
+    },
+    "m",
+  );
+  assert.deepEqual(bare.messages, [
+    { role: "system", content: "# Environment" },
+    { role: "user", content: "fix it" },
+  ]);
+});
+
 test("anthropicToOpenAI: tools -> OpenAI function schema", () => {
   const oai = anthropicToOpenAI(
     {
@@ -118,6 +151,39 @@ test("openAISSEtoAnthropic: text stream -> Anthropic SSE events", () => {
   assert.match(out, /"stop_reason":"end_turn"/);
   assert.match(out, /"output_tokens":1/);
   assert.match(out, /event: message_stop/);
+});
+
+test("openAISSEtoAnthropic: an error event in the stream becomes an Anthropic error, not an empty reply", () => {
+  const sse = [
+    'data: {"id":"m3","choices":[{"delta":{"content":"par"}}]}',
+    'data: {"error":{"code":500,"message":"System message must be at the beginning.","type":"server_error"}}',
+    "",
+  ].join("\n");
+  const meta = {};
+  const out = openAISSEtoAnthropic(sse, "claude", meta);
+  assert.match(out, /^event: message_start/);
+  assert.match(out, /event: error\ndata: \{"type":"error","error":\{"type":"api_error","message":"System message must be at the beginning\."\}\}\n\n$/);
+  assert.doesNotMatch(out, /content_block_start|message_delta|message_stop/);
+  assert.equal(meta.error, "System message must be at the beginning.");
+  assert.equal(meta.completionText, "");
+
+  const plain = openAISSEtoAnthropic('data: {"error":"context size exceeded"}\n', "claude");
+  assert.match(plain, /"type":"api_error","message":"context size exceeded"/);
+});
+
+test("openAISSEtoAnthropic: an error without a usable message still fails, with a default message; error null does not", () => {
+  const tool = 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"run","arguments":"{\\"cmd\\":"}}]}}]}';
+  for (const error of ['{"message":""}', "{}", '{"message":{"a":1}}', '""', "0"]) {
+    const meta = {};
+    const out = openAISSEtoAnthropic(`${tool}\ndata: {"error":${error}}\n`, "claude", meta);
+    assert.equal(meta.failed, true, error);
+    assert.match(out, /"type":"api_error","message":"the local model server reported an error"/, error);
+    assert.doesNotMatch(out, /tool_use|message_stop/, error);
+  }
+  const meta = {};
+  const out = openAISSEtoAnthropic('data: {"error":null,"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n', "claude", meta);
+  assert.equal(meta.failed, undefined);
+  assert.match(out, /"text":"ok"[\s\S]*event: message_stop/);
 });
 
 test("openAISSEtoAnthropic: tool_call stream -> tool_use content block", () => {

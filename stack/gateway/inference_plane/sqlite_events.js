@@ -351,8 +351,9 @@ function lineageJoin(identity, lineage) {
 
 /** One event per LLM call through the proxy.
  *  `decision` is the proxy's final disposition:
- *    allow   — forwarded and completed (upstream status < 400)
- *    unknown — upstream error / no status observed
+ *    allow   — forwarded and completed (upstream status < 400, and no error
+ *              event in a translated local stream)
+ *    unknown — upstream error (such an error event included) / no status observed
  *    refused — not forwarded: request.refusal says why. ungoverned_tool: the
  *              session called a tool it was not offered (GAS_UNGOVERNED_TOOLS=refuse);
  *              harness_release: the harness release may not run here
