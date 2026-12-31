@@ -29,6 +29,7 @@ import { fileURLToPath } from "node:url";
 
 import { authorityDigest } from "./authority_manifest.js";
 import { assertCatalogCapabilities, composePolicyText, loadCapabilities } from "./axis_capabilities.js";
+import { gpuDeviceProblem } from "./gpu_devices.js";
 import { normalizeAxis } from "./catalog.js";
 import { digestFile, digestText, productionAbortIfDigestMismatch } from "./policy_digest.js";
 
@@ -132,7 +133,8 @@ export function selectPolicyForEnvelope(envelope, env = process.env, { defaultPo
  * composedPolicyDir; when they cannot be applied (the capability file fails
  * its pin, a name is undefined) a lease granted its own gets ReadOnly without
  * them, and one granted none keeps its envelope's policy.
- * `policy` is null when even ReadOnly fails its pin: refuse the call.
+ * `policy` is null if even ReadOnly fails its pin, or a lease asks for GPU
+ * passthrough in a session sandbox: refuse the call.
  * `write: false` gives the digest without writing the composed file (its
  * `policy` is then null).
  */
@@ -144,6 +146,11 @@ export function selectPolicyForLease(lineage, env = process.env, { write = true 
   const names = caps.ok ? [...own, ...caps.everyLease] : own;
   if (names.length === 0) return sel;
   if (caps.ok) {
+    // SANDBOX_SOCKET routes tool calls through the helper, even with a host
+    // harness. Do not send a GPU policy there, including for a carried lease.
+    if (env.SANDBOX_SOCKET && names.some((name) => caps.defs.get(name)?.gpu_passthrough)) {
+      return { policy: null, policyDigest: null, envelope: DEFAULT_ENVELOPE, verified: false, reason: "gpu_passthrough_requires_host_axis" };
+    }
     try {
       const text = composePolicyText(readFileSync(sel.policy, "utf8"), names, caps.defs, {
         envelope: sel.envelope,
@@ -160,12 +167,30 @@ export function selectPolicyForLease(lineage, env = process.env, { write = true 
   return { ...ro, verified: false, reason: caps.ok ? "capabilities_invalid" : caps.reason };
 }
 
-/** Throws unless this platform's capability file passes its pin and defines
- *  every capability `catalog` names (assertCatalogCapabilities). */
-export function assertCatalogCapabilitiesFromEnv(catalog, env = process.env) {
+/** A catalog requiring GPU passthrough must not start on the session sandbox. */
+export class GpuPassthroughBackendError extends Error {}
+
+/** Check the capability file's pin, and the catalog's grants against the
+ * configured execution backend and, for a GPU, this host's devices. */
+export function assertCatalogCapabilitiesFromEnv(catalog, env = process.env, { gpuProblem = gpuDeviceProblem } = {}) {
   const caps = loadCapabilities(policyDir(env), env);
   if (!caps.ok) throw new Error(`axis-capabilities ${caps.reason}${caps.error ? `: ${caps.error}` : ""}`);
+  if (env.SANDBOX_SOCKET) {
+    // Check this even if another row has a capability error that dev mode
+    // would otherwise log and tolerate.
+    for (const row of catalog?.rows ?? []) {
+      const gpu = normalizeAxis(row.axis).find((name) => caps.defs.get(name)?.gpu_passthrough);
+      if (gpu) throw new GpuPassthroughBackendError(`catalog ${row.label}: ${gpu} requires host AXIS; calls use the session sandbox`);
+    }
+  }
   assertCatalogCapabilities(catalog, caps.defs);
+  for (const row of catalog?.rows ?? []) {
+    for (const name of normalizeAxis(row.axis)) {
+      const def = caps.defs.get(name);
+      const problem = def?.gpu_passthrough ? gpuProblem(def.devices) : null;
+      if (problem) throw new Error(`catalog ${row.label}: ${name} cannot be granted on this host: ${problem}`);
+    }
+  }
 }
 
 /** Where composed lease policies live: beside the audit DB, outside the state

@@ -155,6 +155,19 @@ per-call control that does.
   codename beside an error string reaches the provider once sent. Only the approver, where the row or the taint holds the
   query, and the provider's terms on what it keeps, stand there; every query
   is in the ledger, redacted.
+- **What a call does with the GPU.** A catalog row that grants `gpu` (no
+  shipped row does; host AXIS only, never on a ReadOnly row) lets its calls
+  open `/dev/kfd` and the render node read-write, so they reach the host's
+  `amdgpu` driver directly: a bug there is a way out of AXIS that seccomp and
+  Landlock do not close. The GPU is shared with the desktop and with every
+  other lease that has it, and no lease limit covers it: a call can fill its
+  memory, keep it busy, or hang it for all of them, and GAS neither meters
+  this nor checks what the driver leaves in GPU memory between processes.
+  Taint does not take the GPU away. A tainted session keeps its local
+  commands, and a GPU job after reading a page is ordinary work; the GPU adds
+  no network and no writable path to what those commands have. So a row that
+  grants `gpu` trusts what a tainted session may run with the driver: leave it
+  out where that is too much, or give it to a row that needs approval.
 - **State inside a lease.** Files a call writes to its lease directory are
   visible to the next call of the same lease by design. Separation between
   leases comes from per-lease directories, inbox delivery that a lease cannot

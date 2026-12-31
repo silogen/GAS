@@ -220,7 +220,7 @@ import {
 import { applySessionDefault, consultConfig, consultFromVerdict, consultSummary, createPromptConsult } from "../shared/admit_consult.js";
 import { chainRuleIds, createDefenseClawSession } from "../shared/admission/session.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
-import { ENVELOPE, assertCatalogCapabilitiesFromEnv, normalizeEnvelope, selectPolicyForLease } from "../shared/envelope_policy.js";
+import { ENVELOPE, GpuPassthroughBackendError, assertCatalogCapabilitiesFromEnv, normalizeEnvelope, selectPolicyForLease } from "../shared/envelope_policy.js";
 import { authorityCatalog, leaseRows, parseStamp, toolId } from "../shared/authority_epoch.js";
 import { policyTracker, rulesDigest, rulesPathFromEnv } from "../shared/policy_versions.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
@@ -401,6 +401,18 @@ export function createUnifiedGateway({
   // The harness conversation this session continues, as the launcher named it;
   // null when it did not, so no taint is taken as out of its reach.
   const harnessConversation = safeConversationId(env.GAS_HARNESS_CONVERSATION_ID);
+  const log = createDebugLog({ path: debugLogPath(cfg.auditDb, env), prefix: "[gateway]", session: identity.session });
+  // Every turn, session admit, and run in this process uses this one copy.
+  const gatewayCatalog = loadPinnedCatalog(env, { log });
+  const catalogPath = catalogPathFromEnv(env);
+  try {
+    if (gatewayCatalog) assertCatalogCapabilitiesFromEnv(gatewayCatalog, env);
+  } catch (e) {
+    // An unsupported GPU backend always refuses to start. Dev can still use
+    // the ReadOnly floor for other invalid capabilities, as before.
+    if (isProduction(env) || e instanceof GpuPassthroughBackendError) throw e;
+    log("catalog AXIS capabilities:", e.message || e);
+  }
   // GAS_BROKER_SOCKET: the broker process owns the ledger and this daemon never
   // opens it; AUDIT_DB then only places the state root, wallet and fallback.
   const sink =
@@ -412,7 +424,6 @@ export function createUnifiedGateway({
   const fallback = new JsonlFallbackSink({ filePath: defaultFallbackPath(cfg.auditDb) });
   const stopExpiryWatcher = startExpiryWatcher(() => sink.leases());
   const turnState = new TurnEnvelopeState();
-  const log = createDebugLog({ path: debugLogPath(cfg.auditDb, env), prefix: "[gateway]", session: identity.session });
   if (cfg.fileTools && !exec && !fileToolsRunnable(env)) {
     cfg.fileTools = false;
     log(`file tools not offered: calls run on host AXIS here, and it has no ${PYTHON} (GAS_FILE_TOOLS=off silences this)`);
@@ -465,9 +476,6 @@ export function createUnifiedGateway({
   if (cfg.modelAuth === "token" && String(env.GATEWAY_MODEL_AUTH || "").trim() === "off") {
     log("GATEWAY_MODEL_AUTH=off ignored: under production, in a subagent's session and behind a session door, model calls always need the session's token");
   }
-  // Every turn, session admit, and run in this process uses this one copy.
-  const gatewayCatalog = loadPinnedCatalog(env, { log });
-  const catalogPath = catalogPathFromEnv(env);
   // Without a broker this process is the ledger's writer: it grants under the
   // catalog it verified, narrowed by any later edit of the file, and checks
   // the leases it finds against it first (shared/authority_epoch.js).
@@ -493,14 +501,6 @@ export function createUnifiedGateway({
     });
   } else if (String(env.LEDGER_SIGNER || "").trim()) {
     log("ledger: LEDGER_SIGNER is set but the broker checkpoints this ledger; ignored here");
-  }
-  // A row naming a capability this platform does not define: production refuses
-  // to start; otherwise such a lease runs under ReadOnly, call by call.
-  try {
-    if (gatewayCatalog) assertCatalogCapabilitiesFromEnv(gatewayCatalog, env);
-  } catch (e) {
-    if (isProduction(env)) throw e;
-    log("catalog AXIS capabilities:", e.message || e);
   }
   // GAS_NATIVE_FILE_TOOLS=staged: what Claude Code writes for itself in the
   // project, kept beside the catalog by its owner (shared/native_baseline.js).

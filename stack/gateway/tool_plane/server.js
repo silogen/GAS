@@ -72,7 +72,7 @@ import {
   stateRootFromAuditDb,
   tmpPath,
 } from "../../shared/state_namespace.js";
-import { assertCatalogCapabilitiesFromEnv, policyDir, selectPolicyForLease } from "../../shared/envelope_policy.js";
+import { GpuPassthroughBackendError, assertCatalogCapabilitiesFromEnv, policyDir, selectPolicyForLease } from "../../shared/envelope_policy.js";
 import { enforceLayout } from "../../shared/gas_layout.js";
 
 let profile;
@@ -104,14 +104,6 @@ const sessionIds = sessionHarness({ env: process.env, auditDb: process.env.AUDIT
 // Reads the per-turn trace the inference proxy writes to the shared statefile so
 // tool calls carry the same trace_id as the turn's LLM calls.
 const traceReader = new TraceReader(identity.session, process.env);
-const sink =
-  brokerLedgerFromEnv(process.env, { production: profile === "production" }) ??
-  new SqliteEventSink({ dbPath: cfg.auditDb });
-const fallback = new JsonlFallbackSink({
-  filePath: defaultFallbackPath(cfg.auditDb),
-});
-startExpiryWatcher(() => sink.leases());
-
 const log = createDebugLog({ path: debugLogPath(cfg.auditDb, process.env), prefix: "[axis-mcp]", session: identity.session });
 if (standingIntent.length) {
   log(
@@ -132,8 +124,17 @@ try {
   if (gatewayCatalog) assertCatalogCapabilitiesFromEnv(gatewayCatalog, process.env);
 } catch (e) {
   log("catalog AXIS capabilities:", e.message || e);
+  if (e instanceof GpuPassthroughBackendError) process.exit(2);
 }
 const roleHelp = catalogRoleHelp(gatewayCatalog);
+
+const sink =
+  brokerLedgerFromEnv(process.env, { production: profile === "production" }) ??
+  new SqliteEventSink({ dbPath: cfg.auditDb });
+const fallback = new JsonlFallbackSink({
+  filePath: defaultFallbackPath(cfg.auditDb),
+});
+startExpiryWatcher(() => sink.leases());
 
 // SANDBOX_SOCKET: run admitted commands in this session's sandbox behind the
 // session-sandbox helper instead of host AXIS, each lease in its own

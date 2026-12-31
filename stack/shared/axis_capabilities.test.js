@@ -19,7 +19,7 @@ import {
   rowCapabilities,
 } from "./axis_capabilities.js";
 import { assertCatalog } from "./catalog.js";
-import { selectPolicyForLease } from "./envelope_policy.js";
+import { assertCatalogCapabilitiesFromEnv, selectPolicyForLease } from "./envelope_policy.js";
 import { digestFile } from "./policy_digest.js";
 
 const HALO = fileURLToPath(new URL("../platforms/halo/", import.meta.url));
@@ -27,7 +27,8 @@ const DEFS = capabilityDefinitions({
   version: 1,
   capabilities: {
     rocm: { read_only: ["/opt/rocm"] },
-    gpu: { devices: ["/dev/kfd", "/dev/dri"], read_only: ["/sys/class/kfd"] },
+    gpu: { devices: ["/dev/kfd", "/dev/dri"], read_only: ["/sys/class/kfd"], gpu_passthrough: true },
+    dri: { devices: ["/dev/dri"] },
   },
 });
 
@@ -35,8 +36,9 @@ function row(over) {
   return { role_id: 0, label: "Testing", description: "d", envelope: "ExecuteLocal", project: "local", approval: "allow", egress: [], ...over };
 }
 
-test("a capability may add only read-only paths and devices under /dev", () => {
-  assert.deepEqual(DEFS.get("gpu"), { read_only: ["/sys/class/kfd"], devices: ["/dev/kfd", "/dev/dri"] });
+test("a capability may add only read-only paths, devices under /dev and with them GPU passthrough", () => {
+  assert.deepEqual(DEFS.get("gpu"), { read_only: ["/sys/class/kfd"], devices: ["/dev/kfd", "/dev/dri"], gpu_passthrough: true });
+  assert.deepEqual(DEFS.get("rocm"), { read_only: ["/opt/rocm"], devices: [], gpu_passthrough: false });
   const bad = [
     [{ version: 2, capabilities: {} }, /version 1/],
     [{ version: 1, capabilities: { x: { deny: ["/srv"] } } }, /deny is not allowed/],
@@ -48,6 +50,11 @@ test("a capability may add only read-only paths and devices under /dev", () => {
     [{ version: 1, capabilities: { x: { read_only: ["/opt/../home"] } } }, /plain absolute/],
     [{ version: 1, capabilities: { x: { devices: ["/opt/rocm"] } } }, /under \/dev\//],
     [{ version: 1, capabilities: { x: {} } }, /grants nothing/],
+    [{ version: 1, capabilities: { x: { gpu_passthrough: true } } }, /grants nothing/],
+    [{ version: 1, capabilities: { x: { read_only: ["/opt/rocm"], gpu_passthrough: true } } }, /gpu_passthrough needs devices/],
+    [{ version: 1, capabilities: { x: { devices: ["/dev/kfd"], gpu_passthrough: false } } }, /gpu_passthrough may only be true/],
+    [{ version: 1, capabilities: { x: { devices: ["/dev/kfd"], gpu_passthrough: "yes" } } }, /gpu_passthrough may only be true/],
+    [{ version: 1, capabilities: { x: { devices: ["/dev/kfd"], amd: { gpu_passthrough: true } } } }, /amd is not allowed/],
     [{ version: 1, capabilities: { Bad_Name: { read_only: ["/opt"] } } }, /not a capability name/],
   ];
   for (const [doc, pattern] of bad) assert.throws(() => capabilityDefinitions(doc), pattern);
@@ -56,7 +63,12 @@ test("a capability may add only read-only paths and devices under /dev", () => {
 test("the platform's capability file loads against its pin; a changed or unpinned one does not", async () => {
   const halo = loadCapabilities(HALO);
   assert.equal(halo.ok, true, halo.reason);
-  assert.deepEqual([...halo.defs.keys()].sort(), ["rocm"]);
+  assert.deepEqual([...halo.defs.keys()].sort(), ["gpu", "rocm"]);
+  assert.deepEqual(halo.defs.get("gpu"), {
+    read_only: ["/sys/devices/virtual/kfd/kfd", "/sys/module/amdgpu"],
+    devices: ["/dev/kfd", "/dev/dri/renderD128"],
+    gpu_passthrough: true,
+  });
   const dir = await mkdtemp(join(tmpdir(), "axis-caps-"));
   try {
     assert.deepEqual(loadCapabilities(dir), { ok: true, reason: "none", defs: new Map(), everyLease: [], digest: null });
@@ -77,6 +89,30 @@ test("a catalog row names only defined capabilities, and none with devices on Re
     () => assertCatalogCapabilities({ rows: [row({ envelope: "ReadOnly", axis: ["gpu"] })] }, DEFS),
     /grants devices, which a ReadOnly row cannot have/,
   );
+});
+
+test("the catalog refuses GPU passthrough when tool calls use the session sandbox", () => {
+  const host = { AXIS_POLICY_DIR: HALO };
+  const sandbox = { ...host, SANDBOX_SOCKET: "/run/gas-sandbox/helper.sock", HARNESS_IN_VM: "0" };
+  const gpu = { rows: [row({ axis: ["gpu", "rocm"] })] };
+  const mixed = { rows: [row({ label: "Other", axis: ["unknown"] }), ...gpu.rows] };
+  assert.doesNotThrow(() => assertCatalogCapabilitiesFromEnv(gpu, host, { gpuProblem: () => null }));
+  assert.throws(() => assertCatalogCapabilitiesFromEnv(gpu, sandbox), /Testing: gpu.*requires host AXIS/);
+  assert.throws(() => assertCatalogCapabilitiesFromEnv(mixed, sandbox), /Testing: gpu.*requires host AXIS/);
+  assert.doesNotThrow(() => assertCatalogCapabilitiesFromEnv({ rows: [row({ axis: ["rocm"] })] }, sandbox));
+});
+
+test("the catalog refuses a GPU this host does not have, naming the row and why; other rows ask for none", () => {
+  const env = { AXIS_POLICY_DIR: HALO };
+  const asked = [];
+  const gpuProblem = (devices) => {
+    asked.push(devices);
+    return "/dev/kfd is not there";
+  };
+  const gpu = { rows: [row({ axis: ["gpu", "rocm"] })] };
+  assert.throws(() => assertCatalogCapabilitiesFromEnv(gpu, env, { gpuProblem }), /catalog Testing: gpu cannot be granted on this host: \/dev\/kfd is not there/);
+  assert.deepEqual(asked, [["/dev/kfd", "/dev/dri/renderD128"]]);
+  assert.doesNotThrow(() => assertCatalogCapabilitiesFromEnv({ rows: [row({ axis: ["rocm"] })] }, env, { gpuProblem }));
 });
 
 test("the catalog's axis is a list of capability names, sorted and unique", () => {
@@ -106,11 +142,58 @@ test("composition adds the capabilities' paths to the envelope policy and nothin
   assert.deepEqual(doc.filesystem.deny, was.filesystem.deny);
   assert.deepEqual(doc.network, was.network);
   assert.deepEqual(doc.process, was.process);
+  assert.deepEqual(doc.amd, { gpu_passthrough: true });
+  assert.equal(parseYaml(composePolicyText(base, ["rocm"], DEFS, { envelope: "ExecuteLocal" })).amd, undefined);
+  assert.equal(parseYaml(composePolicyText(base, ["dri"], DEFS, { envelope: "ExecuteLocal" })).amd, undefined, "devices alone pass no GPU through");
 
   const ro = parseYaml(composePolicyText(await readFile(join(HALO, "axis-policy-readonly.yaml"), "utf8"), ["gpu"], DEFS, { envelope: "ReadOnly" }));
   assert.equal(ro.filesystem.read_write.includes("/dev/kfd"), false);
   assert.equal(ro.filesystem.read_only.includes("/sys/class/kfd"), true);
+  assert.equal(ro.amd, undefined, "no GPU passthrough on ReadOnly");
   assert.throws(() => composePolicyText(base, ["logs"], DEFS, { envelope: "ExecuteLocal" }), /unknown AXIS capability logs/);
+});
+
+test("on Halo a lease granted gpu runs with the GPU's devices and passthrough, and a ReadOnly one without them", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "axis-gpu-"));
+  try {
+    const env = { AXIS_POLICY_DIR: HALO, AUDIT_DB: join(dir, "audit.db") };
+    const gpu = selectPolicyForLease({ envelope: "ExecuteLocal", axis: ["gpu", "rocm"] }, env);
+    assert.equal(gpu.verified, true, gpu.reason);
+    assert.deepEqual(gpu.axis, ["gpu", "rocm"]);
+    const doc = parseYaml(await readFile(gpu.policy, "utf8"));
+    assert.deepEqual(doc.amd, { gpu_passthrough: true });
+    for (const p of ["/dev/kfd", "/dev/dri/renderD128"]) assert.ok(doc.filesystem.read_write.includes(p), p);
+    assert.equal(doc.filesystem.read_write.includes("/dev/dri"), false, "the render node, not the display node beside it");
+    for (const p of ["/opt/rocm", "/sys/devices/virtual/kfd/kfd", "/sys/module/amdgpu"]) assert.ok(doc.filesystem.read_only.includes(p), p);
+
+    const ro = selectPolicyForLease({ envelope: "ReadOnly", axis: ["gpu"] }, env);
+    const roDoc = parseYaml(await readFile(ro.policy, "utf8"));
+    assert.equal(roDoc.amd, undefined);
+    assert.equal((roDoc.filesystem.read_write ?? []).includes("/dev/kfd"), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the session sandbox cannot select a GPU policy even for an already granted lease", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "axis-gpu-sandbox-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const env = {
+    AXIS_POLICY_DIR: HALO,
+    AUDIT_DB: join(dir, "audit.db"),
+    SANDBOX_SOCKET: "/run/gas-sandbox/helper.sock",
+  };
+  const lease = { envelope: "ExecuteLocal", axis: ["gpu", "rocm"] };
+  for (const write of [true, false]) {
+    const gpu = selectPolicyForLease(lease, env, { write });
+    assert.equal(gpu.verified, false);
+    assert.equal(gpu.reason, "gpu_passthrough_requires_host_axis");
+    assert.equal(gpu.policy, null);
+    assert.equal(gpu.policyDigest, null);
+  }
+  const rocm = selectPolicyForLease({ ...lease, axis: ["rocm"] }, env);
+  assert.equal(rocm.verified, true, rocm.reason);
+  assert.deepEqual(rocm.axis, ["rocm"]);
 });
 
 test("every_lease names defined capabilities that grant no devices", () => {
