@@ -75,8 +75,13 @@ function printProposal(p, { whole = false } = {}) {
       return true;
     }
     console.log(`    action: ${shown(JSON.stringify(c))}`);
-    const scope = c.reason === "not_in_row" ? "this tool on this row and the listed exceptions" : "these destination exceptions for this tool and row";
-    console.log(`    Allows ${scope} for the rest of this turn under the same lease and policy, including calls with different arguments.`);
+    if (c.reason === "not_in_row") {
+      console.log("    Allows this tool on this row for the REST OF THIS SESSION, in later turns too, including calls with different arguments, without asking again.");
+      console.log("    It ends with the session, after 24 hours, when the row changes, or when the session reads (more) untrusted content.");
+      if (c.destinations?.length) console.log("    The listed destination exceptions are for the rest of this turn only.");
+    } else {
+      console.log("    Allows these destination exceptions for this tool and row for the rest of this turn under the same lease and policy, including calls with different arguments.");
+    }
     printRequester(p.requester);
     printTaint(p.taint, p.approval_id, p.kind);
     console.log(`    approve with: gas-approve approve ${p.approval_id} ${p.call_digest}`);

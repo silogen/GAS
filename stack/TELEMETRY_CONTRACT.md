@@ -761,16 +761,32 @@ arguments or the result.
 
 With `GAS_ROW_DESTINATIONS=on` and a catalog whose rows name `tools`, two more
 reasons refuse a call: `not_in_row` (no lease of the turn has rows that all
-name the tool, and no approver added one) and `destination_held` (a
+name the tool, and no approver added it) and `destination_held` (a
 destination was held and not approved, or the destination was malformed).
-Adding a row grants only the reviewed tool. After two refusals to add the same tool in a turn, its call
+An approver adds only the reviewed tool, under a row that grants it and is not
+`require_approval` (such a row is never offered): the approval is recorded
+with the broker (`axis.approval.recorded` with `tool`, §3.12), which then
+grants that tool under each turn lease of the session, `by` `approved_row`,
+without asking again, while the row's grant is unchanged, the session's work
+root is live and the record is under 24 hours old. It counts only for the
+session it was given in, not for a later one on the same work. A yes given
+before the session read untrusted content does not count while it is tainted:
+the approver is asked again and shown the taint, and that yes counts until
+more untrusted content is read. No lease is minted for it. The yes counts once
+the gateway that asked takes it (`axis.approval.used`, `use` `outside_tool`):
+one that comes after the gateway stopped waiting (`GAS_HOLD_WAIT_S`, when the
+request also ends at the approver), or that another approver's no overruled,
+grants nothing. A yes the broker did not record is refused, with
+`widen_recorded` `false`.
+After two refusals to add the same tool in a turn, its call
 is refused without asking, with `widen_decision` `refused_this_turn` and no
 `widen_approval_id`. A held destination the approver approved passes for the
 rest of the turn on that tool, row and lease under the same policy and taint.
 The row then also carries `turn` (at admission),
 `lease_id`, `label` (its row) and `by` (`turn`, `sibling` or `approved_row`)
 for the lease that admitted it; `widen_row`, `widen_approval_id` and
-`widen_decision` when it was put to the approver for a row; and, when a
+`widen_decision` when it was put to the approver for a row (`widen_recorded`
+`false` when the broker had no record of the yes); and, when a
 destination was held, `held` (`arg`, the argument; `reason`:
 `destination_not_from_user` for a destination argument,
 `embedded_destination_not_from_user` for an e-mail address or URL in another
@@ -1324,12 +1340,15 @@ both are the desk user on the requester socket, and nothing records which.
   With `kind` `outside_call` (`GAS_ROW_DESTINATIONS=on`, §3.7): an outside
   MCP call held for an approver, with `call` (`offered`, `reason`
   `not_in_row` \| `destination_held`, `row`, the one it asks for or the
-  one whose destination it held, `lease_id`, `args_digest`, `destination_count`, and `held`: `arg`, `reason`
+  one whose destination it held, `lease_id`, `tool_id` (the tool as the turn
+  lease's stamp names it), `args_digest`, `destination_count`, and `held`: `arg`, `reason`
   as on `axis.outside_call`, `value_digest`), `requester` and `taint`. The
   approver is shown all arguments and all held values by `gas-approve show`;
   this row keeps only digests. `call_digest` binds the whole request and is
   required to approve. Its `decided` row adds `offered`, `reason`, `row`
-  and `call_digest`. It does not mint a turn or clear taint.
+  and `call_digest`. It does not mint a turn or clear taint. An approved
+  `not_in_row` call is recorded with the broker first (below), as `kind`
+  `outside_tool`.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`, or `unavailable` when the approver
   could not be reached or refused the request, `reason` saying why),
@@ -1402,14 +1421,22 @@ gateway hears of it, in the broker's own rows (§3.14):
   it names (`requester_publish`), for a row that says `approvers`, a held turn whose
   row says nothing, or a plan a `require_approval` row covers without
   `approver: self` (`requester_not_allowed`), or with no catalog
-  (`requester_no_catalog`); the approval is then not recorded. A pull
+  (`requester_no_catalog`); the approval is then not recorded. An outside
+  tool's approval (`kind` `outside_tool`, §3.7) adds `tool`, `row_digest`,
+  `parent_lease_id` (the session's work root) and `taint_ref` (the taint the
+  approver was shown, null for none); it is refused when the row is not the one
+  the approver was shown (`approval_grant_changed`), and is an approver's only
+  (`requester_not_allowed`), for a tool the held turn lease was offered
+  (`tool_not_offered`), under a row that grants it (`row_does_not_grant_tool`)
+  and is not `require_approval` (`row_needs_turn_approval`), and is never a
+  turn's or a child's approval. A pull
   request's approval (§3.9.5) adds `pull_request` (`repo`, `base`, `head`,
   `digest`); one without them is `invalid_pull_request`, and a `requester`
   one stands only on a row that says `self` and names its repository
   (`requester_publish`). It never mints a turn (`approval_other_kind`).
 - **`axis.approval.used`:** `approval_id`, `lease_id` (the lease it minted,
-  or for a pull request the lease it was asked under), `use` (`turn` \|
-  `catalog_child` \| `pull_request`), and the `label` of a catalog child.
+  or for a pull request or an outside tool the lease it was asked under), `use`
+  (`turn` \| `catalog_child` \| `pull_request` \| `outside_tool`), and the `label` of a catalog child.
 
 A turn lease asked for with an approval the broker does not hold, or holds
 for another session, category, parent, or a narrower envelope, or that has
