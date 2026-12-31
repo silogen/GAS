@@ -34,7 +34,9 @@ pub const MAX_HARNESS_BYTES: u64 = 64 * 1024 * 1024;
 /// Relayed connections one sandbox may hold at once; each holds two of the
 /// helper's descriptors. Claude Code in the VM peaked at 3, including with
 /// 17 tool calls in one turn; it runs at most 10 tools at once, plus the
-/// model stream and the MCP stream.
+/// model stream and the MCP stream. A connection the harness closes frees its
+/// slot only once guest-proxy shuts the vsock down both ways (axis-channel's
+/// `HARNESS_CLOSED_GRACE`): Firecracker does not pass a half-close on.
 pub const MAX_RELAY_CONNECTIONS: usize = 32;
 /// At most one warning per interval about connections refused over the cap.
 const REFUSED_WARN_EVERY: Duration = Duration::from_secs(10);
