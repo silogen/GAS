@@ -3573,7 +3573,8 @@ ledger, which stays the record.
   with a new prompt: that call's `chat` span is an error, `error.type`
   `model_refusal`, its output `[refused by the model: …]` and any partial
   text, and a turn whose last answer was such a refusal ends saying so. So a turn is sent once, as soon as it has its outcome, and a
-  shipper following the ledger never sends a root without one. `llm.turn_classified` is itself a
+  shipper following the ledger never sends a root without one, but with live
+  turns (below). `llm.turn_classified` is itself a
   workflow span under the root. A turn nothing closed by the time the
   session's next `llm.turn_classified` or its `llm.session_end` is written
   (the harness resent a refused prompt as a new turn on the same lease, so no
@@ -3581,6 +3582,53 @@ ledger, which stays the record.
   `gas.turn.closed_by_row` names, with the trace's last answer; a closer of
   that trace written after it does not send the root again. A turn with no
   `llm.turn_classified` (the two-process connector) has no root span.
+- **Live turns, `SPLUNK_AO_LIVE_TURNS=1`.** Agent Observability takes a trace
+  that comes over OTLP as complete, and keeps the first input, output and name
+  it gets for a span (a resent span changes only its times), so a root sent
+  before its turn's answer would never get one. Its REST API can open a trace
+  that is not complete and give it its answer later, and a trace opened so
+  takes the turn's OTLP spans as they come (`shared/splunk_ao_live.js`). The
+  row the turn's agent is named by opens it: its `llm.turn_classified` when the
+  session's harness is named by then, else its first model call from the one
+  that named it (a session's first turn). Before that row's page is sent, the
+  shipper opens the trace (`POST /v2/projects/<id>/traces`, `is_complete`
+  false, its id the OTLP trace id with the UUID version and variant digits
+  set, as Agent Observability makes it, the root's name and prompt, the
+  conversation as `session_external_id`, `reliable` true), waits until the
+  trace can be read back (up to 30 s; spans that reach Agent Observability
+  first make the trace themselves, complete), and sends the root in the page
+  with its prompt and no output. Before the page with the row that closes the
+  turn, the shipper finds the root in the trace by its OTLP span id
+  (`external_id`, waiting up to 30 s for it to be ingested), gives it its
+  answer and duration (`PATCH …/spans/<id>`), then the trace (`PATCH
+  …/traces/<id>`, `is_complete` true); the page then sends the root again, for
+  its end. The order matters: the resent root can complete the trace, and a
+  complete trace takes no answer. A turn that ended in an error (GAS refused
+  it) is given `status_code` 500 with its answer, which holds the reason: an
+  update takes no attributes. A subagent's turn, in its delegating turn's
+  trace, is sent as it opens and given its answer as it closes, and neither
+  opens nor closes the trace. A turn that ends while its subagents still run
+  is given its answer then, and its trace is closed, and its root sent again,
+  at the row by which they are all done (`axis.subagent.end`, or the end of
+  their session), or at the end of its own session. A turn that ends in the
+  page it opens in, by a row that closes it or by its session's next turn or
+  end, is sent as without live turns. A trace opened again (a resent page) is
+  left as it is (error 2003), and a close finds a complete or missing trace
+  (one sent over OTLP only) and leaves it alone.
+  The live view holds up nothing else. Its REST calls are retried as the
+  receiver's are (network errors, timeouts, 5xx and 429, 3 times). A turn that
+  cannot be opened is logged and sent with its answer when it ends, and so are
+  its subagents' turns; a close that fails, or finds the trace of a turn it
+  opened complete, is logged, and the page is sent. After a call that failed
+  every try, no turn is opened for a minute, or until a call is answered.
+  Live turns
+  need `SPLUNK_AO_CONSOLE_URL` and `SPLUNK_AO_API_KEY_FILE`, and are refused
+  through a collector, which holds the key. They are off by default, as
+  Agent Observability can complete an open trace before its turn closes (it
+  does not document when; on Halo a trace left idle stayed open for 3
+  minutes, and one with a subagent running was completed early): a top turn's
+  answer still lands, from its resent root, but a subagent's turn in that trace
+  can be left without its answer.
 - **A model call names the model the gateway asked the provider for.** The
   gateway may send another model than the harness asked for (a forced
   frontier model, the router's pick), so `gen_ai.request.model` is the

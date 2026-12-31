@@ -27,17 +27,39 @@
 // answer): those are counted and reported, not resent, since the same spans
 // would be rejected again. A 2xx answer that is neither encoding is final,
 // as which spans were taken is not known.
+//
+// With `live` (splunk_ao_live.js), a turn is in Agent Observability while it
+// runs: the row its agent is named by, its `llm.turn_classified` or else its
+// first model call, opens its trace over REST and sends its root with the
+// prompt, before the page's spans; the row that closes it gives the root and
+// the trace their answer and closes the trace, then sends the root again with
+// the page for its end. A turn that ends in the page it opens in is sent as
+// without `live`. A subagent's turn is in its delegating turn's trace, which
+// it neither opens nor closes; a turn whose subagents still run when it ends
+// gets its answer then, and its trace is closed once they are done or its
+// session ends. The live view holds nothing up: a turn that cannot be opened
+// is reported to `onLiveError` and sent as without `live`, its subagents'
+// turns too, and a close that fails is reported, and the page sent.
 
 import Database from "better-sqlite3";
 
 import { layersKey, readWatermark, writeWatermark } from "./ledger_shipper.js";
 import { decodeExportTraceResponse, encodeExportTraceRequest } from "./otlp_proto.js";
-import { answerOf, asAgent, closesTurnKind, decisionSpansOfRow, groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf, turnRootOfRow } from "./otlp_spans.js";
+import { answerOf, asAgent, closesTurnKind, decisionSpansOfRow, groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf, turnOpenOfRow, turnRootOfRow } from "./otlp_spans.js";
 import { layerOf } from "./trace_layers.js";
 
 export function otlpWatermarkPath(dbPath) {
   return `${dbPath}.splunk-ao-shipped`;
 }
+
+// What a process did with `live`, kept from one run to the next (--follow): a
+// trace's state (`open`, `closed`, `tried` when opening it failed, `none` when
+// it was not opened) and whether a turn's root was sent before its answer.
+const liveStates = new WeakMap();
+const liveStateOf = (live) => {
+  if (!liveStates.has(live)) liveStates.set(live, { traces: new Map(), early: new Map() });
+  return liveStates.get(live);
+};
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -111,16 +133,18 @@ async function post({ url, headers, body, fetchImpl, maxRetries, retryBaseMs, re
  *
  * @param {{ dbPath: string, otlp: { url: string, headers: object }, statePath?: string,
  *           pageSize?: number, layers?: Set<string>|null, spans?: string, fetchImpl?: Function,
- *           maxRetries?: number, retryBaseMs?: number, requestTimeoutMs?: number }} args
+ *           maxRetries?: number, retryBaseMs?: number, requestTimeoutMs?: number,
+ *           live?: { open: Function, close: Function }|null, onLiveError?: (message: string) => void }} args
  * @returns {Promise<{ spans: number, untraced: number, withheld?: number, others?: number,
- *           rejected: number, watermark: number, error: string|null }>}
+ *           opened?: number, closed?: number, rejected: number, watermark: number, error: string|null }>}
  *   `untraced`: rows with no trace and span, so no span; `rejected`: spans the
  *   receiver accepted the page of but refused; `withheld`: rows of the layers
- *   left out; `others`: with the span set `genai`, the workflow spans left out
+ *   left out; `others`: with the span set `genai`, the workflow spans left out;
+ *   `opened` and `closed`: with `live`, the turns opened and closed over REST
  */
 export async function shipOtlp({
   dbPath, otlp, statePath = otlpWatermarkPath(dbPath), pageSize = 200, layers = null, spans = "genai",
-  fetchImpl = globalThis.fetch, maxRetries = 5, retryBaseMs = 250, requestTimeoutMs = 10_000,
+  fetchImpl = globalThis.fetch, maxRetries = 5, retryBaseMs = 250, requestTimeoutMs = 10_000, live = null, onLiveError = () => {},
 }) {
   const layerKey = layersKey(layers);
   const spanSet = parseSpanSet(spans);
@@ -294,7 +318,7 @@ export async function shipOtlp({
     // lookup a page, not one a span.
     const harnessName = `coalesce(json_extract(data, '$.harness.release.harness'), json_extract(data, '$.harness.client'))`;
     const harnessIn = (where) => db.prepare(
-      `SELECT ${harnessName} AS name,
+      `SELECT id, ${harnessName} AS name,
               coalesce(json_extract(data, '$.harness.release.version'), json_extract(data, '$.harness.client_version')) AS version
         FROM events
         WHERE ${where} AND event = 'llm.request' AND ${harnessName} IS NOT NULL
@@ -363,11 +387,130 @@ export async function shipOtlp({
       const session = sessionOfTrace.get(traceId)?.session;
       return (session ? agentOf(session)?.under?.traceId : null) ?? traceId;
     });
-    const totals = { spans: 0, untraced: 0, withheld: 0, others: 0, rejected: 0 };
+    const firstCallFrom = db.prepare(
+      `SELECT id FROM events
+        WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') = 'llm.request' AND id >= ?
+        ORDER BY id LIMIT 1`,
+    );
+    // The row a turn opens at: its classification when its agent is named by
+    // then, else its first model call from the one that named the session. A
+    // name is sent once: the receiver keeps the first it gets.
+    const opensAt = (traceId) => {
+      const open = turnOpener(traceId);
+      const session = open?.data?.identity?.session;
+      if (typeof session !== "string" || !session) return null;
+      const agent = agentOf(session);
+      if (!agent?.name) return null;
+      const campaign = campaigns.get(session);
+      const named = agent.under ? 0 : (campaign ? harnessInCampaign.get(campaign, session) : harnessInSession.get(session))?.id;
+      if (!Number.isInteger(named)) return null;
+      return named < open.id ? open.id : (firstCallFrom.get(traceId, named)?.id ?? null);
+    };
+    // Where a turn ends (turnRootOfRow): at the row that closes it, or where
+    // the session's next turn or its end comes first.
+    const endsOpenTurn = db.prepare(
+      `SELECT id FROM events
+        WHERE id > ? AND id <= ? AND session = ? AND event IN ('llm.turn_classified', 'llm.session_end')
+        ORDER BY id LIMIT 1`,
+    );
+    const turnEndOf = (open, last) => {
+      const closer = firstCloser(open.data.trace_id, last);
+      const next = endsOpenTurn.get(open.id, last, open.data.identity?.session ?? null)?.id ?? null;
+      return closer === null || next === null ? closer ?? next : Math.min(closer, next);
+    };
+    const nextTurn = db.prepare(`SELECT id FROM events WHERE id > ? AND id <= ? AND session = ? AND event = 'llm.turn_classified' ORDER BY id LIMIT 1`);
+    const subagentEnds = db.prepare(`SELECT id, data FROM events WHERE id > ? AND id <= ? AND session = ? AND event = 'axis.subagent.end' ORDER BY id`);
+    const sessionEnd = db.prepare(
+      `SELECT id FROM events WHERE id > ? AND id <= ? AND session = ? AND event IN ('llm.session_end', 'axis.session_end') ORDER BY id LIMIT 1`,
+    );
+    const startsIn = (session, from, to) => startsBetween.all(from, to, session).map((r) => ({ id: r.id, data: JSON.parse(r.data) }));
+    // The row by which a subagent, and every one under it, was done; null while one runs.
+    const doneAt = (start, last, seen = new Set()) => {
+      const session = start.data.subagent?.session;
+      if (typeof session !== "string" || !session || seen.has(session)) return start.id;
+      seen.add(session);
+      let at = null;
+      for (const r of subagentEnds.iterate(start.id, last, start.data.identity?.session ?? null)) {
+        if (JSON.parse(r.data).subagent?.session !== session) continue;
+        at = r.id;
+        break;
+      }
+      at ??= sessionEnd.get(start.id, last, session)?.id ?? null;
+      for (const s of startsIn(session, start.id, last + 1)) {
+        const under = doneAt(s, last, seen);
+        if (at === null || under === null) return null;
+        at = Math.max(at, under);
+      }
+      return at;
+    };
+    // The row by which a turn has ended and its subagents are done, or its session is over.
+    const settledAt = (open, last) => {
+      const end = turnEndOf(open, last);
+      if (end === null) return null;
+      const session = open.data.identity?.session ?? null;
+      let at = end;
+      for (const s of startsIn(session, open.id, nextTurn.get(open.id, last, session)?.id ?? last + 1)) {
+        const done = doneAt(s, last);
+        if (done === null) return sessionEnd.get(end - 1, last, session)?.id ?? null;
+        at = Math.max(at, done);
+      }
+      return at;
+    };
+    const rowAt = db.prepare("SELECT id, data FROM events WHERE id = ?");
+    // The turns at the top of a trace whose subagents this row may have ended.
+    const turnsSettledBy = ({ id, data: e }) => {
+      let session = e.identity?.session;
+      if (typeof session !== "string" || !session) return [];
+      let starts = null;
+      if (e.event === "axis.subagent.end") {
+        for (const r of startsBefore.iterate(id, session)) {
+          const start = JSON.parse(r.data);
+          if (start.subagent?.session !== e.subagent?.session) continue;
+          starts = [{ id: r.id, data: start }];
+          break;
+        }
+        if (!starts) return [];
+      } else if (e.event !== "llm.session_end" && e.event !== "axis.session_end") return [];
+      for (const seen = new Set(); !seen.has(session);) {
+        seen.add(session);
+        const row = startInLedger.get(session);
+        if (!row) break;
+        const start = JSON.parse(row.data);
+        starts = [{ id: row.id, data: start }];
+        session = start.identity?.session;
+        if (typeof session !== "string" || !session) return [];
+      }
+      const turns = new Map();
+      for (const s of starts ?? startsIn(session, 0, id)) {
+        const row = lastTurn.get(s.id, session);
+        if (row) turns.set(row.id, { id: row.id, data: JSON.parse(row.data) });
+      }
+      return [...turns.values()];
+    };
+    const state = live ? liveStateOf(live) : null;
+    // Whether a turn's root went out before its answer, `watermark` the last
+    // row sent before this page: as this process knows, or else, after a
+    // restart, as its rows say.
+    const sentEarly = (spanId, traceId) => {
+      const known = state.early.get(spanId);
+      if (known !== undefined) return known;
+      const at = opensAt(traceId);
+      return at !== null && at <= watermark;
+    };
+    // Whether the trace a subagent's turn goes into, at row `id`, is open.
+    const traceIsOpen = (traceId, id) => {
+      const known = state.traces.get(traceId);
+      if (known) return known === "open";
+      const open = turnOpener(traceId);
+      const at = open ? opensAt(traceId) : null;
+      return at !== null && at <= watermark && turnEndOf(open, id) === null;
+    };
+    const totals = { spans: 0, untraced: 0, withheld: 0, others: 0, opened: 0, closed: 0, rejected: 0 };
     const result = (error) => {
-      const { withheld, others, ...rest } = totals;
+      const { withheld, others, opened, closed, ...rest } = totals;
       return {
-        ...rest, ...(layerKey === "all" ? {} : { withheld }), ...(spanSet === "all" ? {} : { others }), watermark, error,
+        ...rest, ...(layerKey === "all" ? {} : { withheld }), ...(spanSet === "all" ? {} : { others }),
+        ...(live ? { opened, closed } : {}), watermark, error,
       };
     };
     let rejectedWhy = null;
@@ -375,17 +518,38 @@ export async function shipOtlp({
       const rows = page.all(watermark, pageSize).map((r) => ({ id: r.id, data: JSON.parse(r.data) }));
       if (rows.length === 0) return result(rejectedWhy && `${totals.rejected} span(s) rejected: ${rejectedWhy}`);
       const sending = rows.filter((r) => keep(r.data));
+      const last = rows.at(-1).id;
       const converted = [];
       let untraced = 0;
       unnamed = new Map();
       for (const r of rows) learn(r.data);
       for (const r of sending) {
+        const e = r.data;
+        if (live && (e.event === "llm.turn_classified" || e.event === "llm.request") && opensAt(e.trace_id) === r.id
+          && turnEndOf(turnOpener(e.trace_id), last) === null) {
+          const opening = turnOpenOfRow(turnOpener(e.trace_id));
+          if (opening) converted.push({ ...opening, liveOpen: r.id });
+        }
         const span = spanOfRow(r, spanCtx);
-        const delegated = r.data?.event === "axis.subagent.start";
+        const delegated = e.event === "axis.subagent.start";
         if (span) converted.push(...(delegated ? [] : [span]), ...decisionSpansOfRow(r, spanCtx));
         else untraced += 1;
         const root = turnRootOfRow(r, { turnOpener, closesTurn, turnAnswer, openTurnBefore });
-        if (root) converted.push(root);
+        if (root) {
+          const { traceId } = root.span;
+          converted.push(live ? { ...root, liveClose: { traceId, settled: settledAt(turnOpener(traceId), last) !== null } } : root);
+        }
+      }
+      if (live) {
+        const late = new Map();
+        for (const r of sending) for (const turn of turnsSettledBy(r)) late.set(turn.id, turn);
+        for (const turn of late.values()) {
+          const end = turnEndOf(turn, last);
+          if (end === null || end > watermark || !((settledAt(turn, last) ?? 0) > watermark)) continue;
+          const row = rowAt.get(end);
+          const root = turnRootOfRow({ id: row.id, data: JSON.parse(row.data) }, { turnOpener, closesTurn, turnAnswer, openTurnBefore });
+          if (root) converted.push({ ...root, liveClose: { traceId: root.span.traceId, settled: true, late: true } });
+        }
       }
       for (const r of rows) {
         for (const start of delegatesEndedBy(r)) {
@@ -394,7 +558,63 @@ export async function shipOtlp({
           if (span) converted.push(span);
         }
       }
-      const outgoing = (spanSet === "all" ? converted : converted.filter((c) => c.genai)).map((c) => asAgent(c, { agentOf, traceOf }));
+      let outgoing = (spanSet === "all" ? converted : converted.filter((c) => c.genai)).map((c) => asAgent(c, { agentOf, traceOf }));
+      // A root at the top of its trace has no parent; a subagent's is under
+      // the delegate call that started it.
+      const top = (c) => !c.span.parentSpanId;
+      const unsent = new Set();
+      const turnOf = (c) => `turn ${c.span.spanId} of trace ${c.span.traceId}`;
+      const opens = outgoing.filter((o) => o.liveOpen);
+      for (const c of [...opens.filter(top), ...opens.filter((o) => !top(o))]) {
+        const { traceId, spanId } = c.span;
+        let open;
+        if (top(c)) {
+          try {
+            open = await live.open(c.span, c.span.attributes["gen_ai.conversation.id"]) !== "complete";
+            state.traces.set(traceId, open ? "open" : "none");
+            if (open) totals.opened += 1;
+          } catch (err) {
+            open = false;
+            state.traces.set(traceId, "tried");
+            onLiveError(`${turnOf(c)} is not shown live, and is sent when it ends: ${err.message || err}`);
+          }
+        } else open = traceIsOpen(traceId, c.liveOpen);
+        // A root sent before its answer never gets one but over REST.
+        state.early.set(spanId, open);
+        if (!open) unsent.add(c);
+      }
+      // Before the page: its root resend can complete the trace, and a
+      // complete trace takes no answer. A trace is closed after the turns in it.
+      const closes = outgoing.filter((o) => o.liveClose);
+      for (const c of [...closes.filter((o) => !top(o)), ...closes.filter(top)]) {
+        const { traceId, spanId } = c.span;
+        const { settled, late = false } = c.liveClose;
+        const trace = state.traces.get(traceId);
+        if (top(c) && trace === "closed") continue; // a page sent again
+        const early = sentEarly(spanId, c.liveClose.traceId);
+        if (!early) {
+          if (late) unsent.add(c); // sent when it ended
+          else if (!top(c)) continue;
+          else if (trace === "tried") {
+            // Opening it failed, but may have made it.
+            await live.close(c.span, { closeTrace: true, sent: false }).catch(() => {});
+          }
+          if (top(c) && !trace) state.traces.set(traceId, "none");
+          continue;
+        }
+        const closeTrace = top(c) && settled;
+        // Sent again, the root could complete the trace its subagents still run in.
+        if (top(c) && !settled) unsent.add(c);
+        try {
+          const closed = await live.close(c.span, { closeTrace });
+          if (closed === "not open") onLiveError(`${turnOf(c)} may have no answer: its trace was not open when it ended`);
+          else if (closeTrace || !top(c)) totals.closed += 1;
+          if (closeTrace) state.traces.set(traceId, "closed");
+        } catch (err) {
+          onLiveError(`${turnOf(c)} may have no answer: closing it failed: ${err.message || err}`);
+        }
+      }
+      if (unsent.size) outgoing = outgoing.filter((c) => !unsent.has(c));
       if (outgoing.length) {
         const body = encodeExportTraceRequest(groupByResource(outgoing));
         const sent = await post({ url: otlp.url, headers: otlp.headers, body, fetchImpl, maxRetries, retryBaseMs, requestTimeoutMs });
@@ -405,7 +625,7 @@ export async function shipOtlp({
       watermark = rows.at(-1).id;
       writeWatermark(statePath, watermark, String(rows.at(-1).data.event_id ?? "-"), key);
       totals.spans += outgoing.length;
-      totals.others += converted.length - outgoing.length;
+      totals.others += converted.length - outgoing.length - unsent.size;
       totals.untraced += untraced;
       totals.withheld += rows.length - sending.length;
     }

@@ -29,6 +29,10 @@
 // default) sends only the span types Agent Observability documents (agent,
 // model call, tool call); `all` also sends every other traced row (results,
 // turn ends, sessions, the authority layer) as a workflow span.
+// SPLUNK_AO_LIVE_TURNS=1: a turn is in Agent Observability while it runs,
+// opened and closed through its REST API at SPLUNK_AO_CONSOLE_URL with the
+// SPLUNK_AO_API_KEY_FILE key (shared/splunk_ao_live.js); not through a
+// collector, which holds no key here.
 //
 // Exits 0 when everything committed so far was accepted, 1 when rows are still
 // waiting or the receiver rejected spans, 2 on a setting or a ledger that
@@ -92,18 +96,34 @@ try {
 } catch (e) {
   problems.push(`SPLUNK_AO_SPANS: ${e.message}`);
 }
+const liveTurns = env.SPLUNK_AO_LIVE_TURNS === "1";
+if (env.SPLUNK_AO_LIVE_TURNS && !["0", "1"].includes(env.SPLUNK_AO_LIVE_TURNS)) {
+  problems.push("SPLUNK_AO_LIVE_TURNS is 1 or 0");
+}
+if (liveTurns && (viaCollector || !env.SPLUNK_AO_CONSOLE_URL || !env.SPLUNK_AO_API_KEY_FILE)) {
+  problems.push("SPLUNK_AO_LIVE_TURNS=1 needs SPLUNK_AO_CONSOLE_URL and SPLUNK_AO_API_KEY_FILE, and no collector");
+}
 if (problems.length) {
   say(problems.join("; "));
   process.exit(2);
 }
 
 const { shipOtlp } = await import("../shared/otlp_shipper.js");
+let live = null;
+if (liveTurns) {
+  const { splunkAoLive } = await import("../shared/splunk_ao_live.js");
+  live = splunkAoLive({
+    consoleUrl: env.SPLUNK_AO_CONSOLE_URL, apiKey: headers["splunk-ao-api-key"],
+    project: env.SPLUNK_AO_PROJECT, stream: env.SPLUNK_AO_AGENT_STREAM,
+  });
+}
 const report = (r) => {
-  const { untraced, withheld, others, rejected, watermark, error } = r;
+  const { untraced, withheld, others, opened, closed, rejected, watermark, error } = r;
   const left = withheld === undefined ? "" : `, ${withheld} of other layers left out`;
   const rest = others === undefined ? "" : `, ${others} other span(s) left out (SPLUNK_AO_SPANS=all sends them)`;
+  const turns = opened === undefined ? "" : `; ${opened} turn(s) opened live, ${closed} closed`;
   say(`sent ${r.spans} span(s) from ${dbPath} to ${url} (${untraced} row(s) with no trace${left}${rest}); ` +
-    `last row ${watermark}${rejected ? `; ${rejected} rejected` : ""}${error ? `; ${error}` : ""}`);
+    `last row ${watermark}${turns}${rejected ? `; ${rejected} rejected` : ""}${error ? `; ${error}` : ""}`);
 };
 
 if (process.argv.includes("--follow")) {
@@ -116,7 +136,7 @@ if (process.argv.includes("--follow")) {
     signal: stop.signal,
     run: async () => {
       try {
-        const r = await shipOtlp({ dbPath, otlp: { url, headers }, layers, spans });
+        const r = await shipOtlp({ dbPath, otlp: { url, headers }, layers, spans, live, onLiveError: say });
         if (r.spans || r.rejected || r.error) report(r);
         return { ok: !r.error };
       } catch (e) {
@@ -130,7 +150,7 @@ if (process.argv.includes("--follow")) {
 }
 
 try {
-  const r = await shipOtlp({ dbPath, otlp: { url, headers }, layers, spans });
+  const r = await shipOtlp({ dbPath, otlp: { url, headers }, layers, spans, live, onLiveError: say });
   report(r);
   process.exit(r.error ? 1 : 0);
 } catch (e) {
