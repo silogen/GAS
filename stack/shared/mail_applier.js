@@ -818,6 +818,26 @@ export function startFakeSmtp(opts = {}) {
   });
 }
 
+/**
+ * The answer to a request for a mail this grant already holds, in whatever
+ * state it is now (`conflict` when the request is another message); null when
+ * there is none. A repeat reserves nothing, so the broker is not asked again:
+ * its no to a turn since over or a grant spent at the hold would tell the
+ * caller the mail failed while a person can still confirm it.
+ */
+function heldAlready(ctx, { grant_id, slot, subject, body }) {
+  const found = findState(ctx.dirs, grant_id);
+  if (!found) return null;
+  const loaded = loadHold(found.path);
+  if (loaded.reason === "not_a_file") return { ok: false, reason: "not_a_file" };
+  const row = loaded.row;
+  if (!row) return { ok: false, reason: "busy" };
+  if (row.slot !== slot || row.subject !== subject || row.body !== body) {
+    return { ok: false, reason: "conflict" };
+  }
+  return { ok: true, reason: null, status: found.state, digest: row.digest, grant_id };
+}
+
 function reserveHold(ctx, { grant_id, slot, subject, body, valid_until, check_id = null }) {
     if (/[\r\n]/.test(String(subject || ""))) return { ok: false, reason: "usage" };
     if (mailBodyForbidden(body)) return { ok: false, reason: "usage" };
@@ -825,17 +845,8 @@ function reserveHold(ctx, { grant_id, slot, subject, body, valid_until, check_id
     if (until == null) return { ok: false, reason: "usage" };
     const spec = ctx.slots.get(slot);
     if (!spec) return { ok: false, reason: "unknown_slot" };
-    const found = findState(ctx.dirs, grant_id);
-    if (found) {
-      const loaded = loadHold(found.path);
-      if (loaded.reason === "not_a_file") return { ok: false, reason: "not_a_file" };
-      const row = loaded.row;
-      if (!row) return { ok: false, reason: "busy" };
-      if (row.slot !== slot || row.subject !== subject || row.body !== body) {
-        return { ok: false, reason: "conflict" };
-      }
-      return { ok: true, reason: null, status: found.state, digest: row.digest, grant_id };
-    }
+    const already = heldAlready(ctx, { grant_id, slot, subject, body });
+    if (already) return already;
   const row = {
     kind: "hold",
     grant_id,
@@ -1488,6 +1499,11 @@ async function handle(req, res, ctx) {
   const until = pinValidUntil(json.valid_until);
   if (until == null) {
     sendJson(res, 400, { ok: false, reason: "usage" });
+    return;
+  }
+  const already = heldAlready(ctx, { grant_id, slot: redeemed.slot, subject, body });
+  if (already) {
+    sendJson(res, already.ok ? 200 : 400, already);
     return;
   }
   const asked = await holdAllowed(ctx, { grant_id, slot: redeemed.slot, subject, body, valid_until: until });

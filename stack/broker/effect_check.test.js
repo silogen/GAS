@@ -536,6 +536,30 @@ test("with the broker, a mail hold is made only for a live, unspent grant, and o
   ]);
 });
 
+test("a request repeated for a mail already held gets that hold back, without asking the broker again", async (t) => {
+  const b = await brokerHere(t);
+  const a = await appliersHere(t, { socketPath: b.proxySocket, sql: SQL, mail: MAIL });
+  const asked = () => b.checked().filter((r) => r.kind === "mail").length;
+  const g = mailGrant(b.sink, "s-int-repeat");
+  const held = await a.hold(g);
+  assert.equal(held.status, MAIL_STATES.held, held.reason);
+  assert.equal(consumePublishGrant(b.sink, g.pub.command_id, { status: "held" }).ok, true);
+  for (const lease of [g.publisher, g.writer]) retireTurnCone(b.sink, lease.lease_id, [], { over: true });
+  const before = asked();
+
+  const again = await a.hold(g);
+  assert.deepEqual([again.ok, again.status, again.digest], [true, MAIL_STATES.held, held.digest], "the answer that was lost, not a no");
+  const other = await applyMail({
+    dest: { slot: MAIL_SLOT }, subject: "halo", body: "another message", grant_id: g.ask.grant_id, valid_until: g.grant.valid_until,
+    ticketSock: a.mailApplier.ticketSock,
+  });
+  assert.deepEqual([other.ok, other.reason], [false, "conflict"]);
+  await a.confirm(g, held);
+  assert.equal((await a.hold(g)).status, MAIL_STATES.confirmed, "the hold as it is now");
+  assert.equal(asked(), before, "the broker was not asked again");
+  assert.equal((await a.mailApplier.drain())[0].status, MAIL_STATES.receipted, "a person can still confirm and send it");
+});
+
 test("in production, an applier whose broker cannot be reached does nothing", async (t) => {
   const b = await brokerHere(t);
   const env = (socket) => ({ GAS_PROFILE: "production", GAS_BROKER_PROXY_SOCKET: socket, GAS_BROKER_UID: String(process.getuid()) });

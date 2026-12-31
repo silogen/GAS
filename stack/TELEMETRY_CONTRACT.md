@@ -1475,7 +1475,10 @@ Written by the broker process itself, in the transaction they record:
   hold, any refusal or no answer reserves nothing: the applier answers the
   caller with the reason (and the `check_id` when the broker recorded one)
   and journals `hold_refused`; a hold it does reserve journals the yes's
-  `check_id` on its `held` entry. At the send, the mail applier leaves
+  `check_id` on its `held` entry. A request that repeats one for a mail the
+  grant already holds (an answer lost to a restart) reserves nothing and is
+  not asked about: it gets that hold back as it is now, `conflict` when it
+  is another message. At the send, the mail applier leaves
   the hold confirmed for a later drain. A recorded refusal that will not
   change (a lease stopped or expired, or one whose work it received,
   `dependency_not_active`; `not_a_mail_grant`, `grant_mismatch`,
