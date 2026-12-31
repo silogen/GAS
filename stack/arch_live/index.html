@@ -1,0 +1,50 @@
+<!doctype html>
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>GAS · architecture live</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <div class="title">GAS <span>architecture live</span></div>
+  <div id="conn" class="pill">connecting</div>
+  <div id="source" class="source"></div>
+  <div class="stats" id="stats"></div>
+</header>
+<main>
+  <section class="map">
+    <svg id="map" viewBox="0 0 1320 760" role="img" aria-label="GAS architecture"></svg>
+    <div class="legend" id="legend"></div>
+  </section>
+  <aside>
+    <nav>
+      <button data-tab="feed" class="on">Events</button>
+      <button data-tab="turns">Turns</button>
+      <button data-tab="node">Component</button>
+    </nav>
+    <div class="filters">
+      <select id="session" aria-label="Session"><option value="">all sessions</option></select>
+      <label><input type="checkbox" id="quiet"> hide info</label>
+    </div>
+    <div id="feed" class="tab on"></div>
+    <div id="turns" class="tab"></div>
+    <div id="node" class="tab"><p class="hint">Click a component on the map.</p></div>
+  </aside>
+</main>
+<footer>
+  <button id="pause">Pause</button>
+  <button id="replay">Replay</button>
+  <label>speed <select id="speed"><option value="0.5">½×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+  <span id="mode"></span>
+</footer>
+<script src="app.js"></script>
+</body>
+</html>
