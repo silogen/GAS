@@ -261,12 +261,14 @@ export async function startBroker({
     turn_envelope: ({ session, turn }) => ({ ok: true, result: sink.latestTurnEnvelope(str(session), turn) }),
     "registry.history": ({ campaign_id }) => ({ ok: true, result: sink.registryHistory(str(campaign_id)) }),
     "taint.history": ({ campaign_id }) => ({ ok: true, result: sink.taintHistory(str(campaign_id)) }),
-    commitLineageStart: ({ identity: wire, env: claimed, ceiling }) => {
+    commitLineageStart: ({ identity: wire, env: claimed, ceiling, work_ceiling }) => {
       const identity = identityFromWire(wire);
       // The rows the work's starter asked for; this process's catalog and
       // GAS_SESSION_CEILING decide whether it may have them.
-      const asked = Array.isArray(ceiling) ? ceiling.map(str).filter(Boolean) : null;
-      const result = writers.commitLineageStart(sink, { identity, env: callEnv(env, claimed), ceiling: asked, catalog: inForce() });
+      const asked = (rows) => (Array.isArray(rows) ? rows.map(str).filter(Boolean) : null);
+      const result = writers.commitLineageStart(sink, {
+        identity, env: callEnv(env, claimed), ceiling: asked(ceiling), work_ceiling: asked(work_ceiling), catalog: inForce(),
+      });
       return { ok: true, result, identity: identityPatch(identity) };
     },
     commitLineageComplete: ({ identity: wire, lease_id, command_id }) => {
@@ -405,7 +407,7 @@ export async function startBroker({
         tools: Array.isArray(args.tools) ? args.tools : [], env,
       }),
     }),
-    stagingAuthority: ({ args }) => ({ ok: true, result: writers.stagingAuthority(sink, args) }),
+    stagingAuthority: ({ args }) => ({ ok: true, result: writers.stagingAuthority(sink, args, { env }) }),
     recordLeaseDependencies: ({ args = {} }) => ({
       ok: true,
       result: writers.recordLeaseDependencies(sink, {
@@ -581,7 +583,7 @@ export async function startBroker({
     },
     "mail.check": (msg) => {
       writers.sweepAuthority(sink, env);
-      return checked("mail", msg, checkMailGrant(sink, msg));
+      return checked("mail", msg, checkMailGrant(sink, msg, { env }));
     },
     "person.check": (msg) => {
       const out = checkPersonLease(sink, msg);

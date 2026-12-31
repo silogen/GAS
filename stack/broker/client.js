@@ -136,12 +136,13 @@ export class BrokerRemote {
     return this.ledger.call(op, body, { write: true });
   }
 
-  commitLineageStart({ identity, env = {}, ceiling = null } = {}) {
+  commitLineageStart({ identity, env = {}, ceiling = null, work_ceiling = null } = {}) {
     if (!identity) return { ok: false, minted: false, lookup: false, lease: null, code: LEASE_CODE.invalid_op };
     const r = this.#write("commitLineageStart", {
       identity: identityToWire(identity),
       env: gatewayEnv(env),
       ...(Array.isArray(ceiling) ? { ceiling } : {}),
+      ...(Array.isArray(work_ceiling) ? { work_ceiling } : {}),
     });
     if (!r?.result) return { ok: false, minted: false, lookup: false, lease: null, code: LEASE_CODE.store_unavailable };
     applyIdentityPatch(identity, r.identity);

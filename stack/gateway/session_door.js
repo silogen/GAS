@@ -39,7 +39,9 @@
 //                         the work is the caller's (principal_mismatch otherwise,
 //                         recorded). A start that bound none may be asked again
 //                         with either; a session that has its work answers 409
-//                         session_has_work, unless resume names that work. Once
+//                         session_has_work, unless resume names that work, and
+//                         session_has_rows (with the work's `ceiling`) when
+//                         `ceiling` names other rows than it started with. Once
 //                         that work is no longer active (an approver's stop, a
 //                         revoke, its expiry or its completion), the answer has
 //                         `work_ended` { lease_id, state, stopped? }: the
@@ -695,6 +697,8 @@ export function sessionDoorFromEnv(env = process.env) {
  *   sessionToken?: () => string|null,
  *   // The work `who` could resume (tool_plane/broker.js listResumableWork), or null without a ledger.
  *   listWork?: (who: { uid: number, user: string }) => { lease_id: string, started_at?: number|null, last_active?: number|null, expires_at?: number|null }[]|null,
+ *   // The rows the session's work started with (its root's `ceiling`), or null.
+ *   workCeiling?: () => string[]|null,
  *   // The bound work-root's lease, once it is no longer active; null while it is.
  *   workEnded?: () => { lease_id: string, state: string, stopped?: object }|null,
  *   log?: (...args: unknown[]) => void,
@@ -723,6 +727,7 @@ export function createSessionDoor({
   sessionToken = () => null,
   listWork = () => null,
   workEnded = () => null,
+  workCeiling = () => null,
   endsWithHarness = false,
   log = () => {},
   readPeer = null,
@@ -1026,6 +1031,14 @@ export function createSessionDoor({
     if ((ask.newWork || ask.resume) && identity.lineageBound && !sameWork) {
       return reply(409, { error: "session_has_work", lease_id: identity.lineage.lease_id });
     }
+    // A work keeps the rows it started with: other rows are refused, not ignored.
+    const otherRows = () => {
+      if (!ask.ceiling || !identity.lineageBound) return null;
+      const ceiling = workCeiling();
+      return JSON.stringify(ceiling) === JSON.stringify(ask.ceiling) ? null : { error: "session_has_rows", lease_id: identity.lineage.lease_id, ceiling };
+    };
+    const has = otherRows();
+    if (has) return reply(409, has);
     const asking = ask.newWork ? ", for new work" : ask.resume ? `, to resume ${ask.resume}` : "";
     const first = !startedBy;
     if (first) {
@@ -1044,6 +1057,9 @@ export function createSessionDoor({
     } catch (e) {
       return reply(500, { error: "session_start_failed", detail: String(e?.message || e) });
     }
+    // A call may have started the work while this start waited.
+    const got = otherRows();
+    if (got) return reply(409, got);
     unbound =
       started && started.ok === false && !identity.lineageBound
         ? { code: started.code ?? null, candidates: (started.candidates || []).map((c) => c?.lease_id).filter(Boolean) }

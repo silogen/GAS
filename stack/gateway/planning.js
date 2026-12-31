@@ -78,6 +78,7 @@ export function questionArgs({ question, options, header } = {}) {
 export function planMessage(r) {
   switch (r.outcome) {
     case "approved":
+      if (r.outside) return `Approved by ${r.approver}, but the plan (${r.plan_digest}) cannot be carried out: ${r.outside}.`;
       return `Approved by ${r.approver}: the plan (${r.plan_digest}) runs under a new ${r.envelope} lease (${r.lease_id}). Carry it out.`;
     case "denied":
       return `Not approved${r.approver ? ` by ${r.approver}` : ""}${r.reason ? `: ${r.reason}` : ""}. The turn keeps its lease; do not act on the plan.`;
@@ -131,7 +132,7 @@ export async function answerPermission({ tool_name, input } = {}, { submit, ask,
     const r = await submit({ plan: input.plan }, { via: "ExitPlanMode" });
     // An approval grants a lease in GAS and nothing in the harness: whatever
     // else the call asks for (Claude Code's allowedPrompts) is not passed back.
-    return r.outcome === "approved"
+    return r.outcome === "approved" && !r.outside
       ? { behavior: "allow", updatedInput: { plan: input.plan } }
       : { behavior: "deny", message: planMessage(r) };
   }

@@ -557,11 +557,24 @@ block's ceiling for every work, the ones already started included. A start
 that asks for more is refused (`ceiling_outside`, `ceiling_not_chosen`) and
 mints nothing; a resume that names other rows than its work started with is
 refused (`ceiling_mismatch`); a `GAS_SESSION_CEILING` outside the catalog's
-ceiling refuses the broker's start.
+ceiling refuses the broker's start. `GAS_WORK_CEILING` is only for new work: a
+resume does not read it. A session whose start was refused for its rows has no
+work until it is started again: its calls are blocked with `block_reason`
+`unknown_lease`, their text naming the code, and none of them starts work with
+other rows. A door start whose `ceiling` names other rows than the session's
+work started with is answered 409 `session_has_rows`, with the work's `ceiling`.
+
+A lease minted before those rows were narrowed (by `GAS_SESSION_CEILING` at
+the writer's restart, or an edit of the `session` block) is revoked with
+`axis.authority.changed` `reason` `ceiling_outside`, and its turn is admitted
+again, ReadOnly.
 
 A turn whose row is outside those rows is minted ReadOnly with no egress, no
 AXIS capability and no row, and is not held: no approval grants a row the
-work cannot reach. The writer records this event with that lease. A sibling
+work cannot reach. The writer records this event with that lease. A call the
+turn's ReadOnly blocks, and an approved plan of that turn, name the row and the
+work's rows. Nor is the approver asked to add such a row for an outside tool
+(`GAS_ROW_DESTINATIONS=on`). A sibling
 whose row is outside them is not minted (`reason` `ceiling_outside` in
 `axis.catalog.admit`).
 
@@ -1543,7 +1556,9 @@ Written by the broker process itself, in the transaction they record:
   `campaign_id`, `lease_epoch` (unchanged: a revoke does not bump it),
   `reason` (`lease_model_changed` \| `row_removed` \| `approval_required`
   \| `envelope_narrowed` \| `egress_narrowed` \| `axis_narrowed` \|
-  `tools_added`; `lease_model_changed` is a lease minted under the lease
+  `ceiling_outside` \| `tools_added`; `ceiling_outside` is a row the work may
+  no longer reach (§3.3.4), with `changed`
+  `{field: "ceiling", granted: <the row>, current: [<rows in force>]}`; `lease_model_changed` is a lease minted under the lease
   model before siblings, stamp version 2, with `changed`
   `{field: "stamp", granted: 2, current: 3}`), `kind` and `label` (the stamp's), `granted` (the row
   version the lease was minted under) and `current` (that row's version in

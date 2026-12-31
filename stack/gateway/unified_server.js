@@ -116,7 +116,7 @@ import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { APPROVAL_LABELS, ASKED_CHARS, labelsWhole, outsideCallDigest } from "../approver/protocol.js";
 import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
-import { describeClassification, describeHold, handleRun, shortOfEnvelope } from "./tool_plane/run_handler.js";
+import { describeClassification, describeHold, describeOutsideCeiling, handleRun, shortOfEnvelope } from "./tool_plane/run_handler.js";
 import { PYTHON, alsoNamed, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable, nativeAdmission } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { judgeNativeCall, judgeRewind } from "./tool_plane/native_files.js";
@@ -135,6 +135,7 @@ import {
   authorityStatus,
   carryChildren,
   commitHarnessStart,
+  ceilingRefused,
   commitLineageStart,
   commitTurnChild,
   currentAuthority,
@@ -471,7 +472,7 @@ export function createUnifiedGateway({
   const catalogPath = catalogPathFromEnv(env);
   // The rows a job's launcher asks its work to have when the session door's
   // start names none (shared/session_ceiling.js); the writer decides.
-  const workCeiling = parseCeiling(env.GAS_WORK_CEILING);
+  const workStart = { work_ceiling: parseCeiling(env.GAS_WORK_CEILING), catalog: gatewayCatalog };
   // Without a broker this process is the ledger's writer: it grants under the
   // catalog it verified, narrowed by any later edit of the file, and checks
   // the leases it finds against it first (shared/authority_epoch.js).
@@ -963,7 +964,14 @@ export function createUnifiedGateway({
   // only: newWork is AXIS_NEW_WORK, which the configuration cannot carry, and
   // resume presents that lease as AXIS_LEASE_ID would. A resume that does not
   // bind leaves the lineage as it was, so the session can still ask for new work.
-  function startLineage({ newWork = false, resume = null, ceiling = null } = {}) {
+  // A start refused for the rows it asked for is remembered: a call, which
+  // asks nothing (`ask` null), then starts no other work in its place, with
+  // other rows or without the refused work's taint. Only the door's next
+  // start replaces it.
+  let refusedStart = null;
+  function startLineage(ask = null) {
+    if (!ask && refusedStart) return refusedStart;
+    const { newWork = false, resume = null, ceiling = null } = ask ?? {};
     const before = { lease_id: identity.lineage.lease_id, campaign_id: identity.lineage.campaign_id };
     if (resume && before.lease_id && before.lease_id !== resume) {
       // The configuration names other work (AXIS_LEASE_ID).
@@ -974,9 +982,10 @@ export function createUnifiedGateway({
     const s = commitLineageStart(sink, {
       identity,
       env: newWork ? { ...env, AXIS_NEW_WORK: "1" } : env,
-      ceiling: ceiling ?? workCeiling,
-      catalog: gatewayCatalog,
+      ceiling,
+      ...workStart,
     });
+    refusedStart = ceilingRefused(s) ? s : null;
     if (resume && !identity.lineageBound) Object.assign(identity.lineage, before);
     lineageStart = s;
     if (s?.ok && typeof identity.rememberWallet === "function") {
@@ -1375,11 +1384,18 @@ export function createUnifiedGateway({
     void syncLeaseChannels();
   }
 
+  // The turn's row is one its work may not reach (shared/session_ceiling.js):
+  // a refused call and an approved plan say so.
+  function noteOutsideCeiling(turn, r) {
+    identity.outsideCeiling = r?.outside_ceiling ? { turn, label: r.outside_ceiling, rows: r.ceiling ?? [] } : null;
+  }
+
   // Mint once per turn after the envelope is in memory. Classify path does this
   // before inference; runTool is the fallback when classify did not run.
   // Previous turn's cone is revoked so catalog children do not accumulate.
   function mintTurnIfNeeded(turn) {
     if (turn === lastMintedTurn) return;
+    noteOutsideCeiling(turn, null);
     try {
       staging?.turnStarted(turn);
     } catch (e) {
@@ -1464,6 +1480,7 @@ export function createUnifiedGateway({
       catalog: gatewayCatalog,
       tools: authorityTools(),
     });
+    noteOutsideCeiling(turn, r);
     if (r.minted) {
       lastMintedTurn = turn;
       identity.turnLeaseId = r.lease.lease_id;
@@ -1471,7 +1488,8 @@ export function createUnifiedGateway({
       noteTurnTrace(turn, turnTrace);
       const cls = turnState.get(identity.session, turn);
       if (cls?.decisions) admitTurnCatalog(cls, cls.decisions, r, { keep: takeBackRow });
-      const key = r.held ? null : authorityKey(turn);
+      // Not kept for the next turn: the rows in force may be wider by then.
+      const key = r.held || r.outside_ceiling ? null : authorityKey(turn);
       turnAuthority = key ? { leaseId: r.lease.lease_id, turn, key, envelope: r.envelope, category: r.category ?? null } : null;
       log(
         `turn ${turn}: minted child ${r.lease.lease_id} ` +
@@ -2005,6 +2023,7 @@ export function createUnifiedGateway({
         if (r.minted && !r.held) {
           identity.turnLeaseId = r.lease.lease_id;
           leaseId = r.lease.lease_id;
+          noteOutsideCeiling(approval.turn, r);
           cleared = clearTaint(approval, d);
           superseded.set(approval.held_lease_id, leaseId);
           seeding = seeder.supersede(approval.held_lease_id, identity.forCall());
@@ -2247,13 +2266,14 @@ export function createUnifiedGateway({
       return finish("mint_failed");
     }
     identity.turnLeaseId = r.lease.lease_id;
+    noteOutsideCeiling(approval.turn, r);
     const cleared = clearTaint(approval, d);
     // The turn's lease is this one now: the next call must not mint over it.
     lastMintedTurn = approval.turn;
     approvedPlan = { turn: approval.turn, lease_id: r.lease.lease_id };
     if (cls?.decisions) admitTurnCatalog(cls, cls.decisions, r, { approved: true });
     log(`turn ${approval.turn}: plan ${approval.plan_digest} approved by ${d.approver}; minted ${r.envelope} child ${r.lease.lease_id}`);
-    return finish("approved", { lease_id: r.lease.lease_id, envelope: r.envelope, cleared_taint: cleared?.cleared === true }, cleared);
+    return finish("approved", { lease_id: r.lease.lease_id, envelope: r.envelope, outside: describeOutsideCeiling(identity.outsideCeiling), cleared_taint: cleared?.cleared === true }, cleared);
   }
 
   // A question for the user, through the approver; the answer is the user's
@@ -3337,7 +3357,7 @@ export function createUnifiedGateway({
       });
       if (!ready) return { allow: false, reason: notReadyText(call.name) };
     }
-    return judgeNativeCall(call, { envelope: identity.lineage?.envelope ?? null, admit: admitNative, held: describeHold(identity.held) });
+    return judgeNativeCall(call, { envelope: identity.lineage?.envelope ?? null, admit: admitNative, held: describeHold(identity.held) ?? describeOutsideCeiling(identity.outsideCeiling) });
   }
   // Claude Code's own Bash (native_bash.js): checked against its table, then
   // run down the run tool's path under the turn's lease, at the hold, with a
@@ -3492,6 +3512,7 @@ export function createUnifiedGateway({
             lineage: {},
           },
         }),
+      workCeiling: () => sink?.leases?.()?.get?.(identity.lineage.campaign_id || identity.lineage.lease_id)?.ceiling ?? null,
       workEnded: () => {
         const root = identity.lineage.campaign_id || identity.lineage.lease_id;
         const row = root ? sink?.leases?.()?.get?.(root) : null;
@@ -3921,6 +3942,7 @@ export function createUnifiedGateway({
       tools: authorityTools(),
       succeeds: from,
     });
+    noteOutsideCeiling(turn, r);
     const moved = r.minted
       ? carryChildren(sink, { from_lease_id: from, to_lease_id: r.lease.lease_id, tools: authorityTools(), env })
       : { carried: [], dropped: [] };
@@ -4171,6 +4193,8 @@ export function createUnifiedGateway({
           sink,
           fallback,
           env,
+          startRefused: refusedStart,
+          workStart,
           stateRoot,
           ...judged,
           workspaceNotSeeded: unseeded,
@@ -4297,11 +4321,7 @@ export function createUnifiedGateway({
     await ensureSession();
     await awaitChecks();
     if (!identity.lineageBound) {
-      const s = commitLineageStart(sink, { identity, env });
-      if (s?.ok && typeof identity.rememberWallet === "function") {
-        identity.rememberWallet({ lease_id: identity.lineage.lease_id });
-      }
-      if (s?.ok) bindConversation();
+      startLineage();
     }
     mintTurnIfNeeded(currentTurn);
     const parentLease = identity.turnLeaseId;

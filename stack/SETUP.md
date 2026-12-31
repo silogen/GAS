@@ -620,8 +620,11 @@ outside them is not minted. `approval_carry_s` caps how long an approval
 carries to the next turn (`GAS_APPROVAL_CARRY_S` only lowers it). A
 deployment narrows the ceiling further with `GAS_SESSION_CEILING` in the
 broker's env, never widens it. The production profile refuses a catalog
-with no `session` block; without one, under `dev`, every row is the
-ceiling and the default. The shipped catalogs start relaxed, every row in
+with no `session` block, and the installer refuses it before it changes
+anything, a kept `/etc/gas/catalog.json` included: copy that catalog, add the
+block (every row in `ceiling` and `default` keeps what it allowed), sign over
+the copy and re-run with `--catalog <copy>` and that pair. Without a block,
+under `dev`, every row is the ceiling and the default. The shipped catalogs start relaxed, every row in
 both, `developer` `choose` on the interactive catalog and `narrow` on the
 production one: narrow them for a deployment. Within the rows, a row's own
 `approval` still decides whether its turn waits for an approver. A GAS from

@@ -56,12 +56,12 @@ import {
   turnGrantFromCatalog,
 } from "../../shared/catalog_admit.js";
 import { approverRuleFor, catalogScopesTools, egressHasAudience, normalizeAxis, normalizeEgress, stagingCatalogRefusal } from "../../shared/catalog.js";
-import { sessionPolicy, startCeiling, workRows } from "../../shared/session_ceiling.js";
+import { rowsInForce, sessionPolicy, startCeiling } from "../../shared/session_ceiling.js";
 import { subagentLimits } from "../../shared/subagent_limits.js";
 import { ENVELOPE_CODE, safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, normalizeEnvelope, selectPolicyForLease } from "../../shared/envelope_policy.js";
 import { rowCapabilities } from "../../shared/axis_capabilities.js";
-import { STAMP_KIND, authorityId, leaseFits, leaseRows, narrowerDestinations, parseStamp, rowDigest, rowsGrantTool, stampText, toolsAdded } from "../../shared/authority_epoch.js";
+import { STAMP_KIND, authorityId, fitsNow, leaseRows, narrowerDestinations, parseStamp, rowDigest, rowsGrantTool, stampText, toolsAdded } from "../../shared/authority_epoch.js";
 import {
   auditRequired,
   envFlag,
@@ -77,19 +77,8 @@ export const CEILING_CODE = Object.freeze({
   no_catalog: "ceiling_no_catalog",
 });
 
-/** The rows a lease of the work under `id` may hold now, or null when there
- *  is no catalog to hold it to. A session policy this process cannot read
- *  (a bad GAS_SESSION_CEILING) allows no row. */
-function rowsInForce(store, id, catalog, env) {
-  if (!catalog) return null;
-  const row = id ? store?.get(id) ?? null : null;
-  const root = row?.campaign_id && row.campaign_id !== row.lease_id ? store?.get(row.campaign_id) ?? null : row;
-  try {
-    return workRows(sessionPolicy(catalog, env), root?.ceiling ?? null);
-  } catch {
-    return new Set();
-  }
-}
+/** Whether a start was refused for the rows it asked for. */
+export const ceilingRefused = (started) => started?.ok === false && Object.values(CEILING_CODE).includes(started.code);
 
 export function runCommandId(session, seq, nonce = "") {
   return nonce ? `run:${session}:${nonce}:${seq}` : `run:${session}:${seq}`;
@@ -319,8 +308,8 @@ function rootCeiling(catalog, env, requested) {
   return chosen.ok ? chosen : startFail(chosen.code);
 }
 
-function mintRoot(sink, identity, env, { catalog = null, ceiling = null } = {}) {
-  const rows = rootCeiling(catalog, env, ceiling);
+function mintRoot(sink, identity, env, { catalog = null, ceiling = null, work_ceiling = null } = {}) {
+  const rows = rootCeiling(catalog, env, ceiling ?? work_ceiling);
   if (!rows.ok) return rows;
   const lease_id = randomUUID();
   const mint = sink.applyLeaseNested({
@@ -459,17 +448,19 @@ function lookupPresented(sink, identity, presented, { complete = false, ceiling 
  * identity.lineage afterwards.
  * `ceiling` is the rows whoever starts the work asks it to have
  * (shared/session_ceiling.js startCeiling), null for the catalog's default;
- * a resume must name what the work started with, or nothing. `catalog` is the
- * writer's own; the broker process passes its catalog in force.
+ * a resume must name what the work started with, or nothing. `work_ceiling`
+ * (GAS_WORK_CEILING) is what a new work asks for when `ceiling` names none; a
+ * resume does not read it. `catalog` is the writer's own; the broker process
+ * passes its catalog in force.
  */
-export function commitLineageStart(sink, { identity, env = {}, ceiling = null, catalog = null } = {}) {
-  const started = startLineage(sink, { identity, env, ceiling, catalog });
+export function commitLineageStart(sink, { identity, env = {}, ceiling = null, work_ceiling = null, catalog = null } = {}) {
+  const started = startLineage(sink, { identity, env, ceiling, work_ceiling, catalog });
   if (started?.ok && identity && !identity.sessionLineage) identity.sessionLineage = { ...identity.lineage };
   return started;
 }
 
-function startLineage(sink, { identity, env, ceiling = null, catalog = null }) {
-  if (sink?.brokerRemote) return sink.brokerRemote.commitLineageStart({ identity, env, ceiling });
+function startLineage(sink, { identity, env, ceiling = null, work_ceiling = null, catalog = null }) {
+  if (sink?.brokerRemote) return sink.brokerRemote.commitLineageStart({ identity, env, ceiling, work_ceiling });
   if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") {
     return null;
   }
@@ -510,14 +501,14 @@ function startLineage(sink, { identity, env, ceiling = null, catalog = null }) {
       return startFail(LEASE_CODE.invalid_op);
     }
     if (newWork) {
-      return mintRoot(sink, identity, env, { catalog, ceiling });
+      return mintRoot(sink, identity, env, { catalog, ceiling, work_ceiling });
     }
     const candidates = discoverResumable(identity, sink);
     if (candidates.length) {
       emitResumeOffer(sink, identity, candidates);
       return startFail(LEASE_CODE.resume_unresolved, { candidates });
     }
-    return mintRoot(sink, identity, env, { catalog, ceiling });
+    return mintRoot(sink, identity, env, { catalog, ceiling, work_ceiling });
   });
 }
 
@@ -1140,7 +1131,7 @@ export function commitTurnChild(sink, {
     policyDigest: sel.policyDigest,
     policyReason: sel.verified ? null : sel.reason,
     lease: mint.lease,
-    ...(outside ? { outside_ceiling: outside } : {}),
+    ...(outside ? { outside_ceiling: outside, ceiling: [...rows].sort() } : {}),
   };
 }
 
@@ -1188,7 +1179,7 @@ function revokeForAuthority(sink, lease, stamp, reason, { catalog = null, change
 
 /**
  * Revoke every lease in force that no longer fits the catalog in force
- * (shared/authority_epoch.js leaseFits), once per change of the catalog file
+ * or the rows its work may reach now (fitsNow), once per change of the catalog file
  * and once at the writer's start, so a lease minted before a restart is
  * checked against what the writer loaded. Leases that still fit carry on.
  * Returns the ids revoked.
@@ -1202,9 +1193,10 @@ export function sweepAuthority(sink, env = process.env) {
   if (sink.authoritySwept === now.digest) return [];
   const out = sink.runInWriteTx(() => {
     const revoked = [];
-    for (const lease of sink.leases()?.stampedLive?.() ?? []) {
+    const store = sink.leases();
+    for (const lease of store?.stampedLive?.() ?? []) {
       const stamp = parseStamp(lease.authority_epoch);
-      const fit = leaseFits(lease, stamp, now.catalog);
+      const fit = fitsNow(store, lease, stamp, now.catalog, env);
       if (!fit.ok && revokeForAuthority(sink, lease, stamp, fit.reason, { catalog: now, changed: fit.changed })) revoked.push(lease.lease_id);
     }
     return { revoked };
@@ -1290,7 +1282,7 @@ export function authorityStatus(sink, { lease_id, tools = [], env = process.env 
   const row = store?.get?.(lease_id) ?? null;
   const stamp = parseStamp(row?.authority_epoch);
   if (!row || !stamp) return { ok: true, reason: null };
-  const fit = leaseFits(row, stamp, sink.authorityCatalog?.current?.().catalog ?? null);
+  const fit = fitsNow(store, row, stamp, sink.authorityCatalog?.current?.().catalog ?? null, env);
   if (!fit.ok) return fit;
   const added = toolsAdded(stamp, tools);
   return added.length ? { ok: false, reason: "tools_added", added } : { ok: true, reason: null };
@@ -1308,7 +1300,7 @@ export function currentAuthority(sink, { label = null, labels = [], selected = l
  *  the head visible. The writer orders its exact version digest against
  *  revocation in the same IMMEDIATE transaction as the authority checks.
  *  Without a fence this only checks recovery / obtains the rule for review. */
-export function stagingAuthority(sink, args) {
+export function stagingAuthority(sink, args, { env = process.env } = {}) {
   if (sink?.brokerRemote) return sink.brokerRemote.stagingAuthority(args);
   const refuse = (not_live) => ({ ok: false, not_live });
   const { work, asking, sources = [], writers = [], rows = [], fence = null } = args ?? {};
@@ -1323,7 +1315,7 @@ export function stagingAuthority(sink, args) {
     if (!root.ok || root.row.parent_lease_id || stagingCatalogRefusal(catalog)) return refuse("work");
     if (asking !== undefined) {
       const turn = live(asking);
-      if (!turn.ok || turn.row.campaign_id !== work || !leaseFits(turn.row, parseStamp(turn.row.authority_epoch), catalog).ok) return refuse("turn");
+      if (!turn.ok || turn.row.campaign_id !== work || !fitsNow(store, turn.row, parseStamp(turn.row.authority_epoch), catalog, env).ok) return refuse("turn");
     }
     const labels = new Set(rows);
     const publishers = new Set(writers);
@@ -1332,7 +1324,7 @@ export function stagingAuthority(sink, args) {
       if (!source?.lease_id || safeLeaseId(source.lease_id) !== source.lease_id) return refuse("source");
       const { ok, row } = live(source.lease_id);
       const stamp = parseStamp(row?.authority_epoch);
-      if (!row || row.campaign_id !== work || !stamp?.label || stamp.label !== source.row || !leaseFits(row, stamp, catalog).ok) return refuse("source");
+      if (!row || row.campaign_id !== work || !stamp?.label || stamp.label !== source.row || !fitsNow(store, row, stamp, catalog, env).ok) return refuse("source");
       // A normal turn may leave versions for recovery under its live
       // minter. An explicit stop, expiry or unverified ancestor may not,
       // nor work built on what a stopped lease made.
@@ -1431,7 +1423,7 @@ export function webAuthority(sink, { turn_id, siblings = [], tools = [], env = p
       const { ok, reason, row } = liveLease(sink, id, { now });
       const stands = ok || reason === "dependency_not_active" || reason === "dependency_limit";
       const stamp = parseStamp(row?.authority_epoch);
-      if (!stands || stamp?.kind !== kind || !leaseFits(row, stamp, catalog).ok) return null;
+      if (!stands || stamp?.kind !== kind || !fitsNow(sink.leases(), row, stamp, catalog, env).ok) return null;
       return { row, stamp, ok };
     };
     const primary = fitting(turn_id, STAMP_KIND.turn);
@@ -1473,7 +1465,7 @@ export function outsideAuthority(sink, { turn_id, siblings = [], offered, tool, 
   const live = (id, kind) => {
     const { ok, row } = liveLease(sink, id, { now: Date.now() / 1000 });
     const stamp = parseStamp(row?.authority_epoch);
-    if (!ok || stamp?.kind !== kind || !leaseFits(row, stamp, catalog).ok) return null;
+    if (!ok || stamp?.kind !== kind || !fitsNow(store, row, stamp, catalog, env).ok) return null;
     return { row, stamp };
   };
   const primary = live(turn_id, STAMP_KIND.turn);
@@ -1492,7 +1484,9 @@ export function outsideAuthority(sink, { turn_id, siblings = [], offered, tool, 
   }
   // A tool-specific exception on this turn never widens a named ancestor.
   const extend = scoped && primary.stamp.label && !leaseRows(store, catalog, primary.row.parent_lease_id).length;
-  const extensions = extend ? catalog.rows.filter((row) => rowsGrantTool(catalog, [row], offered)) : [];
+  // Nor does an approver add a row outside those the work may reach.
+  const rows = extend ? rowsInForce(store, turn_id, catalog, env) : null;
+  const extensions = extend ? catalog.rows.filter((row) => (!rows || rows.has(row.label)) && rowsGrantTool(catalog, [row], offered)) : [];
   return { turn, digest, scoped, grants, extensions };
 }
 
@@ -1545,7 +1539,7 @@ export function carryChildren(sink, { from_lease_id, to_lease_id, tools = [], en
         drop("unstamped");
         continue;
       }
-      const fit = leaseFits(child, stamp, catalog);
+      const fit = fitsNow(store, child, stamp, catalog, env);
       if (!fit.ok) {
         drop(fit.reason);
         continue;

@@ -57,7 +57,7 @@ import { ENVELOPE_RANK, envelopeWithin } from "./catalog_admit.js";
 import { normalizeDestinations } from "./destinations.js";
 import { egressForTaint } from "./ingress.js";
 import { digestFile } from "./policy_digest.js";
-import { overlapSession } from "./session_ceiling.js";
+import { overlapSession, rowsInForce } from "./session_ceiling.js";
 
 const MAX_TOOLS = 512;
 const TOOL_ID = /^[A-Za-z0-9_.:-]{1,220}@[0-9a-f]{16}$/;
@@ -318,6 +318,20 @@ export function leaseFits(lease, stamp, catalog) {
   const axis = own ? g.axis : [];
   if (!(lease.axis ?? []).every((a) => axis.includes(a))) return unfit("axis_narrowed", "axis", lease.axis ?? [], axis);
   return { ok: true, reason: null };
+}
+
+/**
+ * leaseFits, and the lease's row is still among those its work may reach
+ * (shared/session_ceiling.js), which the writer's GAS_SESSION_CEILING or an
+ * edit of the catalog's `session` block may have narrowed since the mint
+ * (reason `ceiling_outside`).
+ */
+export function fitsNow(store, lease, stamp, catalog, env) {
+  const fit = leaseFits(lease, stamp, catalog);
+  if (!fit.ok || !stamp?.label) return fit;
+  const rows = rowsInForce(store, lease.lease_id, catalog, env);
+  if (!rows || rows.has(stamp.label)) return fit;
+  return { ok: false, reason: "ceiling_outside", changed: { field: "ceiling", granted: stamp.label, current: [...rows].sort() } };
 }
 
 function narrower(a, b) {

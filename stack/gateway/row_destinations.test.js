@@ -275,6 +275,21 @@ test("on: the approver adds the narrowest row for the rest of the turn, and allo
   );
 });
 
+test("on: the approver is not asked to add a row the work may not reach", async () => {
+  const approver = fakeApprover(() => "approved");
+  const session = { ceiling: ["Read", "Pay"], default: ["Read", "Pay"], developer: "narrow", approval_carry_s: 900 };
+  await world(
+    async ({ gw, call, calls, bank }) => {
+      await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+      assert.equal((await call("bank__update_password", { password: "x" })).error, true);
+      assert.equal(approver.asked.length, 0);
+      assert.deepEqual(bank.sent, []);
+      assert.equal(calls().at(-1).decision, "refused");
+    },
+    { approver, catalog: { ...CATALOG, session } },
+  );
+});
+
 test("on: a new turn starts with no added row and no own records", async () => {
   const approver = fakeApprover(() => "approved");
   await world(

@@ -201,6 +201,41 @@ test("an installed catalog from before project is refused before --publish-* pin
   assert.doesNotMatch(advice(0).stdout, /publish-repo/);
 });
 
+test("a catalog without a session block, kept or given, is refused before --publish-* pins it and before any change", { skip }, () => {
+  const text = readFileSync(INSTALL, "utf8");
+  const start = text.indexOf('session_catalog="${CATALOG:-$ETC/catalog.json}"');
+  const end = text.indexOf("\nfi\n", start) + 4;
+  assert.ok(start > 0 && end > start);
+  assert.ok(end <= text.indexOf('if [ -n "$PUBLISH_REPO$PUBLISH_ID$PUBLISH_REF" ]'), "before the pin");
+  assert.ok(end < text.indexOf('say "accounts"'), "before any account or file is written");
+  const fn = (name) => text.match(new RegExp(`^${name}\\(\\)\\{[\\s\\S]*?^\\}$`, "m"))[0];
+  const dir = mkdtempSync(join(tmpdir(), "install-session-"));
+  const stack = fileURLToPath(new URL("../..", import.meta.url)).replace(/\/$/, "");
+  try {
+    const shipped = JSON.parse(readFileSync(join(stack, "catalog", "deskside.catalog.json"), "utf8"));
+    const { session: _session, ...before } = shipped;
+    const run = (kept, given = "") => {
+      writeFileSync(join(dir, "catalog.json"), JSON.stringify(kept));
+      return spawnSync("/bin/bash", ["-c", `set -euo pipefail; HALO_DIR=/h NODE="${process.execPath}" STACK="${stack}" ETC="${dir}" CATALOG="${given}"
+die(){ echo "$*" >&2; exit 1; }
+${fn("sign_cmd")}
+${fn("session_block_advice")}
+${text.slice(start, end)}`], { encoding: "utf8" });
+    };
+    const old = run(before);
+    assert.equal(old.status, 1);
+    assert.match(old.stderr, /catalog\.json has no "session" block/);
+    assert.match(old.stderr, /AXIS_CATALOG=<copy> .*sign_authority_manifest\.mjs/);
+    assert.match(old.stderr, /re-run with --catalog <copy>/);
+    assert.equal(run(shipped).status, 0);
+    const given = join(dir, "given.json");
+    writeFileSync(given, JSON.stringify(before));
+    assert.equal(run(shipped, given).status, 1, "a given one as well");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("staging, on unless GAS_TURN_STAGING kept or given says off, is refused before any change under a catalog below schema_version 3", () => {
   const text = readFileSync(INSTALL, "utf8");
   const setting = text.indexOf("staging_setting=\"$(extra_env_value GAS_TURN_STAGING | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')\"");

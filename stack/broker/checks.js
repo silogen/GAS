@@ -9,7 +9,7 @@
 // the time of asking, so a lease revoked after admission stops the exec, the
 // push or the write, and so does a stop of a lease whose work it received.
 
-import { leaseFits, parseStamp } from "../shared/authority_epoch.js";
+import { fitsNow, parseStamp } from "../shared/authority_epoch.js";
 import { destOnLease, egressHasAudience, pushRefsAllow } from "../shared/catalog.js";
 import { pullRequestDest } from "../shared/pull_request.js";
 import { EFFECT_TYPE, grantExpired } from "../shared/effect_grant.js";
@@ -532,12 +532,12 @@ export function checkFileGrant(
  * was over also counts (endedOnlyWithTurn), and is named in `turn_over`, so
  * long as the work it received from other leases still stands.
  */
-function grantLeasesLive(sink, grant, now, { turnOver = false } = {}) {
+function grantLeasesLive(sink, grant, now, { turnOver = false, env = process.env } = {}) {
   const named = { lease_id: grant.publish_lease_id ?? null, writer_lease_id: grant.writer_lease_id ?? null };
   const ended = [];
   const holds = (id) => {
     const live = liveNow(sink, id, now);
-    if (live.ok || !turnOver || live.reason !== "lease_not_active" || !endedOnlyWithTurn(sink, live.row, now)) return live;
+    if (live.ok || !turnOver || live.reason !== "lease_not_active" || !endedOnlyWithTurn(sink, live.row, now, env)) return live;
     // liveLease asks this only of a lease still ACTIVE.
     const standing = dependencyStanding(sink, live.row.lease_id, { now });
     if (!standing.ok) return { ok: false, reason: standing.reason, row: live.row, dependency: standing.dependency };
@@ -557,12 +557,12 @@ function grantLeasesLive(sink, grant, now, { turnOver = false } = {}) {
  * deadline; what it was minted under is live; and the catalog now still grants
  * what it held, which no sweep asks of a lease already stopped.
  */
-function endedOnlyWithTurn(sink, row, now) {
+function endedOnlyWithTurn(sink, row, now, env) {
   if (!row.parent_lease_id || (row.expiry != null && Number(row.expiry) <= now)) return false;
   return (
     sink.leases().endedWithTurn?.(row.lease_id, { over: true }) === true &&
     liveNow(sink, row.parent_lease_id, now).ok &&
-    leaseFits(row, parseStamp(row.authority_epoch), sink.authorityCatalog?.current?.()?.catalog ?? null).ok
+    fitsNow(sink.leases(), row, parseStamp(row.authority_epoch), sink.authorityCatalog?.current?.()?.catalog ?? null, env).ok
   );
 }
 
@@ -609,10 +609,10 @@ export function checkSqlGrant(sink, { grant_id, slot, resource, from, effect_id,
  * lease that was stopped. A turn that is simply over stops nothing here: the
  * hold outlives it by design, and the person's next message is not a no.
  */
-export function checkMailGrant(sink, { grant_id, slot, effect_id, dest_digest } = {}, { now = Date.now() / 1000 } = {}) {
+export function checkMailGrant(sink, { grant_id, slot, effect_id, dest_digest } = {}, { now = Date.now() / 1000, env = process.env } = {}) {
   const grant = typeof grant_id === "string" && grant_id ? sink.publishGrantById(grant_id) : null;
   if (!grant) return refuse("unknown_grant");
   if (grant.effect_type !== EFFECT_TYPE.mailSend) return refuse("not_a_mail_grant");
   if (grant.dest?.slot !== slot || !effect_id || grantEffectId(grant) !== effect_id) return refuse("grant_mismatch");
-  return onLeaseDest(sink, grantLeasesLive(sink, grant, now, { turnOver: true }), "mail", slot, dest_digest);
+  return onLeaseDest(sink, grantLeasesLive(sink, grant, now, { turnOver: true, env }), "mail", slot, dest_digest);
 }

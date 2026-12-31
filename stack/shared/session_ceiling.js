@@ -153,3 +153,17 @@ export function workRows(policy, rootCeiling) {
   const started = Array.isArray(rootCeiling) ? rootCeiling : policy.default;
   return new Set(started.filter((l) => policy.ceiling.includes(l)));
 }
+
+/** The rows the work of lease `id` may reach now, a Set, or null for every
+ *  row (no catalog): what its root recorded, within what `catalog` and the
+ *  writer's GAS_SESSION_CEILING allow. A policy that does not read allows none. */
+export function rowsInForce(store, id, catalog, env) {
+  if (!catalog) return null;
+  const row = id ? store?.get(id) ?? null : null;
+  const root = row?.campaign_id && row.campaign_id !== row.lease_id ? store?.get(row.campaign_id) ?? null : row;
+  try {
+    return workRows(sessionPolicy(catalog, env), root?.ceiling ?? null);
+  } catch {
+    return new Set();
+  }
+}

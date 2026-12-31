@@ -352,6 +352,14 @@ const RESUME_REFUSED = {
   lease_completing: "that work is completing",
   not_found: "this gateway's ledger has no such work",
 };
+// Why a start was refused for the rows it asked for.
+const ROWS_REFUSED = {
+  ceiling_outside: "it asked for rows this desk's catalog does not allow a work",
+  ceiling_not_chosen: "this desk's catalog does not let the person starting a work choose those rows",
+  ceiling_invalid: "the broker's GAS_SESSION_CEILING or the catalog's session block does not read; an operator fixes it",
+  ceiling_no_catalog: "the broker has no catalog to take rows from",
+  ceiling_mismatch: "that work started with other rows, and keeps them: resume it without --ceiling",
+};
 
 const two = (n) => String(n).padStart(2, "0");
 const at = (t) => {
@@ -488,6 +496,7 @@ if (answer.status !== 200) {
   const hint = {
     user_mismatch: "this account is not a desk user of this gateway. An operator adds one with install_service_accounts.sh --add-desk-user, and the account logs in again",
     session_belongs_to_another_user: "this gateway already has a session for another desk user. One gateway is one session",
+    session_has_rows: `this session's work ${answer.body?.lease_id ?? ""} started with ${answer.body?.ceiling?.length ? `the rows ${answer.body.ceiling.join(", ")}` : answer.body?.ceiling ? "no rows" : "no named rows"}, and a work keeps the rows it started with. Leave --ceiling out to carry it on, or end the session and start new work with other rows`,
     desk_users_missing: "the gateway's desk-user list is missing or empty",
     desk_users_unreadable: "the gateway cannot read its desk-user list",
     session_start_failed: /environment variable "[^"]+" is not allowed/.test(String(answer.body?.detail ?? ""))
@@ -508,7 +517,9 @@ if (cmd === "start" && unbound) {
         ? `; ${resume ?? "that lease"} is another account's work`
         : RESUME_REFUSED[unbound.code]
           ? `; ${RESUME_REFUSED[unbound.code]}`
-          : "";
+          : ROWS_REFUSED[unbound.code]
+            ? `; ${ROWS_REFUSED[unbound.code]}. Its calls are blocked until a start with other rows, or with none named`
+            : "";
   console.error(`[session-door] the session started without work: ${unbound.code}${live}${next}`);
   if (work?.length) {
     console.error("[session-door] your work you can resume, the last active first:");
