@@ -1,27 +1,29 @@
 {
-  "tag": "windows-v0.5.3",
-  "base_url": "https://github.com/silogen/GAS/releases/download/windows-v0.5.3",
+  "tag": "windows-v0.5.4",
+  "base_url": "https://github.com/silogen/GAS/releases/download/windows-v0.5.4",
   "archives": [
     {
-      "name": "gas-windows-host-windows-v0.5.3.tar.gz",
-      "sha256": "2783bf70558ad34106a8e77644fb30a0bf65e26e00947c6f1257e1447c9ef239",
+      "name": "gas-windows-host-windows-v0.5.4.tar.gz",
+      "sha256": "bb81379f1e479cd2bb5cda3f55ce67a93a29f88429fb89dda19b388f1e29674e",
       "files": {
         "LICENSE": "8d3c2493c3d30a68bc76d9c4b9b9482cf2c71dd24e378c6a7461f62f628a720e",
-        "THIRD_PARTY_NOTICES.md": "fb0c9c35ae70187466181e758f7a06a3b02c79c8c6db1a1bd412f6dc3803b598",
+        "THIRD_PARTY_NOTICES.md": "296067832d9993474577c8e02725ab2b0c1609f681ebcf4abe2a1de153138714",
         "console-interrupt.exe": "3ad83f2b1b5949e88b9450cc6366ac09ef5090667fbb4b411fa5e13773b0d14f",
         "openvmm.exe": "14b85536ec85f9688806cfc1a4a09d90e4f29ebbae7dec8b7fd554ebc196d870",
-        "ovmm-helper.exe": "65e7f00d5ba1b6377cf77f60197bf75d3f0420968c3d96b70a8de97a1a8a43d1"
+        "ovmm-helper.exe": "1719836dc8b23fec39a92c18959149d236169fb4c4b541b69141c7a7e362777b"
       }
     },
     {
-      "name": "gas-guest-windows-v0.5.3.tar.gz",
-      "sha256": "88e74916aa6ea2d433bcfc5403b5eee689edacc835be100faf7826f71075cbeb",
+      "name": "gas-guest-windows-v0.5.4.tar.gz",
+      "sha256": "e3dcf62a4d36e78b4ee98b9b5d8fca5d76f67b1261eff4e5a5d3314d356fa692",
       "files": {
         "LICENSE": "8d3c2493c3d30a68bc76d9c4b9b9482cf2c71dd24e378c6a7461f62f628a720e",
-        "THIRD_PARTY_NOTICES.md": "fb0c9c35ae70187466181e758f7a06a3b02c79c8c6db1a1bd412f6dc3803b598",
-        "rootfs.ext4": "3fdc547a965992bf6bf8a8eec8205236c4407e2b7c88c1eb742a46f175e6df02",
-        "vmlinux-6.18": "30521c5037d97a0589903beac74aed82b5e3026eb7992e88130ede204eac88db",
-        "workspace.ext4": "3c99f70009b9dc7638e0f343de64f7c56eee80f55971c4f7142d08673960ebd2"
+        "SOURCES": "f4b3fab6889e017b6a72d82730828dac89745758aa63a20728931058c6cd89f0",
+        "THIRD_PARTY_NOTICES.md": "296067832d9993474577c8e02725ab2b0c1609f681ebcf4abe2a1de153138714",
+        "rootfs.ext4": "e463100c4c61a924f6913dc4a97b7ad610944503b57399a9b4ae569100023408",
+        "vmlinux-6.18": "ec77246a374262422f117dccb87fb2a551dcd8ffc512ae0472fac998e84525ed",
+        "vmlinux.config": "ff57baf56647775afa0ab99d5a2ffffee779a9fde3472ee3dd38bb925cd82610",
+        "workspace.ext4": "e643b5a54e5502f3ba106e2bb92704bc746f159613c17a1c938b421d14263321"
       }
     }
   ]

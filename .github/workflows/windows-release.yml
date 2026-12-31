@@ -46,7 +46,7 @@ jobs:
       # artifact of this OpenVMM CI run (commit 6feb6f0e, kept until 2027-01-12).
       OPENVMM_RUN: "38639549342"
       OPENVMM_SHA256: 14b85536ec85f9688806cfc1a4a09d90e4f29ebbae7dec8b7fd554ebc196d870
-      LINUX_RELEASE: nightly-a86240fa646a54a5990ddeb552840e7b71fd47fe
+      LINUX_RELEASE: nightly-651c8351b8cc6e8dd3418f14c79043a561301b2d
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
