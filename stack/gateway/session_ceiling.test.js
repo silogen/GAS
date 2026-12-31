@@ -34,7 +34,8 @@ async function desk(session, fn) {
   const dir = mkdtempSync(join(tmpdir(), "gw-ceiling-"));
   const catalog = join(dir, "catalog.json");
   const shipped = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
-  writeFileSync(catalog, JSON.stringify({ ...shipped, session: { ...shipped.session, ...session } }));
+  const write = (block) => writeFileSync(catalog, JSON.stringify({ ...shipped, session: { ...shipped.session, ...block } }));
+  write(session);
   const db = join(dir, "audit.db");
   const open = [];
   const gateway = (env = {}, opts = {}) => {
@@ -68,7 +69,7 @@ async function desk(session, fn) {
     }
   };
   try {
-    await fn({ dir, gateway, leases });
+    await fn({ dir, gateway, leases, write });
   } finally {
     for (const gw of open.reverse()) await gw.close();
     rmSync(dir, { recursive: true, force: true });
@@ -185,5 +186,31 @@ test("a turn outside the work's rows says so on a call it blocks, and an approve
     } finally {
       await approver.close();
     }
+  });
+});
+
+test("a turn that would keep its lease does not once the session block leaves its row out: it is ReadOnly from the next call on", async () => {
+  await desk(INVESTIGATE, async ({ gateway, write }) => {
+    const gw = gateway();
+    const said = [];
+    const ask = async () => {
+      said.push({ role: "user", content: "run the tests" });
+      await gw.classifyRequest({ messages: [...said] });
+      said.push({ role: "assistant", content: "ok" });
+      return (await gw.runTool("echo hi")).event;
+    };
+    const first = await ask();
+    assert.equal(first.envelope, "ExecuteLocal");
+    const kept = await ask();
+    assert.deepEqual([kept.envelope, kept.lease_id], ["ExecuteLocal", first.lease_id], "the next such turn keeps the lease");
+    write({ ceiling: ["Investigation"], default: ["Investigation"], developer: "narrow" });
+    const inTurn = (await gw.runTool("echo hi")).event;
+    assert.notEqual(inTurn.envelope, "ExecuteLocal", "a call of the same turn");
+    for (let i = 0; i < 2; i++) {
+      const after = await ask();
+      assert.equal(after.envelope, "ReadOnly");
+      assert.notEqual(after.lease_id, first.lease_id);
+    }
+    assert.equal(gw.identity.outsideCeiling.label, "Testing");
   });
 });
