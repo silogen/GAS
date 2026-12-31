@@ -35,6 +35,7 @@ export const GATEWAY_OPS = new Set([
   "authorityStatus",
   "currentAuthority",
   "outsideAuthority",
+  "takeOutsideTool",
   "webAuthority",
   "stagingAuthority",
   "recordLeaseDependencies",

@@ -13,8 +13,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
-import { approvalRecordFromWire, checkTurnApproval, childApproved, requesterRefusal } from "./approvals.js";
-import { authorityId, stampText, toolId } from "../shared/authority_epoch.js";
+import { approvalRecordFromWire, checkTurnApproval, childApproved, requesterRefusal, takeOutsideTool } from "./approvals.js";
+import { authorityId, rowDigest, stampText, toolId } from "../shared/authority_epoch.js";
 import { assertCatalog } from "../shared/catalog.js";
 import { SqliteSink } from "../shared/sqlite_sink.js";
 
@@ -160,7 +160,7 @@ test("approval.record of an outside tool: the approver's, for a tool the held tu
   t.after(async () => { await db.close(); await rm(dir, { recursive: true, force: true }); });
   const sink = { leases: () => leases, approval: (id) => db.approval(id) };
   const base = { kind: "outside_tool", approval_id: "o1", session: "s", turn: 1, held_lease_id: "held", category: "Admin",
-    tool: update, approver: "bob" };
+    tool: update, row_digest: rowDigest(outside, "Admin"), taint_ref: null, approver: "bob" };
   const record = (msg, cat = outside) => approvalRecordFromWire(sink, { ...base, ...msg }, { catalog: cat });
   for (const [msg, reason] of [
     [{ approver_role: "requester" }, "requester_not_allowed"],
@@ -172,15 +172,33 @@ test("approval.record of an outside tool: the approver's, for a tool the held tu
     [{ category: "Nowhere" }, "unknown_catalog_row"],
     [{ category: "Close", tool: close }, "row_needs_turn_approval"],
     [{ category: "Pay" }, "row_does_not_grant_tool"],
+    [{ row_digest: undefined }, "approval_grant_changed"],
+    [{ taint_ref: 7 }, "invalid_taint_ref"],
   ]) assert.deepEqual(record(msg), { ok: false, reason }, JSON.stringify(msg));
-  const ok = record({});
+  // The row as asked had a destination check the catalog in force has not.
+  const asked = { ...outside, rows: outside.rows.map((x) => (x.label === "Admin" ? { ...x, destinations: { pinned: ["GB00PINNED"] } } : x)) };
+  assert.deepEqual(record({ row_digest: rowDigest(asked, "Admin") }), { ok: false, reason: "approval_grant_changed" });
+  const ok = record({ taint_ref: "t1:2" });
   assert.equal(ok.ok, true);
   assert.deepEqual([ok.row.tool, ok.row.category, ok.row.parent_lease_id, ok.row.approver_role], [update, "Admin", "root", "approver"]);
   assert.equal(db.recordApproval(ok.row).ok, true);
-  assert.deepEqual(db.outsideToolApprovals("root", update).map((r) => r.approval_id), ["o1"]);
-  assert.deepEqual(db.outsideToolApprovals("other-root", update), [], "another session's work root");
-  assert.deepEqual(db.outsideToolApprovals("root", close), [], "another tool");
-  assert.deepEqual(db.outsideToolApprovals("root", update, Date.now() / 1000 + 31 * 24 * 3600), [], "expired");
+  const taken = (over = {}) => db.outsideToolApprovals({ session: "s", parent_lease_id: "root", tool: update, ...over }).map((r) => [r.approval_id, r.taint_ref]);
+  assert.deepEqual(taken(), [], "recorded, not taken by the gateway that asked");
+  const spender = { ...sink, spendApprovalOnOutsideTool: (...a) => db.spendApprovalOnOutsideTool(...a) };
+  const take = (over = {}, opts) => takeOutsideTool(spender, { approval_id: "o1", session: "s", lease_id: "held", ...over }, opts);
+  for (const [over, reason, opts] of [
+    [{ approval_id: "o2" }, "approval_unknown"],
+    [{ session: "s2" }, "approval_other_session"],
+    [{ lease_id: "child" }, "approval_other_lease"],
+    [{}, "approval_expired", { now: Date.now() / 1000 + 301 }],
+  ]) assert.deepEqual(take(over, opts), { ok: false, reason });
+  assert.deepEqual(take(), { ok: true, reason: null });
+  assert.deepEqual(take(), { ok: false, reason: "approval_used" });
+  assert.deepEqual(taken(), [["o1", "t1:2"]]);
+  assert.deepEqual(taken({ session: "s2" }), [], "another session on the same work");
+  assert.deepEqual(taken({ parent_lease_id: "other-root" }), [], "another work root");
+  assert.deepEqual(taken({ tool: close }), [], "another tool");
+  assert.deepEqual(taken({ now: Date.now() / 1000 + 25 * 3600 }), [], "expired");
   const turn = checkTurnApproval(sink, "o1", { session: "s", parent: "root", envelope: "ReadOnly", category: "Admin" });
   assert.deepEqual(turn, { ok: false, reason: "approval_other_kind" }, "never a turn's approval");
   assert.equal(childApproved(sink, { approval_id: "o1", label: "Admin" }, "held", outside), false, "never a child's approval");

@@ -1386,11 +1386,13 @@ export function webAuthority(sink, { turn_id, siblings = [], tools = [], env = p
  *  approval or consult. The caller supplies candidate lease ids, never their
  *  rows, their liveness, or a copy of the catalog. A proposed extension is
  *  not a grant: only the approver's record of it, on its own socket, makes
- *  the tool a grant (`approved_row`) for the rest of the session. Unlike a
+ *  the tool a grant (`approved_row`) for the rest of `session`, and under
+ *  `taint_ref` (null when untainted) only if the approver was shown that
+ *  taint. Unlike a
  *  web request, it also needs the work the turn's own lease received to
  *  stand: the model may have read that work, and a send can carry it out. */
-export function outsideAuthority(sink, { turn_id, siblings = [], offered, tool, tools = [], env = process.env }) {
-  if (sink?.brokerRemote) return sink.brokerRemote.outsideAuthority({ turn_id, siblings, offered, tool, tools });
+export function outsideAuthority(sink, { turn_id, siblings = [], offered, tool, tools = [], session = null, taint_ref = null, env = process.env }) {
+  if (sink?.brokerRemote) return sink.brokerRemote.outsideAuthority({ turn_id, siblings, offered, tool, tools, session, taint_ref });
   if (!sink?.ok?.() || !turn_id || !offered || !tool?.startsWith(`${offered}@`)) return null;
   sweepAuthority(sink, env);
   const now = sink.authorityCatalog?.current?.();
@@ -1423,13 +1425,16 @@ export function outsideAuthority(sink, { turn_id, siblings = [], offered, tool, 
   const extend = scoped && primary.stamp.label && !leaseRows(store, catalog, primary.row.parent_lease_id).length;
   const extensions = extend
     ? catalog.rows.filter((row) => row.approval !== "require_approval" && rowsGrantTool(catalog, [row], offered))
+        .map((row) => ({ ...row, row_digest: rowDigest(catalog, row.label) }))
     : [];
   // A tool the approver added for this session is granted under the turn's
-  // lease, on the approver's record here, while the row is unchanged.
+  // lease, on the approver's record here, while the row is unchanged. A yes
+  // given before the session read untrusted content does not count after it.
   if (extend) {
-    for (const rec of sink.outsideToolApprovals?.(primary.row.parent_lease_id, tool) ?? []) {
+    for (const rec of sink.outsideToolApprovals?.({ session, parent_lease_id: primary.row.parent_lease_id, tool }) ?? []) {
+      if (taint_ref !== null && rec.taint_ref !== taint_ref) continue;
       const row = extensions.find((r) => r.label === rec.category);
-      if (!row || rec.row_digest !== rowDigest(catalog, row.label)) continue;
+      if (!row || rec.row_digest !== row.row_digest) continue;
       grants.push({ lease_id: turn_id, label: row.label, row: { ...row }, by: "approved_row", approval_id: rec.approval_id });
       break;
     }

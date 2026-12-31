@@ -768,8 +768,16 @@ An approver adds only the reviewed tool, under a row that grants it and is not
 with the broker (`axis.approval.recorded` with `tool`, §3.12), which then
 grants that tool under each turn lease of the session, `by` `approved_row`,
 without asking again, while the row's grant is unchanged, the session's work
-root is live and the record is under 30 days old. No lease is minted for it.
-A yes the broker did not record is refused, with `widen_recorded` `false`.
+root is live and the record is under 24 hours old. It counts only for the
+session it was given in, not for a later one on the same work. A yes given
+before the session read untrusted content does not count while it is tainted:
+the approver is asked again and shown the taint, and that yes counts until
+more untrusted content is read. No lease is minted for it. The yes counts once
+the gateway that asked takes it (`axis.approval.used`, `use` `outside_tool`):
+one that comes after the gateway stopped waiting (`GAS_HOLD_WAIT_S`, when the
+request also ends at the approver), or that another approver's no overruled,
+grants nothing. A yes the broker did not record is refused, with
+`widen_recorded` `false`.
 After two refusals to add the same tool in a turn, its call
 is refused without asking, with `widen_decision` `refused_this_turn` and no
 `widen_approval_id`. A held destination the approver approved passes for the
@@ -1397,8 +1405,10 @@ gateway hears of it, in the broker's own rows (§3.14):
   row says nothing, or a plan a `require_approval` row covers without
   `approver: self` (`requester_not_allowed`), or with no catalog
   (`requester_no_catalog`); the approval is then not recorded. An outside
-  tool's approval (`kind` `outside_tool`, §3.7) adds `tool`, `row_digest`
-  and `parent_lease_id` (the session's work root); it is an approver's only
+  tool's approval (`kind` `outside_tool`, §3.7) adds `tool`, `row_digest`,
+  `parent_lease_id` (the session's work root) and `taint_ref` (the taint the
+  approver was shown, null for none); it is refused when the row is not the one
+  the approver was shown (`approval_grant_changed`), and is an approver's only
   (`requester_not_allowed`), for a tool the held turn lease was offered
   (`tool_not_offered`), under a row that grants it (`row_does_not_grant_tool`)
   and is not `require_approval` (`row_needs_turn_approval`), and is never a
@@ -1408,8 +1418,8 @@ gateway hears of it, in the broker's own rows (§3.14):
   one stands only on a row that says `self` and names its repository
   (`requester_publish`). It never mints a turn (`approval_other_kind`).
 - **`axis.approval.used`:** `approval_id`, `lease_id` (the lease it minted,
-  or for a pull request the lease it was asked under), `use` (`turn` \|
-  `catalog_child` \| `pull_request`), and the `label` of a catalog child.
+  or for a pull request or an outside tool the lease it was asked under), `use`
+  (`turn` \| `catalog_child` \| `pull_request` \| `outside_tool`), and the `label` of a catalog child.
 
 A turn lease asked for with an approval the broker does not hold, or holds
 for another session, category, parent, or a narrower envelope, or that has
