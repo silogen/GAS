@@ -24,14 +24,15 @@
 //
 // A new signed catalog lifts the withdrawal at the broker's start only if
 // its manifest version is higher than the one the withdrawal was recorded
-// under and it changes or removes the row. A catalog that carries the row
+// under and it changes or removes the row, compared with both the row in
+// force and the signed one at the withdrawal. A catalog that carries either
 // unchanged leaves it withdrawn (axis.row.withdrawal_kept), so publishing an
 // unrelated catalog does not bring the row back.
 //
-// Under PR #345's dependency walk, a withdrawal is a stop, not a normal end:
-// a lease that received work from a lease the withdrawal ended is refused
-// too (rowWithdrawnChain on each source), also when that source ended with
-// its turn before the withdrawal.
+// A withdrawal is a stop, not a normal end: a lease that received work from a
+// lease the withdrawal ended is refused too (dependency_not_active,
+// LeaseAuthority.dependencyStanding), also when that source ended with its
+// turn before the withdrawal, and after a restore.
 
 import { randomUUID } from "node:crypto";
 
@@ -82,6 +83,7 @@ export function withdrawRow(sink, msg, { loaded, authority = null, production = 
   const force = inForce(sink);
   const fields = {
     row_digest: rowDigest(force.catalog, label) ?? rowDigest(loaded, label),
+    signed_row_digest: rowDigest(loaded, label),
     authority_version: Number.isSafeInteger(authority?.version) ? authority.version : null,
     manifest_digest: authority?.digest ?? null,
     catalog_digest: force.digest,
@@ -130,9 +132,10 @@ function restore(sink, { label, withdrawal_id, now, ...fields }) {
   return out.ok ? { ok: true, withdrawal: brief(out.withdrawal) } : { ok: false, error: out.reason };
 }
 
-/** Every withdrawal in force, as gas-approve rows lists them. */
+/** Every withdrawal in force, as gas-approve rows lists them; refused when the authority log cannot be read. */
 export function listWithdrawals(sink) {
-  return { ok: true, withdrawals: (sink.leases()?.rowWithdrawals?.() ?? []).map(brief) };
+  const all = sink.leases()?.rowWithdrawals?.() ?? null;
+  return all ? { ok: true, withdrawals: all.map(brief) } : { ok: false, error: "authority_log_unreadable" };
 }
 
 /**
@@ -149,7 +152,9 @@ export function supersedeWithdrawals(sink, { catalog, authority = null, log = ()
   for (const w of sink.leases()?.rowWithdrawals?.() ?? []) {
     if (!(Number.isSafeInteger(w.authority_version) && version > w.authority_version)) continue;
     const row_digest = rowDigest(catalog, w.label);
-    if (row_digest !== null && row_digest === w.row_digest) {
+    // Unchanged from the row in force, or from the signed one an edit of the
+    // catalog file had narrowed before the withdrawal.
+    if (row_digest !== null && (row_digest === w.row_digest || row_digest === w.signed_row_digest)) {
       sink.emit({
         event: "axis.row.withdrawal_kept",
         time: now,
@@ -192,6 +197,7 @@ function brief(w) {
     approver_source: w.approver_source ?? null,
     authority_version: w.authority_version ?? null,
     row_digest: w.row_digest ?? null,
+    signed_row_digest: w.signed_row_digest ?? null,
     withdrawn_at: w.time ?? w.requested_at ?? null,
     seq: w.seq ?? null,
     ...(w.restored ? { restored: { by: w.restored.by ?? null, approver: w.restored.approver ?? null, reason: w.restored.reason ?? null } } : {}),

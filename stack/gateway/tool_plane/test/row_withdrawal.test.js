@@ -27,6 +27,7 @@ import {
   commitRunAdmit,
   commitTurnChild,
   currentAuthority,
+  recordLeaseDependencies,
   retireTurnCone,
   stagingAuthority,
 } from "../broker.js";
@@ -299,6 +300,89 @@ test("a release is refused for the asking turn and for a source that ended norma
     const source = stagingAuthority(sink, { work: ended.work, sources: [{ lease_id: ended.turnLease, row: "Testing" }] });
     assert.deepEqual([source.ok, source.not_live, source.withdrawal?.withdrawal_id], [false, "source", withdrawal.withdrawal_id]);
     assert.equal(events(w.dbPath, "axis.row.refused").filter((e) => e.check === "staging").length, 2);
+  }));
+
+test("a lease that received work from a withdrawn one is refused: while its source was live, once its turn had ended normally, two steps away, and after a restore", () =>
+  withWriter((w) => {
+    const sink = w.sink();
+    // Each source and receiver is a turn of one work, as a session's turns are.
+    const inWork = (source, category) => {
+      const row = w.loaded.rows.find((r) => r.label === category);
+      const m = commitTurnChild(sink, { identity: source.identity, envelope: row.envelope, egress: [], category, catalog: w.loaded, tools: [QA], env: w.env });
+      assert.equal(m.minted, true);
+      return m.lease;
+    };
+    const depend = (to, from) => recordLeaseDependencies(sink, { lease_id: to, sources: [{ lease_id: from, commits: [] }] });
+    let seq = 0;
+    const admitOn = (s, lease) => admit(sink, { identity: s.identity, turnLease: lease }, seq++, w.env);
+
+    const live = turn(sink, w, { labels: [] });
+    const fromLive = inWork(live, "Investigation").lease_id;
+    const ended = turn(sink, w, { labels: [] });
+    const fromEnded = inWork(ended, "Investigation").lease_id;
+    const twoAway = inWork(ended, "Investigation").lease_id;
+    const none = turn(sink, w, { category: "Investigation", labels: [] });
+    assert.equal(depend(fromLive, live.turnLease).ok, true);
+    assert.equal(depend(fromEnded, ended.turnLease).ok, true);
+    assert.equal(depend(twoAway, fromEnded).ok, true);
+    retireTurnCone(sink, ended.turnLease, [], { over: true });
+    for (const [s, id] of [[live, fromLive], [ended, fromEnded], [ended, twoAway]]) {
+      assert.equal(sink.leases().dependencyStanding(id).ok, true, "before the withdrawal the work stands");
+      assert.equal(admitOn(s, id).admission.run, true);
+    }
+
+    const { withdrawal } = withdraw(sink, w.loaded);
+    const check = (when) => {
+      for (const [s, id, source] of [[live, fromLive, live.turnLease], [ended, fromEnded, ended.turnLease], [ended, twoAway, ended.turnLease]]) {
+        const got = liveLease(sink, id);
+        assert.deepEqual([got.ok, got.reason, got.dependency], [false, "dependency_not_active", source], when);
+        const r = admitOn(s, id);
+        assert.deepEqual([r.admission.run, r.admission.block_reason], [false, BLOCK_REASON.dependency_not_active], when);
+      }
+      assert.equal(liveLease(sink, none.turnLease).ok, true, "one that received nothing goes on");
+    };
+    check("withdrawn");
+    assert.equal(depend(none.turnLease, live.turnLease).ok, false);
+    assert.equal(restoreRow(sink, { label: "Testing", withdrawal_id: withdrawal.withdrawal_id, reason: "rotated the credential", approver: "ops" }).ok, true);
+    check("restored since");
+  }));
+
+test("a withdrawn lease is still ACTIVE, and what runs beside its calls (an open service) is told it no longer stands", () =>
+  withWriter((w) => {
+    const sink = w.sink();
+    const a = turn(sink, w);
+    const stands = () => recordLeaseDependencies(sink, { lease_id: a.turnLease, sources: [] });
+    assert.equal(stands().ok, true);
+    withdraw(sink, w.loaded);
+    assert.equal(sink.leases().get(a.turnLease).state, "ACTIVE");
+    assert.deepEqual([stands().ok, stands().reason], [false, "row_withdrawn"]);
+  }));
+
+test("a row narrowed in the catalog file before its withdrawal: a newer signed catalog with the original row does not lift it", () =>
+  withWriter((w) => {
+    const sink = w.sink();
+    const narrowed = { ...w.loaded, rows: w.loaded.rows.map((r) => (r.label === "Testing" ? { ...r, envelope: "ReadOnly" } : r)) };
+    const force = sink.authorityCatalog;
+    sink.authorityCatalog = { current: () => ({ ...force.current(), catalog: narrowed }) };
+    const put = withdrawRow(sink, { label: "Testing", withdrawal_id: "wd-n", reason: WHY, approver: "ops" }, { loaded: w.loaded, authority: { version: 1 } });
+    assert.equal(put.ok, true);
+    assert.notEqual(put.withdrawal.row_digest, put.withdrawal.signed_row_digest);
+    assert.deepEqual(supersedeWithdrawals(sink, { catalog: w.loaded, authority: { version: 2 } }), { lifted: [], kept: ["wd-n"] });
+    assert.deepEqual(supersedeWithdrawals(sink, { catalog: narrowed, authority: { version: 3 } }), { lifted: [], kept: ["wd-n"] });
+    const other = { ...w.loaded, rows: w.loaded.rows.map((r) => (r.label === "Testing" ? { ...r, egress: [], envelope: "WriteCapable" } : r)) };
+    assert.deepEqual(supersedeWithdrawals(sink, { catalog: other, authority: { version: 4 } }), { lifted: ["wd-n"], kept: [] });
+    sink.authorityCatalog = force;
+  }));
+
+test("a damaged authority log: the withdrawals cannot be listed, rather than none", () =>
+  withWriter((w) => {
+    withdraw(w.sink(), w.loaded, { withdrawal_id: "wd-d" });
+    w.sink().close();
+    const db = new Database(w.dbPath);
+    for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'authority_log'").all()) db.exec(`DROP TRIGGER "${name}"`);
+    db.prepare("UPDATE authority_log SET payload = replace(payload, 'wd-d', 'wd-x') WHERE payload LIKE '%wd-d%'").run();
+    db.close();
+    assert.deepEqual(listWithdrawals(w.restart()), { ok: false, error: "authority_log_unreadable" });
   }));
 
 test("withdraw: a known row, a written reason and, in production, a kernel-named approver; a replay is one record", () =>

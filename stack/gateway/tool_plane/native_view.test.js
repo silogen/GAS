@@ -19,6 +19,7 @@ function fixture({ commit, policyFor = (id) => `policy of ${id}` } = {}) {
   const log = [];
   const states = { L1: "ACTIVE", L2: "ACTIVE" };
   const ended = new Set();
+  const withdrawn = new Set();
   const records = [];
   const commits = [];
   const session = createNativeSession({
@@ -38,11 +39,12 @@ function fixture({ commit, policyFor = (id) => `policy of ${id}` } = {}) {
     prepare: async (lease) => prepared.push(lease),
     leaseState: (id) => states[id] ?? null,
     endedHere: (id) => ended.has(id),
+    withdrawn: (id) => withdrawn.has(id),
     policyFor,
     onRecord: (r) => records.push(r),
     log: (...a) => log.push(a.join(" ")),
   });
-  return { session, executor, view, states, ended, records, commits, prepared };
+  return { session, executor, view, states, ended, withdrawn, records, commits, prepared };
 }
 
 test("a turn's first native call fills the view from its lease, seeded first, once; a lease not ACTIVE is never filled", async () => {
@@ -114,6 +116,25 @@ test("a lease gone from the sandbox before its calls were kept drops them too; o
   g.ended.add("L1");
   await g.view.sync(request([result("t1")]));
   assert.deepEqual([g.commits.length, g.commits[0].lease], [1, "dir-L1"], "committed under the lease it was granted under");
+});
+
+test("a lease whose catalog row was withdrawn keeps none of its calls, though it is ACTIVE or ended here at a turn boundary, and is not filled again", async () => {
+  for (const ended of [false, true]) {
+    const f = fixture();
+    await f.view.ensure("L1");
+    f.session.announce([EDIT("t1")]);
+    if (ended) {
+      f.states.L1 = "REVOKED";
+      f.ended.add("L1");
+    }
+    f.withdrawn.add("L1");
+    const body = request([result("t1")]);
+    assert.deepEqual(await f.view.sync(body), { changed: true });
+    assert.deepEqual([f.commits.length, f.records[0].dropped_because], [0, "row_withdrawn"]);
+    assert.equal(body.messages[2].content[0].content, notKeptText("/work/project/a.py"));
+    f.states.L1 = "ACTIVE";
+    assert.equal(await f.view.ensure("L1"), false);
+  }
 });
 
 test("a switch to the next lease with calls still pending does not keep them", async () => {

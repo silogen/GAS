@@ -31,6 +31,7 @@ import { createUnifiedGateway } from "./unified_server.js";
 import { askSessionDoor, projectStaging, projectStagingAction } from "./session_door.js";
 import { createStagingPlane, STAGING_APPLY_SCRIPT, stagingApplySpec } from "./staging_plane.js";
 import { retireLeaseCone, stagingAuthority } from "./tool_plane/broker.js";
+import { brokerApprovalRecorderFromEnv, brokerRowsFromEnv } from "../broker/client.js";
 import { startBrokerProcess } from "../broker/test_support.js";
 import { pullInto, readFrames } from "../shared/project_tree.js";
 import { selfApprovable, startApprover } from "../approver/server.js";
@@ -124,13 +125,18 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, ap
   const dir = await mkdtemp(join(tmpdir(), "uni-staging-"));
   const ipc = (name) => (process.platform === "win32" ? `\\\\.\\pipe\\gas-staging-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`));
   const sockets = { gateway: ipc("gw"), admin: ipc("admin") };
-  const approverService = approver
-    ? await startApprover({ gatewaySocket: sockets.gateway, adminSocket: sockets.admin, timeoutS: 30, logPath: join(dir, "decisions.jsonl") })
-    : null;
   const admin = (msg) => requestOnce(sockets.admin, { approver: "bob", ...msg });
   const catalogPath = join(dir, "catalog.json");
   await writeFile(catalogPath, JSON.stringify(catalog));
-  const broker = brokerTest ? await startBrokerProcess(brokerTest, { AXIS_CATALOG: catalogPath }) : null;
+  const broker = brokerTest ? await startBrokerProcess(brokerTest, { AXIS_CATALOG: catalogPath }, { approver: approver === "broker" }) : null;
+  // approver: "broker" records each approval, and withdraws rows, on the broker's approver socket.
+  const onBroker = approver === "broker" ? { APPROVER_BROKER_SOCKET: broker.env.BROKER_APPROVER_SOCKET } : null;
+  const approverService = approver
+    ? await startApprover({
+        gatewaySocket: sockets.gateway, adminSocket: sockets.admin, timeoutS: 30, logPath: join(dir, "decisions.jsonl"),
+        ...(onBroker ? { recordApproval: brokerApprovalRecorderFromEnv(onBroker), rowAuthority: brokerRowsFromEnv(onBroker) } : {}),
+      })
+    : null;
   const jev = join(dir, "jev.json");
   await writeFile(jev, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(Object.entries(noul).map(([k, v]) => [k, { noul: v }])) }));
   const env = {
@@ -494,6 +500,32 @@ test("sandbox, with the broker: an open service ends when the work its lease hol
     assert.deepEqual(closed()[1], [testing, "lease_ended"]);
     assert.equal(helper.calls.filter((c) => c.op === "stop_service").length, 2);
   }, { brokerTest: t, door: true, approver: true, catalog, extraEnv: { GAS_SERVICE_PORTS: "on" } });
+});
+
+test("sandbox, with the broker: an open service ends when the catalog row of its lease is withdrawn, though the lease stays ACTIVE", async (t) => {
+  const catalog = { ...CATALOG, rows: CATALOG.rows.map((r) => (r.label === "Testing" ? { ...r, egress: [{ audience: "services", scopes: [] }] } : r)) };
+  await world(async ({ gw, call, events, admin, helper }) => {
+    const until = async (what, ms = 10_000) => {
+      for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) {
+        const got = await what();
+        if (got) return got;
+      }
+      return null;
+    };
+    await gw.classifyRequest(newTurn("run the tests"));
+    const lease = gw.identity.turnLeaseId;
+    assert.equal((await gw.runTool("write app.py one")).ran, true);
+    const answer = call("open_service", { service_id: "web", command: "serve" });
+    const asked = await until(async () => (await admin({ op: "list" })).pending.find((p) => p.kind === "service"));
+    assert.equal((await admin({ op: "approve", approval_id: asked.approval_id })).type, "ok");
+    assert.match(await answer, /^Service web is running/);
+    assert.equal((await admin({ op: "withdraw_row", label: "Testing", reason: "credential leak suspected" })).type, "row_withdrawn");
+    assert.equal(gw.sink.leases().get(lease).state, "ACTIVE");
+    const closed = () => events("axis.service_close");
+    assert.ok(await until(() => closed().length), "at the service's next check");
+    assert.deepEqual([closed()[0].service.lease_id, closed()[0].service.reason], [lease, "lease_ended"]);
+    assert.equal(helper.calls.filter((c) => c.op === "stop_service").length, 1);
+  }, { brokerTest: t, door: true, approver: "broker", catalog, noul: { Investigation: 0.1, Testing: 0.95, Development: 0.1 }, extraEnv: { GAS_SERVICE_PORTS: "on" } });
 });
 
 test("host AXIS: once the work is revoked, the agent's release is refused and the head does not move", async () => {

@@ -87,11 +87,13 @@ export function liveLease(sink, lease_id, { now = null } = {}) {
   if (!row) return { ok: false, reason: "unknown_lease", row: null };
   let at = row;
   for (let depth = 0; ; depth += 1) {
+    // Before its state: a lease that ended with its turn is still one the
+    // withdrawal stopped, and what outlives a turn (a confirmed mail) must see it.
+    const withdrawn = store.withdrawnLease?.(at.lease_id) ?? null;
+    if (withdrawn) return { ok: false, reason: "row_withdrawn", row, withdrawal: withdrawalNamed(withdrawn, at.lease_id) };
     if (at.state !== LEASE_STATE.ACTIVE) {
       return { ok: false, reason: at === row ? "lease_not_active" : "parent_not_active", row };
     }
-    const withdrawn = store.withdrawnLease?.(at.lease_id) ?? null;
-    if (withdrawn) return { ok: false, reason: "row_withdrawn", row, withdrawal: withdrawalNamed(withdrawn, at.lease_id) };
     if (now != null && at.expiry != null && Number(at.expiry) <= now) {
       return { ok: false, reason: at === row ? "lease_expired" : "parent_expired", row };
     }

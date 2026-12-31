@@ -1529,7 +1529,9 @@ Written by the broker process itself, in the transaction they record:
   `admission` record of kind `row.withdraw` on `lease_id` `row:<label>`).
   `label`, `withdrawal_id`, `reason`, `approver`, `approver_uid`,
   `approver_source` (`kernel` in production), `row_digest` (the row's
-  version in force), `authority_version` and `manifest_digest` (the signed
+  version in force), `signed_row_digest` (its version in the signed catalog,
+  which differs when the catalog file was narrowed since),
+  `authority_version` and `manifest_digest` (the signed
   manifest it was recorded under, null without one), `catalog_digest`,
   `requested_at`. From then on every lease stamped with the row and minted
   before it, and every lease under one, is refused at its next admit,
@@ -1541,12 +1543,13 @@ Written by the broker process itself, in the transaction they record:
   lifted: `by` `approver` (`gas-approve restore-row`: `approver`,
   `approver_uid`, `approver_source`, `reason`) or `catalog` (a newer signed
   catalog, at the broker's start, whose manifest version is higher than the
-  one the withdrawal was recorded under and that changes or removes the
-  row: `authority_version`, `manifest_digest`, `row_digest` null when
+  one the withdrawal was recorded under and whose row is neither the
+  withdrawal's `row_digest` nor its `signed_row_digest`: `authority_version`, `manifest_digest`, `row_digest` null when
   removed, `reason`). Leases may be minted under the row again; the leases
   the withdrawal refused stay refused.
 - **`axis.row.withdrawal_kept`:** at the broker's start, a newer catalog
-  carries a withdrawn row unchanged, so the withdrawal stays: `label`,
+  carries a withdrawn row unchanged (as signed or as in force at the
+  withdrawal), so the withdrawal stays: `label`,
   `withdrawal_id`, `authority_version`, `withdrawn_under`, `row_digest`.
 - **`axis.row.refused`:** a check refused a lease because of a withdrawal.
   `check` (`admit`, `mint`, `staging`, `receipt.redeem`, `harness.redeem`,
@@ -1963,8 +1966,8 @@ from), and:
   `bytes_out` and `status` (by class, `2xx`, `4xx`, ...). Counts since it
   opened.
 - `axis.service_close`: `reason` (`closed`, `lease_ended`: no longer live
-  at the epoch it opened under, or holding work from a lease that was stopped
-  (§12), `lease_released:<why>`: its lease left the sandbox, as at a turn's
+  at the epoch it opened under, under a withdrawn catalog row, or holding work
+  from a lease that was stopped (§12), `lease_released:<why>`: its lease left the sandbox, as at a turn's
   end, or was set aside for a later turn (`set_aside`, §3.16), `tainted`, `idle`, `gateway_closing`),
   `stopped` (the helper stopped it), `opened_at`, `duration_s` and the
   counts.
@@ -2050,7 +2053,7 @@ What happened **after** admission.
 | `workspace_not_seeded` | The turn's lease was not given the work's latest files (`axis.workspace_seed` §3.9 says why: `source_not_synced`, `source_lost`, `source_busy` or `copy_failed`; with `GAS_TURN_STAGING=on`, also `staging_not_brought_up`, §3.9.6), so no call runs on it. `admission.decision` stays `admit`, `admission.reason=workspace_not_seeded`. AXIS never ran. |
 | `principal_mismatch` | The presented lease is another account's work (§3.3.3): its owner the kernel named as another uid than the session acts as, or (a session the kernel named) an asserted owner of another name. Recorded as `axis.lineage.principal_mismatch`. |
 | `lease_revoked` | The lease, or any lease above it, is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
-| `dependency_not_active` | The lease is `ACTIVE`, but it holds work it received from a lease that was stopped (§12, dependencies): a staging bring-up, a seed or carry, or a subagent's delivered changes. `admission.decision=refuse`, `admission.reason=dependency_not_active`. The refusal names the stopped lease: `dependency` on the `axis.toolcall` row, and in what the agent is told. AXIS never ran, and nothing runs on the lease again. |
+| `dependency_not_active` | The lease is `ACTIVE`, but it holds work it received from a lease that was stopped, or whose catalog row was withdrawn, also after that lease ended normally (§12, dependencies): a staging bring-up, a seed or carry, or a subagent's delivered changes. `admission.decision=refuse`, `admission.reason=dependency_not_active`. The refusal names the stopped lease: `dependency` on the `axis.toolcall` row, and in what the agent is told. AXIS never ran, and nothing runs on the lease again. |
 | `dependency_limit` | The lease is `ACTIVE` and no lease whose work it holds was found stopped, but that work reaches more than 1024 leases (§12, dependencies), more than a check walks. `admission.decision=refuse`, `admission.reason=dependency_limit`, and no `dependency`. New work (`AXIS_NEW_WORK`) starts without them. AXIS never ran. |
 | `authority_changed` | The lease, or one above it, no longer fits what is in force (§17, lease stamp): its catalog row was removed or narrowed, now needs an approval it was not minted on, or an outside tool is offered that the turn's lease was not granted with. The writer revoked it (`axis.authority.changed`). The gateway admits again only what no longer fits, under what is in force now, which may ask for approval, and runs the call again once. Leases that still fit carry on. |
 | `row_withdrawn` | The lease, or one above it, is stamped with a catalog row an approver withdrew after it was minted (`axis.row.withdrawn`). Terminal: unlike `authority_changed`, nothing is admitted again and the model is told not to retry; neither a restore nor a new catalog brings the lease back. `admission.withdrawal` names `label`, `withdrawal_id`, `withdrawn_lease_id` and `withdrawn_at`. |
@@ -2577,7 +2580,7 @@ or the one whose calls were dropped). `native_commit` carries:
 | `conflicts` | `[{ path, provenance, tool_use_ids }]`: not applied; the view's copy reset to the lease's |
 | `rewinds_refused` | `[{ path, reason }]`: rewinds the policy refused; the view's copy reset to the lease's |
 | `dropped` | `[{ path, tool_use_ids }]`, on a drop only: calls not kept; the view is reset at its next fill |
-| `dropped_because` | on a drop only: `lease_revoked`, `lease_gone` (it left the session sandbox) or `turn_ended` (the next turn's fill came first) |
+| `dropped_because` | on a drop only: `lease_revoked`, `lease_gone` (it left the session sandbox), `row_withdrawn` (its catalog row was withdrawn) or `turn_ended` (the next turn's fill came first) |
 | `lease_id` | the lease written, or whose calls were dropped |
 | `apply_refused` | on a refused apply only: why AXIS (or the lease's policy, when none passes its pin) refused writing the changes into the lease. Every change had been judged first, so this is a fault in GAS: nothing applied, the session stopped, every later request refused with the reason |
 | `baseline` | paths taken as the harness's own, never applied (the native baseline beside the catalog; `axis.session_start` `native_file_tools`) |

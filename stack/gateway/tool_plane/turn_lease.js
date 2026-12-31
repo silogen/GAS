@@ -29,8 +29,10 @@ import { DEFAULT_ENVELOPE, normalizeEnvelope } from "../../shared/envelope_polic
  * @returns {{
  *   acted: boolean, minted?: boolean, held?: boolean,
  *   envelope?: string, category?: string|null, lease?: object,
- *   policyDigest?: string|null, reason?: string
+ *   policyDigest?: string|null, reason?: string, withdrawal?: object, asked?: string
  * }}
+ *   withdrawal: the turn was not minted because its catalog row is withdrawn;
+ *   asked is the envelope it asked for.
  */
 export function mintTurnChild({ sink, identity, turn, env = process.env, envelopeSource = null, approver = null, approval_id = null, catalog = null, tools = [], succeeds = null }) {
   // A session its start did not bind has no root; a claimed campaign id is not one.
@@ -98,5 +100,6 @@ export function mintTurnChild({ sink, identity, turn, env = process.env, envelop
     envelope: DEFAULT_ENVELOPE,
     category: cls.category ?? null,
     reason: res.reason,
+    ...(res.withdrawal ? { withdrawal: res.withdrawal, asked: normalizeEnvelope(cls.envelope) } : {}),
   };
 }

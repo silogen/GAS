@@ -20,7 +20,7 @@ import { startApprover } from "../approver/server.js";
 import { requestOnce } from "../approver/protocol.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
 import { BLOCK_REASON } from "../gateway/tool_plane/disposition.js";
-import { commitLineageStart, commitRunAdmit, commitTurnChild } from "../gateway/tool_plane/broker.js";
+import { commitLineageStart, commitRunAdmit, commitTurnChild, rowWithdrawnChain } from "../gateway/tool_plane/broker.js";
 import { defaultCatalogPath, loadCatalogFile } from "../shared/catalog.js";
 
 const WHY = "credential leak suspected on this row";
@@ -80,6 +80,11 @@ test("an approver withdraws a row on the admin socket; the broker records it and
     assert.equal(r.admission.block_reason, BLOCK_REASON.row_withdrawn);
     assert.equal(r.admission.policyAdmission.withdrawal.withdrawal_id, withdrawal_id);
   }
+
+  // What the gateway reads beside a call (its native view, a running subagent).
+  assert.deepEqual([sink.leases().get(a.lease.lease_id).state, sink.leases().withdrawnLease(a.lease.lease_id).withdrawal_id], ["ACTIVE", withdrawal_id]);
+  assert.equal(rowWithdrawnChain(sink, a.lease.lease_id).withdrawal_id, withdrawal_id);
+  assert.equal(sink.leases().withdrawnChain(a.identity.lineage.lease_id), null, "the session's own lease is not of that row");
 
   const db = b.db();
   try {

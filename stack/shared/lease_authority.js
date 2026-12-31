@@ -1171,10 +1171,11 @@ export class LeaseAuthority {
     return this.#fold.sync(this.#db).rowWithdrawal(label);
   }
 
-  /** Every row withdrawal in force. */
+  /** Every row withdrawal in force; null when the log cannot be read. */
   rowWithdrawals() {
-    if (this.#startBroken) return [];
-    return this.#fold.sync(this.#db).rowWithdrawals();
+    if (this.#startBroken) return null;
+    const fold = this.#fold.sync(this.#db);
+    return fold.broken ? null : fold.rowWithdrawals();
   }
 
   /** The withdrawal that ended `lease_id` (AuthorityFold.withdrawnLease), or null. */
@@ -1373,7 +1374,9 @@ export class LeaseAuthority {
    * Whether the work `lease_id` received from other leases still stands. The
    * leases it and every lease above it depend on, each lease above those,
    * and whatever those depend on in turn, must each be ACTIVE (and, with
-   * `now`, not past its deadline) or have ended normally (endedNormally). The
+   * `now`, not past its deadline) or have ended normally (endedNormally), and
+   * none may be one a withdrawal of its catalog row ended (withdrawnLease),
+   * also when its turn ended before the withdrawal, or the row was restored since. The
    * first one that was stopped refuses: dependency_not_active, naming it in
    * `dependency`. Edges run one way, so a lease's dependents never affect it;
    * a cycle ends the walk. A walk past MAX_DEPENDENCIES leases refuses as
@@ -1407,6 +1410,7 @@ export class LeaseAuthority {
         if (!row || depth > MAX_DEPENDENCY_CHAIN) return stopped(row?.lease_id ?? id);
         if (checked.has(row.lease_id)) break;
         const active = row.state === LEASE_STATE.ACTIVE && !(now != null && row.expiry != null && Number(row.expiry) <= now);
+        if (this.withdrawnLease(row.lease_id)) return stopped(row.lease_id);
         if (!active && !this.endedNormally(row.lease_id)) return stopped(row.lease_id);
         if (!follow(row.lease_id)) return stopped(row.lease_id);
         checked.add(row.lease_id);

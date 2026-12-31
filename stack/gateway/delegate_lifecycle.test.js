@@ -14,6 +14,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { retireLeaseCone } from "./tool_plane/broker.js";
+import { withdrawRow } from "../broker/row_withdrawal.js";
+import { defaultCatalogPath, loadCatalogFile } from "../shared/catalog.js";
 import { answerOf, conversation, until, withDelegation } from "./delegate_testing.js";
 
 test("a subagent that does not answer in time is stopped and its work revoked", async () => {
@@ -42,6 +44,45 @@ test("revoking the turn stops the subagent it delegated to", async () => {
     const out = await pending;
     assert.equal(out.outcome, "revoked");
     assert.equal(rows("axis.subagent.end")[0].subagent.outcome, "revoked");
+  });
+});
+
+const withdrawTesting = (gw) =>
+  withdrawRow(gw.sink, { label: "Testing", reason: "credential leak suspected", approver: "ops" }, { loaded: loadCatalogFile(defaultCatalogPath()) }).withdrawal;
+
+test("withdrawing the catalog row stops the subagent running under it, and says so", async () => {
+  await withDelegation(async ({ gw, post, rows, lease }) => {
+    await post(conversation("run the tests"));
+    await gw.runTool("pytest -q");
+    const pending = gw.delegate("run the tests WAIT");
+    await until(() => rows("axis.subagent.start").length);
+    const { withdrawal_id } = withdrawTesting(gw);
+    assert.equal(lease(rows("axis.subagent.start")[0].subagent.lease_id).state, "ACTIVE");
+    const out = await pending;
+    assert.equal(out.outcome, "revoked");
+    assert.match(out.text, new RegExp(`an operator withdrew the catalog row Testing for every session \\(withdrawal ${withdrawal_id}\\)`));
+  });
+});
+
+test("after a withdrawal every later turn that asks for the row is told so on each call, not only that its lease was revoked", async () => {
+  await withDelegation(async ({ gw, post }) => {
+    await post(conversation("run the tests"));
+    assert.equal((await gw.runTool("pytest -q")).ran, true);
+    const { withdrawal_id } = withdrawTesting(gw);
+    const named = new RegExp(`\\(?Testing.*withdrawal ${withdrawal_id}`);
+    const first = await gw.runTool("pytest -q");
+    assert.deepEqual([first.ran, first.event.block_reason], [false, "row_withdrawn"]);
+    assert.match(first.mcpText, named);
+    for (const [i, text] of ["run the tests again", "now run the tests once more"].entries()) {
+      await post({ messages: [{ role: "user", content: "run the tests" }, { role: "assistant", content: "ok" }, ...Array.from({ length: i }, () => [{ role: "user", content: "run the tests again" }, { role: "assistant", content: "ok" }]).flat(), { role: "user", content: text }] });
+      for (let call = 0; call < 2; call += 1) {
+        const out = await gw.runTool("pytest -q");
+        assert.equal(out.ran, false);
+        assert.match(out.mcpText, named, out.mcpText);
+        assert.match(out.mcpText, /do not retry; tell the user/i, out.mcpText);
+      }
+      assert.deepEqual([gw.identity.held.state, gw.identity.held.withdrawal.withdrawal_id], ["row_withdrawn", withdrawal_id]);
+    }
   });
 });
 

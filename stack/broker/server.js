@@ -253,7 +253,10 @@ export async function startBroker({
       return recorded(() => sink.emit(event)) ? { ok: true } : { ok: false, error: "emit_dropped" };
     },
     device_sample: ({ sample }) => ({ ok: true, result: sink.recordDeviceSample(sample ?? null) }),
-    "lease.get": ({ lease_id }) => ({ ok: true, result: str(lease_id) ? sink.leases()?.get(lease_id) ?? null : null }),
+    "lease.get": ({ lease_id }) => {
+      const store = str(lease_id) ? sink.leases() : null;
+      return { ok: true, result: store?.get(lease_id) ?? null, withdrawn: store?.withdrawnChain?.(lease_id) ?? null };
+    },
     "grant.get": ({ command_id }) => ({ ok: true, result: sink.publishGrant(str(command_id)) }),
     "push.last": ({ campaign_id, repo, ref }) => ({
       ok: true,

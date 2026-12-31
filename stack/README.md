@@ -639,15 +639,24 @@ ACTIVE check. No lease is minted under the row and no approval of it is
 recorded until `gas-approve restore-row <label> [<withdrawal_id>] --reason <reason>`,
 or until the broker starts on a signed catalog whose manifest version is
 higher and that changes or removes the row; a catalog that carries the row
-unchanged leaves it withdrawn. Neither brings back a lease the withdrawal
-refused. `gas-approve rows` lists the withdrawals in force.
+unchanged, as it was signed or as it was in force at the withdrawal, leaves it
+withdrawn. Neither brings back a lease the withdrawal refused.
+`gas-approve rows` lists the withdrawals in force, and fails when the
+authority log cannot be read.
+
+What runs beside the calls stops too, though the lease stays `ACTIVE`: an open
+service closes and a running sub-agent is stopped at their next check, Claude
+Code's own file edits (`GAS_NATIVE_FILE_TOOLS=staged`) are no longer kept, and
+a confirmed mail not sent yet is canceled, also when its turn is over. A later
+turn that asks for the row is told of the withdrawal at each call.
 
 A withdrawal is per ledger and immediate; follow it with a signed catalog
 that narrows or removes the row, so a fresh ledger, another desk or a
 reinstall does not grant it again. A withdrawal is a stop, not a normal end:
 a version a withdrawn lease staged is not released, also when its turn
-ended before the withdrawal, and a lease that received work from one is
-refused too.
+ended before the withdrawal, and a lease that received work from one,
+directly or through other leases, is refused too (`dependency_not_active`),
+also after a restore.
 
 ## Decisions
 

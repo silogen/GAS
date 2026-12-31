@@ -167,6 +167,9 @@ export function describeHold(held) {
       `${DECIDES[who](held.approval_id)}; once it is approved, make the same call again; ${AFTER}`
     );
   }
+  if (held.state === "row_withdrawn") {
+    return `${asked}, but an operator withdrew the catalog row ${held.withdrawal?.label ?? held.category} for every session (withdrawal ${held.withdrawal?.withdrawal_id ?? "?"}), so no lease is granted for it: do not retry; tell the user, who can ask an approver to restore the row`;
+  }
   const by = held.decided_by ? ` by ${held.decided_by}` : "";
   const why = {
     no_approver: "which needs an approver's decision, and no approver service is set",
@@ -292,7 +295,7 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   }
   if (blockReason === BLOCK_REASON.dependency_not_active) {
     return say("[blocked] dependency not active", {
-      why: `this lease holds work from a lease that was stopped${extra.dependency ? ` (${extra.dependency})` : ""}, so nothing runs on it again; with staging, the developer discards the staging that holds that work at the session door and then sends the next message, which starts from what was released; without staging an operator can start new work (AXIS_NEW_WORK)`,
+      why: `this lease holds work from a lease that was stopped, or whose catalog row an operator withdrew${extra.dependency ? ` (${extra.dependency})` : ""}, so nothing runs on it again; with staging, the developer discards the staging that holds that work at the session door and then sends the next message, which starts from what was released; without staging an operator can start new work (AXIS_NEW_WORK)`,
     });
   }
   if (blockReason === BLOCK_REASON.dependency_limit) {
