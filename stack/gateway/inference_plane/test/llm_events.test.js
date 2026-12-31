@@ -220,6 +220,31 @@ test("llm.request carries OTEL envelope + GenAI attributes + trace/gpu", () => {
   assert.equal(e.lease_id, undefined);
 });
 
+test("llm.request counts cached input in its input tokens and says how much was cached; without it, no cache fields", () => {
+  const request = (result) => buildLlmRequest({
+    identity: id(),
+    seq: 0,
+    model: "claude-sonnet-5",
+    endpoint: "/v1/messages",
+    stream: true,
+    messages: 1,
+    promptChars: 4,
+    decision: "allow",
+    result: { status: 200, durationMs: 10, completionTokens: 75, completionChars: 3, stopReason: "tool_use", ...result },
+  });
+  const cached = request({ promptTokens: 21_002, cacheReadTokens: 20_000, cacheCreationTokens: 1000 });
+  assert.equal(cached.result.prompt_tokens, 21_002);
+  assert.equal(cached.result.cache_read_tokens, 20_000);
+  assert.equal(cached.result.cache_creation_tokens, 1000);
+  assert.equal(cached.result.total_tokens, 21_077);
+  assert.equal(cached.attributes["gen_ai.usage.input_tokens"], 21_002);
+  assert.equal(cached.attributes["gen_ai.usage.cache_read.input_tokens"], 20_000);
+  assert.equal(cached.attributes["gen_ai.usage.cache_creation.input_tokens"], 1000);
+  const plain = request({ promptTokens: 41 });
+  for (const k of ["cache_read_tokens", "cache_creation_tokens"]) assert.ok(!(k in plain.result), k);
+  for (const k of ["gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_creation.input_tokens"]) assert.ok(!(k in plain.attributes), k);
+});
+
 test("llm.request stamps derived lease-root campaign_id when a lease is bound", () => {
   const gpu = { busy_percent: 90, power_w: 25, energy_joules: 42 };
   const e = buildLlmRequest({

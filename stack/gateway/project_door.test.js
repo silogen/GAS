@@ -32,7 +32,7 @@ import {
 import { openRepository } from "../shared/project_memory.js";
 import { createLandingNotes } from "./landing_notes.js";
 import { createProjectDoor } from "./project_door.js";
-import { bringIn, pull, watch } from "./project_client.js";
+import { bringIn, pull, review, watch } from "./project_client.js";
 import { inSandboxDir } from "./tool_plane/session_sandbox.js";
 import { writeHead } from "./tool_plane/workspace_seed.js";
 import { fileFacts } from "../shared/project_tree.js";
@@ -46,7 +46,7 @@ const put = (root, rel, text) => {
   writeFileSync(join(root, rel), text);
 };
 
-async function withProject(t, fn, { executor = null, env = {}, outTainted, onOffered, onKept, onReceived, stagedHead = null, staging = null } = {}) {
+async function withProject(t, fn, { executor = null, env = {}, outTainted, outChecked = null, onOffered, onKept, onReceived, stagedHead = null, staging = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "project-door-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stateRoot = join(dir, "state");
@@ -71,7 +71,7 @@ async function withProject(t, fn, { executor = null, env = {}, outTainted, onOff
         Object.assign(this, { user: who.user, uid: who.uid, userSource: "kernel" });
       },
     };
-    const project = createProjectDoor({ stateRoot, identity, executor, record: (d, m) => recorded.push([d, m]), env, outTainted, onOffered, onKept, onReceived, stagedHead });
+    const project = createProjectDoor({ stateRoot, identity, executor, record: (d, m) => recorded.push([d, m]), env, outTainted, outChecked, onOffered, onKept, onReceived, stagedHead });
     if (staging) project.staging = staging;
     door = createSessionDoor({
       config: sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: path }),
@@ -653,6 +653,65 @@ test("while files changed under an uncleared taint, nothing leaves the work for 
       assert.deepEqual([r.lease_id, r.written], ["L103", ["src/main.c"]]);
     },
     { outTainted: () => why },
+  );
+});
+
+test("tainted_exits: a tainted pull or review of a staged head goes out once GAS's check of that generation passes for that purpose; a review writes a new directory, never the checkout", async (t) => {
+  const why = "session s-a changed the work's files after it read outside content";
+  const checks = [];
+  const verdict = { pull: null, review: { pass: true, record: { pass: true, files: 2 } } };
+  let head = null;
+  await withProject(
+    t,
+    async ({ dir, checkout, door, recorded, clientEnv }) => {
+      put(checkout, "a.txt", "a\n");
+      await askSessionDoor(door, { start: true });
+      await bringIn(door, checkout, { env: clientEnv });
+      const objects = join(dir, "objects");
+      const generations = [];
+      const release = (files) => {
+        const manifest = {};
+        for (const [rel, text] of Object.entries(files)) {
+          put(objects, "in", text);
+          const f = fileFacts(join(objects, "in"));
+          cpSync(join(objects, "in"), join(objects, f.sha256));
+          manifest[rel] = f;
+        }
+        generations.push(manifest);
+        head = { generation: generations.length, files: manifest, at: (n) => generations[n - 1] ?? null, objectPath: (sha) => join(objects, sha) };
+      };
+      release({ "a.txt": "agent\n", "b.txt": "new\n" });
+
+      await assert.rejects(pull(door, checkout, { env: clientEnv }), (e) => e.code === "work_tainted" && !/automatic check/.test(e.message), "pull left to an approver");
+      const into = join(dir, "review");
+      const r = await review(door, into);
+      assert.deepEqual([r.generation, r.written.sort()], [1, ["a.txt", "b.txt"]]);
+      assert.equal(readFileSync(join(into, "a.txt"), "utf8"), "agent\n");
+      assert.equal(readFileSync(join(checkout, "a.txt"), "utf8"), "a\n", "the checkout is untouched");
+      const out = recorded.filter(([d]) => d === "out").at(-1)[1];
+      assert.deepEqual([out.purpose, out.auto_check], ["review", { pass: true, files: 2, generation: 1 }]);
+      await assert.rejects(
+        fetchProjectFiles(door, ["a.txt"], () => null, () => {}, { generation: 1 }),
+        (e) => e.status === 409 && e.code === "work_tainted",
+        "a pass for a review is no pass for a pull",
+      );
+      await assert.rejects(review(door, into), (e) => e.code === "not_empty");
+
+      verdict.pull = { pass: true, record: { pass: true } };
+      const pulled = await pull(door, checkout, { env: clientEnv });
+      assert.deepEqual(pulled.written.sort(), ["a.txt", "b.txt"]);
+      assert.equal(recorded.filter(([d]) => d === "out").at(-1)[1].purpose, undefined);
+
+      release({ "a.txt": "again\n", "b.txt": "new\n" });
+      verdict.pull = { pass: false, why: "DefenseClaw flagged what the changes add", record: { pass: false } };
+      await assert.rejects(
+        pull(door, checkout, { env: clientEnv }),
+        (e) => e.code === "work_tainted" && /automatic check of what this pull would bring did not pass: DefenseClaw flagged/.test(e.message),
+      );
+      assert.equal(readFileSync(join(checkout, "a.txt"), "utf8"), "agent\n");
+      assert.deepEqual(checks, [["pull", 1], ["review", 1], ["pull", 1], ["pull", 2]]);
+    },
+    { stagedHead: () => head, outTainted: () => why, outChecked: async (_work, generation, purpose) => (checks.push([purpose, generation]), verdict[purpose]) },
   );
 });
 

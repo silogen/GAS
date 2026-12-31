@@ -80,6 +80,11 @@
 //                         as frames; of the staged head's generation n, the one
 //                         the manifest named (409 generation_gone when it never
 //                         had it).
+//   GET  /session/project/review/manifest, POST /session/project/review/files
+//                         the same, for a review directory, not a checkout
+//                         (session_door.mjs project review --into DIR): under a
+//                         taint each is checked for the catalog's tainted_exits
+//                         review, not pull, and no receipt follows.
 //   POST /session/project/landed   what one pull did in the checkout, as the
 //                         client reports it (counts and digests), for the ledger,
 //                         and the files it kept, for the model.
@@ -499,18 +504,19 @@ export function sendProject(path, checkout, rels, { content = null } = {}) {
   });
 }
 
-/** The work head's files that may leave it: { root, lease_id, files }. */
-export function projectManifest(path) {
-  return projectRequest(path, { method: "GET", route: "/session/project/manifest", onResponse: jsonOf });
+/** The work head's files that may leave it: { root, lease_id, files }. With
+ *  `review`, for a review directory (project_door.js purpose review). */
+export function projectManifest(path, { review = false } = {}) {
+  return projectRequest(path, { method: "GET", route: review ? "/session/project/review/manifest" : "/session/project/manifest", onResponse: jsonOf });
 }
 
 /** Fetches `paths` from the work head, of `generation` when its manifest
  *  named one; each frame goes to `onFile` / `onGone` (readFrames). */
-export function fetchProjectFiles(path, paths, onFile, onGone, { generation } = {}) {
+export function fetchProjectFiles(path, paths, onFile, onGone, { generation, review = false } = {}) {
   const body = JSON.stringify(generation === undefined || generation === null ? { paths } : { paths, generation });
   return projectRequest(path, {
     method: "POST",
-    route: "/session/project/files",
+    route: review ? "/session/project/review/files" : "/session/project/files",
     type: "application/json",
     send: (req) => req.end(body),
     onResponse: (res) => readFrames(res, { onFile, onGone }),
@@ -826,6 +832,8 @@ export function createSessionDoor({
     "/session/project": "POST",
     "/session/project/manifest": "GET",
     "/session/project/files": "POST",
+    "/session/project/review/manifest": "GET",
+    "/session/project/review/files": "POST",
     "/session/project/landed": "POST",
     "/session/project/staging": "GET",
     "/session/project/staging/release": "POST",
@@ -931,9 +939,10 @@ export function createSessionDoor({
         return refused(e);
       }
     }
-    if (url === "/session/project/manifest") {
+    const purpose = url.startsWith("/session/project/review/") ? "review" : "pull";
+    if (url.endsWith("/manifest")) {
       try {
-        return reply(200, await project.manifest());
+        return reply(200, await project.manifest({ purpose }));
       } catch (e) {
         return refused(e);
       }
@@ -950,12 +959,12 @@ export function createSessionDoor({
     if (generation !== undefined && generation !== null && !(Number.isSafeInteger(generation) && generation >= 0)) return reply(400, { error: "bad_body" });
     if (!project.workRoot()) return reply(409, { error: "no_work", detail: "the session has no work yet" });
     try {
-      project.outReady?.({ generation });
+      project.outReady?.({ generation, purpose });
     } catch (e) {
       return refused(e);
     }
     res.writeHead(200, { "content-type": FRAMES_TYPE });
-    await project.send(paths, res, { generation });
+    await project.send(paths, res, { generation, purpose });
     res.end();
   }
 

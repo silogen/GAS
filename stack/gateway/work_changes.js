@@ -225,8 +225,10 @@ export function changesPages(entries, advice = null, { pageBytes = PAGE_BYTES, p
  * rule_ids }; class "unread" for one it was not given); `flagged`
  * names up to 8 it found something in; `unread` counts the changed files it
  * could not be given (binary or too large). Null when no consult is configured.
+ * For a file that is not a script only DefenseClaw's content rules count,
+ * unless `allRules`: a Makefile or package.json runs what it says too.
  */
-export async function screenChanges(added, { consult, env = {} }) {
+export async function screenChanges(added, { consult, env = {}, allRules = false }) {
   if (!consult) return null;
   const { scanChars } = ingressConfig(env);
   let left = scanChars;
@@ -245,7 +247,7 @@ export async function screenChanges(added, { consult, env = {} }) {
       truncated ||= cut;
       const verdicts = await Promise.all(chunks.map((text) => consult({ text, identity: null })));
       const summary = consultSummary(combineConsults(verdicts));
-      judged.push({ path: f.path, verdict: f.script ? summary : contentConsult(summary) });
+      judged.push({ path: f.path, verdict: f.script || allRules ? summary : contentConsult(summary) });
     }
   } catch (e) {
     const files = added.map((f) => ({ path: f.path, class: "unreachable", rule_ids: [] }));

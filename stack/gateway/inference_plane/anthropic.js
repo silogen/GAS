@@ -221,6 +221,8 @@ export function extractResponseJson(body) {
     return {
       completionText: text || "",
       promptTokens: numOrNull(body?.usage?.prompt_tokens),
+      cacheReadTokens: numOrNull(body?.usage?.prompt_tokens_details?.cached_tokens),
+      cacheCreationTokens: null,
       completionTokens: numOrNull(body?.usage?.completion_tokens),
       stopReason: typeof choice.finish_reason === "string" ? choice.finish_reason : null,
       toolUseIds: idsOf(Array.isArray(msg.tool_calls) ? msg.tool_calls : []),
@@ -229,7 +231,7 @@ export function extractResponseJson(body) {
   // Anthropic Messages shape.
   return {
     completionText: contentToText(body?.content),
-    promptTokens: numOrNull(body?.usage?.input_tokens),
+    ...anthropicInput(inputParts(body?.usage)),
     completionTokens: numOrNull(body?.usage?.output_tokens),
     stopReason: typeof body?.stop_reason === "string" ? body.stop_reason : null,
     toolUseIds: idsOf(Array.isArray(body?.content) ? body.content.filter((b) => b?.type === "tool_use") : []),
@@ -242,10 +244,15 @@ export function parseAnthropicSSE(raw) {
   const out = {
     completionText: "",
     promptTokens: null,
+    cacheReadTokens: null,
+    cacheCreationTokens: null,
     completionTokens: null,
     stopReason: null,
     toolUseIds: [],
   };
+  // An Anthropic stream's input, as message_start gives it and message_delta
+  // may give it again.
+  let input = null;
   const addId = (id) => {
     if (typeof id === "string" && id && !out.toolUseIds.includes(id)) out.toolUseIds.push(id);
   };
@@ -272,6 +279,7 @@ export function parseAnthropicSSE(raw) {
       if (ch.finish_reason) out.stopReason = ch.finish_reason;
       if (evt.usage) {
         out.promptTokens = numOrNull(evt.usage.prompt_tokens) ?? out.promptTokens;
+        out.cacheReadTokens = numOrNull(evt.usage.prompt_tokens_details?.cached_tokens) ?? out.cacheReadTokens;
         out.completionTokens = numOrNull(evt.usage.completion_tokens) ?? out.completionTokens;
       }
       continue;
@@ -284,6 +292,7 @@ export function parseAnthropicSSE(raw) {
       if ((evt.type === "response.completed" || evt.type === "response.incomplete") && evt.response) {
         const done = responsesOutput(evt.response);
         out.promptTokens = done.promptTokens ?? out.promptTokens;
+        out.cacheReadTokens = done.cacheReadTokens ?? out.cacheReadTokens;
         out.completionTokens = done.completionTokens ?? out.completionTokens;
         out.stopReason = done.stopReason;
         for (const id of done.toolUseIds) addId(id);
@@ -295,7 +304,7 @@ export function parseAnthropicSSE(raw) {
       case "message_start": {
         const u = evt.message?.usage;
         if (u) {
-          out.promptTokens = numOrNull(u.input_tokens) ?? out.promptTokens;
+          input = inputParts(u, input);
           out.completionTokens = numOrNull(u.output_tokens) ?? out.completionTokens;
         }
         break;
@@ -311,6 +320,7 @@ export function parseAnthropicSSE(raw) {
       }
       case "message_delta": {
         if (evt.usage) {
+          input = inputParts(evt.usage, input);
           out.completionTokens = numOrNull(evt.usage.output_tokens) ?? out.completionTokens;
         }
         if (evt.delta?.stop_reason) out.stopReason = evt.delta.stop_reason;
@@ -320,12 +330,34 @@ export function parseAnthropicSSE(raw) {
         break;
     }
   }
+  if (input) Object.assign(out, anthropicInput(input));
   out.completionText = texts.join("");
   return out;
 }
 
 function numOrNull(v) {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+/** An Anthropic usage block's input counts, over those already seen. */
+function inputParts(u, seen = null) {
+  return {
+    input: numOrNull(u?.input_tokens) ?? seen?.input ?? null,
+    read: numOrNull(u?.cache_read_input_tokens) ?? seen?.read ?? null,
+    creation: numOrNull(u?.cache_creation_input_tokens) ?? seen?.creation ?? null,
+  };
+}
+
+/** Anthropic's `input_tokens` leaves out what was read from or written to the
+ *  prompt cache; `promptTokens` is the whole input, as OpenTelemetry's
+ *  gen_ai.usage.input_tokens counts it, with the cached parts beside it. */
+function anthropicInput({ input, read, creation }) {
+  const parts = [input, read, creation].filter((n) => n != null);
+  return {
+    promptTokens: parts.length ? parts.reduce((a, b) => a + b, 0) : null,
+    cacheReadTokens: read,
+    cacheCreationTokens: creation,
+  };
 }
 
 /** A Responses API response object: its output text, usage, status, and the
@@ -340,6 +372,8 @@ function responsesOutput(r) {
   return {
     completionText: text,
     promptTokens: numOrNull(r?.usage?.input_tokens),
+    cacheReadTokens: numOrNull(r?.usage?.input_tokens_details?.cached_tokens),
+    cacheCreationTokens: null,
     completionTokens: numOrNull(r?.usage?.output_tokens),
     stopReason: typeof r?.status === "string" ? r.status : null,
     toolUseIds: idsOf(output.filter((i) => String(i?.type ?? "").endsWith("_call")).map((i) => ({ id: i.call_id ?? i.id }))),

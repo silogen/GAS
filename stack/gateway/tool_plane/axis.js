@@ -300,10 +300,30 @@ export function sha256Text(s) {
   return createHash("sha256").update(String(s ?? ""), "utf8").digest("hex");
 }
 
+/** Why a call's output is not in its result, and what the model can do: a
+ *  fixed text with only catalog labels in it, never anything of the output.
+ *  `row`: the row the call ran under; `turnRow`, `turnEnvelope`: the turn's
+ *  own row and its envelope, null when the turn has none. */
+export function withheldNote({ row = null, turnRow = null, turnEnvelope = null } = {}) {
+  const ran = row ? `row "${row}"` : "a row";
+  const under = row ? `"${row}"` : "that row";
+  if (!turnRow || turnRow === row) {
+    return `[output hidden: this ran under ${ran}, whose output may carry what this conversation may not see. ` +
+      `Running it again under ${under} will not show it.]`;
+  }
+  const readOnly = (turnEnvelope ?? "ReadOnly") === "ReadOnly";
+  return `[output hidden: this ran under ${ran}, not this turn's own row "${turnRow}", and its output may carry what "${turnRow}" cannot see. ` +
+    `To see a command's output, run it again with authority "${turnRow}"` +
+    (readOnly ? " (ReadOnly: only a command that does not write can run there)" : " if that row can run it") +
+    `. A command that only ${under} may run needs ${under}` +
+    `, whose output is never shown here: running it again under ${under} will not show it.]`;
+}
+
 /** Format a sandbox result for model context. By default the output itself.
- *  With bodies false (a call bound to a catalog child, whose output must not
- *  reach the conversation its siblings share): exit, duration, hashes only. */
-export function formatToolResult({ code, stdout, stderr, timedOut, durationMs, files } = {}, { bodies = true } = {}) {
+ *  With bodies false (a call under another row's lease whose output must not
+ *  reach the turn's conversation, shared/output_flow.js): exit, duration,
+ *  hashes only, and `note`, which says why. */
+export function formatToolResult({ code, stdout, stderr, timedOut, durationMs, files } = {}, { bodies = true, note = null } = {}) {
   if (bodies) {
     const out = [];
     if (stdout) out.push(stdout.trimEnd());
@@ -323,6 +343,7 @@ export function formatToolResult({ code, stdout, stderr, timedOut, durationMs, f
       parts.push(`[file ${f.path} sha256 ${f.sha256}]`);
     }
   }
+  if (note) parts.push(note);
   return parts.join("\n");
 }
 

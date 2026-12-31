@@ -160,7 +160,12 @@ before the bind, so every row names the work.
 - The project door's pull to the developer's checkout is refused (409,
   `work_tainted`) while files changed under a taint not cleared, this
   session's or an earlier one's, or while the history can't be read. Out
-  there no taint cap holds the files.
+  there no taint cap holds the files. The catalog's `tainted_exits` can let
+  a pull, a review into a new directory, or a release through without a
+  person when GAS's own checks of what the changes add pass (the publish
+  scan and DefenseClaw, [`gateway/exit_check.js`](./gateway/exit_check.js)).
+  That is the catalog granting an exit, which DefenseClaw can only narrow:
+  a pass clears no taint, and the next exit is checked again.
 - The approver who decides on that taint, on a held turn or a plan, sees
   what changed ([`gateway/work_changes.js`](./gateway/work_changes.js)): from
   the lease the taint whose writes began first (`wrote_at`) started from
@@ -194,7 +199,9 @@ call that could change files, not a change it saw. In exchange it's simple,
 it uses rows the ledger already writes, and moving to a finer model later
 only loosens it, which is the safe direction to change a control in. The
 cost to developers is more approvals, so measurements of how long tasks take
-should count them.
+should count them. `tainted_exits` takes some of them back without making
+the taint finer: by default a review into a new directory is checked
+unattended, and a desk can let a release or a pull be too.
 
 ### A finer model is a different architecture
 

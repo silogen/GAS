@@ -79,6 +79,7 @@ import { DEPENDENCY_LIMIT_WHY } from "../shared/lease_authority.js";
 import { workspacePath } from "../shared/state_namespace.js";
 import { changedPaths, createStagingStore, pathsDigest, scanSelected } from "../shared/turn_staging.js";
 import { COMMAND_MAX_BYTES, PYTHON } from "./tool_plane/file_tools.js";
+import { AUTO_CHECK } from "./exit_check.js";
 import { manifestChanges } from "./work_changes.js";
 
 // It must hold no single quote: it is passed in one.
@@ -264,6 +265,7 @@ export const STAGING_INSTRUCTIONS =
  *   askRelease?: ((ask: object, apply: (d: object) => object) => Promise<{ approval_id: string } | null>) | null,
  *   onApproved?: (entry: object) => { cleared: boolean } | null,
  *   developerDecides?: boolean,
+ *   autoCheck?: ((ask: { staging_id: string, by: string, changes: object }) => Promise<{ pass: boolean, why?: string, record: object } | null>) | null,
  *   record?: (kind: string, fields: object) => void,
  *   log?: (...a: unknown[]) => void,
  * }} opts
@@ -286,6 +288,15 @@ export const STAGING_INSTRUCTIONS =
  *   developerDecides (GAS_PROFILE=dev): a held release also waits for the
  *   session's developer at the session door (showRelease, decideRelease),
  *   with an approver or without one, where it would be refused no_approver.
+ *   autoCheck (the catalog's tainted_exits auto_check, exit_check.js): GAS's
+ *   own checks on a held release's changes before anyone is asked, except
+ *   under an approver's hold or for a row that keeps its approvals to
+ *   approvers. A pass lands it as an approval would, recorded with
+ *   approved_role auto_check, and calls no onApproved: it clears no taint.
+ *   What does not pass is asked as before, but shown since the generation a
+ *   person last saw (changes.base_generation), so the passes are in it. A
+ *   person's approval shown less than the head holds when it lands calls no
+ *   onApproved either.
  */
 export function createStagingPlane({
   stateRoot,
@@ -303,6 +314,7 @@ export function createStagingPlane({
   askRelease = null,
   onApproved = () => null,
   developerDecides = false,
+  autoCheck = null,
   record = () => {},
   log = () => {},
 }) {
@@ -776,6 +788,7 @@ export function createStagingPlane({
       ...(approval
         ? { approval_id: approval.approval_id, approved_by: approval.decided_by ?? null, approved_role: approval.decided_role ?? null, changes_digest: approval.digest }
         : {}),
+      ...(approval?.auto_check ? { auto_check: approval.auto_check } : {}),
       ...(r.cleared_mark ? { cleared_mark: true } : {}),
       ...(r.cleared_taint ? { cleared_taint: true } : {}),
       ...(r.reconciliation_pending ? { reconciliation_pending: true } : {}),
@@ -829,8 +842,23 @@ export function createStagingPlane({
       if (!next) review = { state, bound: { taint: key, rule: result.rule, provenance } };
       return { ok: true };
     };
-    const result = store.release(id, { taint: taint(), approved: entry?.set, approvedUnder, authorize });
+    const result = store.release(id, {
+      taint: taint(),
+      approved: entry?.set,
+      approvedUnder,
+      checked: entry?.decided_role === AUTO_CHECK,
+      seenThrough: entry?.seen_through ?? null,
+      authorize,
+    });
     return { result, review };
+  }
+
+  /** The generation a person last saw of the head `state` started from, when
+   *  releases GAS's own checks approved came after it; else null. */
+  function unseenSince(store, state) {
+    const h = store.head();
+    const since = h?.unseen_since;
+    return h && h.generation === state.base_generation && Number.isSafeInteger(since) && since < h.generation ? since : null;
   }
 
   /** A release by `by` (agent | developer) of staging `id` of `work`;
@@ -863,8 +891,41 @@ export function createStagingPlane({
     } catch (e) {
       return refuse("changes_unread", { why: String(e.message || e).slice(0, 200) });
     }
-    const entry = { approval_id: randomUUID(), set, digest: changes.digest, changes, by, work, asking, bound, hold_id: holdId, state: "pending", decided_by: null, decided_at: null, at: Date.now() };
+    let checked = null;
+    if (autoCheck && !holdId && bound.rule !== "approvers") {
+      try {
+        checked = await autoCheck({ staging_id: id, by, changes });
+      } catch (e) {
+        log(`staging: the automatic check of ${id} failed: ${e.message || e}`);
+        checked = { pass: false, record: { pass: false, why: "the automatic check failed" } };
+      }
+    }
+    // A person is shown the head since the generation a person last saw, so
+    // what GAS's own checks let onto it meanwhile is in what they approve.
+    const passed = checked?.pass === true;
+    let shown = changes;
+    const since = passed ? null : unseenSince(store, state);
+    if (since !== null) {
+      const before = store.generationFiles(since);
+      if (!before) return refuse("changes_unread", { why: `generation ${since} of the head is not kept` });
+      try {
+        const all = await manifestChanges({ before, after: state.files, pathOf: (_side, _rel, f) => store.objectPath(f.sha256) });
+        // One that only undoes what passed leaves nothing changed since: it
+        // is shown by itself, as an approval needs a changed file.
+        if (all.entries.length) shown = { ...all, base_generation: since };
+      } catch (e) {
+        return refuse("changes_unread", { why: String(e.message || e).slice(0, 200) });
+      }
+    }
+    const entry = {
+      approval_id: randomUUID(), set, digest: shown.digest, changes: shown, by, work, asking, bound, hold_id: holdId,
+      seen_through: state.base_generation,
+      state: "pending", decided_by: null, decided_at: null, at: Date.now(), auto_check: checked?.record ?? null,
+    };
     asks.set(id, entry);
+    if (passed) {
+      return decided(store, id, entry, { decision: "approved", approver: AUTO_CHECK, approver_role: AUTO_CHECK, decided_at: Date.now() / 1000 });
+    }
     let asked = null;
     try {
       asked = askRelease && await askRelease(
@@ -881,7 +942,8 @@ export function createStagingPlane({
           rows: state.rows ?? [],
           approver_rule: bound.rule,
           held: held.held,
-          changes,
+          changes: shown,
+          auto_check: entry.auto_check,
         },
         (d) => decided(store, id, entry, d),
       );
@@ -899,10 +961,11 @@ export function createStagingPlane({
       generation: r.generation,
       files: r.files.length,
       digest: pathsDigest(r.files),
-      changes_digest: changes.digest,
+      changes_digest: shown.digest,
       ...(held.marked ? { marked: true } : {}),
       ...(asked ? {} : { approver: "none" }),
       ...(holdId ? { hold_id: holdId } : {}),
+      ...(entry.auto_check ? { auto_check: entry.auto_check } : {}),
     });
     return { ...held, outcome: "awaiting_approval", approval_id: entry.approval_id, staging_id: id, at_door: atDoor };
   }
@@ -932,7 +995,8 @@ export function createStagingPlane({
         log(`staging: approved release of ${id} failed: ${e.message || e}`);
         r = { outcome: "release_failed", files: [] };
       }
-      if (r.outcome === "released") {
+      // A person shown less than the head holds now clears no taint.
+      if (r.outcome === "released" && entry.decided_role !== AUTO_CHECK && r.unseen_since === undefined) {
         let c = null;
         try {
           c = onApproved(entry);
@@ -944,7 +1008,8 @@ export function createStagingPlane({
     }
     entry.state = r.outcome;
     recordRelease(id, entry.by, r, entry);
-    if (entry.by === "agent") {
+    // An automatic pass answers the release call itself.
+    if (entry.by === "agent" && entry.decided_role !== AUTO_CHECK) {
       const text = (DECIDED_TEXT[r.outcome] ?? ((x, e) => `release ${e.approval_id}: ${x.outcome}.`))(r, entry);
       notes.push(`[staging] ${text}`);
     }
@@ -1168,6 +1233,7 @@ export function createStagingPlane({
       return { outcome: "held", staging_id: id, approval_id, digest, file: { path: e.path, change: e.change, before: e.before, after: e.after, shown: e.shown, body: e.body } };
     }
     const clipped = Boolean(changes.clipped);
+    const since = Number.isSafeInteger(changes.base_generation) ? changes.base_generation : null;
     return {
       outcome: "held",
       staging_id: id,
@@ -1179,7 +1245,9 @@ export function createStagingPlane({
       files: changes.entries.map((e) => e.path),
       diff: changes.diff,
       clipped,
+      ...(since !== null ? { base_generation: since } : {}),
       text:
+        (since !== null ? `these are the changes since generation ${since}, the head as a person last approved it, with what GAS's own checks released onto it after. ` : "") +
         (clipped ? `the diff above is clipped: read every file's whole diff with project show ${id} --all (or --file PATH) before approving. ` : "") +
         `release ${approval_id}: approve these changes with: project approve ${id} ${digest}`,
     };

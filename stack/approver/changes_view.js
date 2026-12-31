@@ -46,7 +46,9 @@ export const fileLine = (f) =>
 // A held release's change to the head, and how to approve it by its digest.
 export function printReleaseChanges(c, id, { whole = false, cmd }) {
   const n = c.counts;
-  console.log(`    it changes the head by: ${n.added} added, ${n.modified} modified, ${n.deleted} deleted`);
+  if (Number.isSafeInteger(c.base_generation)) {
+    console.log(`    since generation ${c.base_generation}, the head as a person last approved it, with what GAS's own checks released onto it after: ${n.added} added, ${n.modified} modified, ${n.deleted} deleted`);
+  } else console.log(`    it changes the head by: ${n.added} added, ${n.modified} modified, ${n.deleted} deleted`);
   for (const f of c.files) console.log(`      ${fileLine(f)}`);
   const total = n.added + n.modified + n.deleted;
   if (total > c.files.length) console.log(`      (${total - c.files.length} more: ${cmd} files ${id})`);

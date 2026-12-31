@@ -117,6 +117,24 @@ function assertRowLimits(row, version) {
  *  the host's APPROVER_SELF_APPROVE alone decides, as before version 2. */
 export const APPROVER_RULES = Object.freeze(["self", "approvers"]);
 
+/** The catalog's `tainted_exits`, by exit, says what decides when a session
+ *  read outside content and its work's files would leave the sandbox:
+ *  "approver", a person, as before; "auto_check", GAS's own checks
+ *  (gateway/exit_check.js) first, and what they do not pass goes to a person.
+ *  The operator's choice, signed with the catalog.
+ *    release  onto the work's head, which stays in GAS's state root;
+ *    pull     into the developer's checkout, which GAS does not hold;
+ *    review   into a new or empty directory, never a checkout
+ *             (session_door.mjs project review --into DIR).
+ *  Absent, each takes its default: only review is checked unattended. */
+export const TAINTED_EXIT_RULES = Object.freeze(["approver", "auto_check"]);
+export const TAINTED_EXIT_DEFAULTS = Object.freeze({ release: "approver", pull: "approver", review: "auto_check" });
+
+export function taintedExit(catalog, exit) {
+  const v = catalog?.tainted_exits?.[exit];
+  return TAINTED_EXIT_RULES.includes(v) ? v : TAINTED_EXIT_DEFAULTS[exit];
+}
+
 /** Egress whose purpose is an effect outside the host. A row that holds such
  *  work for approval is its requester's to approve only when all of it is a
  *  push to a repository the row names (publishRow, pushesOnlyToNamedRepo). */
@@ -1018,6 +1036,15 @@ export function assertCatalog(catalog) {
   const version = catalogSchemaVersion(catalog);
   if (!CATALOG_SCHEMA_VERSIONS.includes(version)) {
     throw new Error(`catalog schema_version must be ${CATALOG_SCHEMA_VERSIONS.slice(0, -1).join(", ")} or ${CATALOG_SCHEMA_VERSIONS.at(-1)}, not ${JSON.stringify(version)}`);
+  }
+  if (Object.hasOwn(catalog, "tainted_exits")) {
+    const exits = catalog.tainted_exits;
+    if (version < STAGING_CATALOG_VERSION) throw new Error(`catalog tainted_exits needs schema_version ${STAGING_CATALOG_VERSION}`);
+    if (!exits || typeof exits !== "object" || Array.isArray(exits)) throw new Error("catalog tainted_exits must be an object");
+    for (const [exit, rule] of Object.entries(exits)) {
+      if (!Object.hasOwn(TAINTED_EXIT_DEFAULTS, exit)) throw new Error(`catalog tainted_exits: ${exit} is not an exit (${Object.keys(TAINTED_EXIT_DEFAULTS).join("|")})`);
+      if (!TAINTED_EXIT_RULES.includes(rule)) throw new Error(`catalog tainted_exits ${exit} must be ${TAINTED_EXIT_RULES.join("|")}`);
+    }
   }
   const seen = new Set();
   const seenRole = new Set();

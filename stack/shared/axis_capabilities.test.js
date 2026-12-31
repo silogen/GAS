@@ -36,7 +36,7 @@ function row(over) {
 }
 
 test("a capability may add only read-only paths and devices under /dev", () => {
-  assert.deepEqual(DEFS.get("gpu"), { read_only: ["/sys/class/kfd"], devices: ["/dev/kfd", "/dev/dri"] });
+  assert.deepEqual(DEFS.get("gpu"), { read_only: ["/sys/class/kfd"], devices: ["/dev/kfd", "/dev/dri"], public: false });
   const bad = [
     [{ version: 2, capabilities: {} }, /version 1/],
     [{ version: 1, capabilities: { x: { deny: ["/srv"] } } }, /deny is not allowed/],
@@ -48,6 +48,7 @@ test("a capability may add only read-only paths and devices under /dev", () => {
     [{ version: 1, capabilities: { x: { read_only: ["/opt/../home"] } } }, /plain absolute/],
     [{ version: 1, capabilities: { x: { devices: ["/opt/rocm"] } } }, /under \/dev\//],
     [{ version: 1, capabilities: { x: {} } }, /grants nothing/],
+    [{ version: 1, capabilities: { x: { read_only: ["/opt"], public: "yes" } } }, /public must be true or false/],
     [{ version: 1, capabilities: { Bad_Name: { read_only: ["/opt"] } } }, /not a capability name/],
   ];
   for (const [doc, pattern] of bad) assert.throws(() => capabilityDefinitions(doc), pattern);
@@ -57,6 +58,7 @@ test("the platform's capability file loads against its pin; a changed or unpinne
   const halo = loadCapabilities(HALO);
   assert.equal(halo.ok, true, halo.reason);
   assert.deepEqual([...halo.defs.keys()].sort(), ["rocm"]);
+  assert.equal(halo.defs.get("rocm").public, true, "/opt/rocm is installed software");
   const dir = await mkdtemp(join(tmpdir(), "axis-caps-"));
   try {
     assert.deepEqual(loadCapabilities(dir), { ok: true, reason: "none", defs: new Map(), everyLease: [], digest: null });
