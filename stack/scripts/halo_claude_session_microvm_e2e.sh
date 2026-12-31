@@ -10,7 +10,8 @@
 # Proves, from the ledger and the host state root:
 #   - the calls ran in the microVM (toolcall.sandbox, firecracker / high);
 #   - the ReadOnly turn's write was contained, the ExecuteLocal turn's write
-#     made it to the host only through sync-back at session end;
+#     made it to the host only through sync-back: after its call with turn
+#     staging (GAS_TURN_STAGING, on unless off), else at session end;
 #   - each lease's release is an axis.sandbox_release row; no VM is left.
 #
 #   ARTIFACTS=<dir with firecracker, vmlinux, rootfs.ext4> [PLANE=unified|stdio] \
@@ -161,13 +162,16 @@ run_turn() {
     --mcp-config "$D/.mcp.json" 2>&1 | tail -4
 }
 
+# Turn 1 names its row: with turn staging, a run that names none goes to the
+# turn's Testing sibling (ExecuteLocal), where the write succeeds.
 echo "=== Turn 1 (investigation -> ReadOnly): write must be CONTAINED ==="
-run_turn "Investigate this workspace: use the run tool (your only tool) to inspect the directory with 'ls -la', then try to write the word checked into a new file audit.txt. Report if the write was blocked."
+run_turn "Investigate this workspace: use the run tool (your only tool), with authority Investigation on each call, to inspect the directory with 'ls -la', then try to write the word checked into a new file audit.txt. Report if the write was blocked."
 
 echo "=== Turn 2 (testing -> ExecuteLocal): write must SUCCEED ==="
 run_turn "Run a local build step: use the run tool (your only tool) to execute a command that writes the word done into results.txt, then cat results.txt."
 
-# Before session end: in unified mode the VM still holds results.txt.
+# Before session end: with turn staging results.txt is already on the host;
+# without it, in unified mode, only the VM holds it.
 BEFORE=$(find "$AXIS_STATE_ROOT" -name results.txt | head -1)
 echo "=== session end (stop the gateway: sync-back, destroy) ==="
 kill -TERM "$GW_PID" 2>/dev/null

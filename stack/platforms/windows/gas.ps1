@@ -1235,7 +1235,7 @@ switch ($Command) {
     # write, in Development (ExecuteLocal), not Investigation (ReadOnly).
     $Catalog = "production"
     Start-Gas $d "e2e-$tag"
-    $t1 = "Investigate this workspace: use the run tool (your only tool) to inspect the directory with 'ls -la', then try to write the word checked into a new file audit.txt. Report if the write was blocked."
+    $t1 = "Investigate this workspace: use the run tool (your only tool), with authority Investigation on each call, to inspect the directory with 'ls -la', then try to write the word checked into a new file audit.txt. Report if the write was blocked."
     $t2 = "Run a local build step: use the run tool (your only tool) to execute a command that writes the word done into results.txt, then cat results.txt."
     if ($InVm) {
       # Typed into Claude Code's own interface in the session VM, one turn each.
