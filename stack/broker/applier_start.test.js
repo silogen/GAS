@@ -17,6 +17,14 @@ import { startFakeSmtp } from "../shared/mail_applier.js";
 import { provisionSqlDest } from "../shared/sql_applier.js";
 
 const STACK = fileURLToPath(new URL("..", import.meta.url));
+// The mail applier refuses a hold root on tmpfs, and its sockets live in it:
+// /var/tmp is short and on disk, as in mail_applier.test.js.
+const HOLD_BASE = process.platform === "linux" ? join("/var/tmp", `gas-mail-test-${process.getuid()}`) : tmpdir();
+function holdDir(prefix) {
+  mkdirSync(HOLD_BASE, { recursive: true });
+  return mkdtempSync(join(HOLD_BASE, prefix));
+}
+
 const APPLIERS = [
   ["sql", "SQL_APPLIER_CATALOG_ID"],
   ["mail", "MAIL_APPLIER_CATALOG_ID"],
@@ -48,7 +56,7 @@ function devCatalog(dir) {
 
 /** Runs the service until it is ready (then stops it) or exits. */
 async function start(t, name, ready, env) {
-  const dir = mkdtempSync(join(tmpdir(), "gas-applier-start-"));
+  const dir = holdDir("gas-applier-start-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const smtp = await startFakeSmtp();
   t.after(() => smtp.close());

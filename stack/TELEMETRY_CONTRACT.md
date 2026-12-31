@@ -3846,10 +3846,14 @@ unreadable key, no such ledger or checkpoint file. The key is IT's to hand
 out, never the ledger's; `witness_key_id` is its fingerprint. `revoke.desk_time`
 is in no hash and is only the desk's word: the time the witness vouches for is
 `witness.witnessed_at`. A turn's end is recorded as a revoke (its record names
-the command `turn-end:<lease>`), and a later turn may release what it had
-staged: that `axis.staging.fence` is listed under `turn_releases` and is no
-violation, if nothing the turn's lease was minted under had been revoked and no
-separate stop of it came first. A push the remote turned down also spends its grant
+the command `turn-end:<lease>`, or `turn-over:<lease>` once the turn is over),
+and a later turn may release what it had staged: that `axis.staging.fence` is
+listed under `turn_releases` and is no violation, if nothing the turn's lease
+was minted under had been revoked and no separate stop of it came first. On
+the same terms, once the turn is over (`turn-over`), a mail check that names
+the turn's lease in `turn_over`, and no lease under it, is listed under
+`turn_mails` and is no violation: a mail the turn had confirmed may still go
+out (§ the mail check above). A push the remote turned down also spends its grant
 (`grant.apply`): it is listed under `not_landed`, by the outcome in
 `publish_grants` held to the digest in the log.
 `merkle_tiles` / `merkle_state` cache subtree hashes; a rolling audit re-reads

@@ -1378,8 +1378,11 @@ test("with a slow broker, each confirmed hold has one question open, its wait is
     for (const grant_id of many) await due(grant_id);
     const passes = [applier.drain(), applier.drain()];
     assert.equal(open.size, 4);
-    while (open.size) {
-      open.values().next().value(yes);
+    // A hold still being handled asks later: go on until all ten were asked and answered.
+    const deadline = Date.now() + 20_000;
+    while (asked.length < many.length || open.size) {
+      assert.ok(Date.now() < deadline, `asked about ${asked.length} of ${many.length} holds`);
+      if (open.size) open.values().next().value(yes);
       await new Promise((resolve) => setTimeout(resolve, 20));
       passes.push(applier.drain());
     }

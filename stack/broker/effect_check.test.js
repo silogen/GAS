@@ -8,7 +8,7 @@
 
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -38,6 +38,14 @@ import { applySql } from "../shared/effect_sql.js";
 import { MAIL_STATES, mailApplierConfirm, mailEffectId, startFakeSmtp, startMailApplier } from "../shared/mail_applier.js";
 import { provisionSqlDest, sqlEffectId, startSqlApplier } from "../shared/sql_applier.js";
 
+
+// The mail applier refuses a hold root on tmpfs, and its sockets live in it:
+// /var/tmp is short and on disk, as in mail_applier.test.js.
+const HOLD_BASE = process.platform === "linux" ? join("/var/tmp", `gas-mail-test-${process.getuid()}`) : tmpdir();
+function holdDir(prefix) {
+  mkdirSync(HOLD_BASE, { recursive: true });
+  return mkdtempSync(join(HOLD_BASE, prefix));
+}
 const SQL_SLOT = "approve-order";
 const MAIL_SLOT = "ops-notice";
 const SQL = {
@@ -231,7 +239,7 @@ test("the check refuses a destination that is not the publish lease's, and one t
 
 /** An sql and a mail applier on their own catalog, each asking `socketPath`. */
 async function appliersHere(t, { socketPath, sql, mail, timeoutMs }) {
-  const dir = mkdtempSync(join(tmpdir(), "gas-effect-appliers-"));
+  const dir = holdDir("gas-effect-appliers-");
   const catalog = { source: "t", rows: [
     role(0, "ShipSql", ENVELOPE.WriteCapable, "require_approval", [sql]),
     role(1, "ShipMail", ENVELOPE.WriteCapable, "require_approval", [mail]),

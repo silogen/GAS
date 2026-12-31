@@ -471,6 +471,7 @@ test("the next turn's release of what an ended turn staged is reported, not a vi
   // W the work, M the minter, R the turn, C under R, N the next turn.
   const cases = {
     "a turn end": { verdict: VERDICT.holds },
+    "a turn that is over": { end: (d) => retireTurnCone(d.sink, "R", [], { over: true }), verdict: VERDICT.holds },
     "a stop": { end: (d) => d.revoke("R"), verdict: VERDICT.violated },
     "a stop whose command row was deleted": {
       end: (d) => {
@@ -520,6 +521,52 @@ test("the next turn's release of what an ended turn staged is reported, not a vi
       const proof = await d.prove("R");
       assert.equal(proof.verdict, c.verdict, `${name}: ${JSON.stringify(proof)}`);
       assert.deepEqual(proof.effects.turn_releases.map((x) => x.generation), c.verdict === VERDICT.holds ? [2] : [], name);
+    });
+  }
+});
+
+test("a confirmed mail sent once its turn was over is reported, not a violation; nothing else is excused", async () => {
+  // M the minter, R the turn, C under R.
+  const over = (d) => retireTurnCone(d.sink, "R", [], { over: true });
+  const cases = {
+    "the turn over": { verdict: VERDICT.holds },
+    "the turn's lease replaced while it went on": { end: (d) => retireTurnCone(d.sink, "R"), verdict: VERDICT.violated },
+    "a stop": { end: (d) => d.revoke("R"), verdict: VERDICT.violated },
+    "a stop after the turn was over": { then: (d) => retireLeaseCone(d.sink, "R"), verdict: VERDICT.violated },
+    "the minter stopped": { then: (d) => d.revoke("M"), verdict: VERDICT.violated },
+    "a stop after the mail": { after: (d) => retireLeaseCone(d.sink, "R"), verdict: VERDICT.holds },
+    "not named in turn_over": { check: { turn_over: [] }, verdict: VERDICT.violated },
+    "a lease under the turn": { check: { lease_id: "C", writer_lease_id: "C", leases: ["C", "C"], turn_over: ["R", "C"] }, verdict: VERDICT.violated },
+    "a file check, not a mail": { check: { kind: "file" }, verdict: VERDICT.violated },
+  };
+  for (const [name, c] of Object.entries(cases)) {
+    await withDesk(async (d) => {
+      d.mint("M");
+      d.mint("R", "M");
+      d.mint("C", "R");
+      (c.end ?? over)(d);
+      c.then?.(d);
+      await new Promise((r) => setTimeout(r, 2));
+      d.check({
+        event: "axis.ticket.checked",
+        check_id: "chk_1",
+        kind: "mail",
+        stage: "effect",
+        grant_id: "g-mail",
+        lease_id: "R",
+        writer_lease_id: "R",
+        turn_over: ["R"],
+        ok: true,
+        reason: null,
+        leases: ["R", "R"],
+        ...c.check,
+      });
+      await new Promise((r) => setTimeout(r, 2));
+      c.after?.(d);
+      await d.cp.tick("manual");
+      const proof = await d.prove("R");
+      assert.equal(proof.verdict, c.verdict, `${name}: ${JSON.stringify(proof)}`);
+      assert.deepEqual(proof.effects.turn_mails.map((x) => x.check_id), c.verdict === VERDICT.holds ? ["chk_1"] : [], name);
     });
   }
 });
