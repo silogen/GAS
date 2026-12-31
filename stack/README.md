@@ -103,7 +103,10 @@ or one above it, was stopped (an approver's stop, `scripts/revoke_lease.mjs`,
 with the broker or without) or expired: while a `run` or native Bash command
 runs, the gateway asks the ledger each second (`shared/in_flight.js`, the
 broker's `lease.stopped` when `GAS_BROKER_SOCKET` is set) and kills it within
-about a second. A lease that ends as work ends (with its turn, replaced,
+about a second. In the session sandbox the runner kills the command's
+processes, and the call is reported killed (`timed_out`) once they are dead;
+a helper that does not confirm in 15 s leaves a `timeout` whose command may
+still run. A lease that ends as work ends (with its turn, replaced,
 withdrawn, its authority changed, a subagent that answered) kills nothing:
 the command finishes within its timeout (at most 120 s for `run` and native
 Bash), and its lease's next effect is refused, since the broker is asked

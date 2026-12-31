@@ -362,9 +362,18 @@ properties for the experimental modes.
   field. A repeated block of an archive's
   zero tail leaves the archive whole and its digest right; the zeros it adds
   before the runner's next reply are skipped. Archive digests were introduced
-  in runner protocol 2. The current helper requires protocol 3 and refuses
+  in runner protocol 2. The current helper requires protocol 4 and refuses
   older guest images at template startup or cold boot. The guest rootfs and
   helper must come from the same revision.
+- **A cancelled exec is dead before it answers.** While an `exec` waits, its
+  caller may write `{"cancel":true}` on the connection. An exec still waiting
+  for the sandbox never runs. A running one gets the runner's `cancel`: the
+  runner kills the call's processes as at its deadline (with AXIS per lease,
+  what the call started in the lease's cgroup) and only then answers,
+  `timed_out` with `request cancelled`. A runner whose helper connection
+  closes does the same before it ends. The client (`exec({ signal })`) sends
+  the cancel on abort and waits 15 s for that answer; without it, the call is
+  a `timeout` whose command may still run.
 - **A terminal is drawn on the host.** A harness on a terminal writes bytes that
   the developer's terminal emulator obeys, and an emulator can write the
   clipboard (OSC 52), show a link whose target is not its text (OSC 8), or

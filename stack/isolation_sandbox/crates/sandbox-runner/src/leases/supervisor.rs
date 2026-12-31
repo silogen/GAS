@@ -25,12 +25,13 @@ use tokio::{
 use super::refuse;
 use crate::{
     collect_child_output, command_with_stdio, degradation_markers, kill_and_reap, prepare_command, read_json_line, reap_orphans,
-    write_frame, CommandOutput, RunnerConfig, RunnerError, ToolCommandSpec, DEFAULT_MAX_REQUEST_BYTES,
+    write_frame, Cancel, CommandOutput, RunnerConfig, RunnerError, ToolCommandSpec, DEFAULT_MAX_REQUEST_BYTES,
 };
 
 const START_GRACE: Duration = Duration::from_secs(2);
 const IPC_GRACE: Duration = Duration::from_secs(1);
 const LOG_LIMIT: usize = 64 * 1024;
+const CANCEL_KILL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,7 +93,7 @@ async fn execute_in_lease(spec: &ToolCommandSpec, max_output: usize, timeout_ms:
     let mut child = command_with_stdio(spec, Stdio::null())?
         .spawn()
         .map_err(|error| RunnerError::SpawnFailed(error.to_string()))?;
-    let output = collect_child_output(&mut child, max_output, timeout_ms).await;
+    let output = collect_child_output(&mut child, max_output, timeout_ms, &Cancel::default()).await;
     if output.is_err() && child.id().is_some() {
         child.kill().await.map_err(io_error)?;
     }
@@ -128,15 +129,21 @@ async fn restore_members(group: &Path, trusted: &BTreeSet<i32>) -> Result<(), Ru
         if !trusted.is_subset(&live) {
             return Err(refuse("AXIS or supervisor exited"));
         }
-        for &pid in live.difference(trusted) {
-            match kill(Pid::from_raw(pid), Signal::SIGKILL) {
-                Ok(()) | Err(Errno::ESRCH) => {}
-                Err(_) => return Err(refuse("cannot kill tool descendant")),
-            }
-        }
+        kill_new_members(group, trusted)?;
         sleep(Duration::from_millis(2)).await;
     }
     Err(refuse("cannot verify cgroup cleanup"))
+}
+
+/// What a command started, killed while its supervisor still runs it.
+fn kill_new_members(group: &Path, trusted: &BTreeSet<i32>) -> Result<(), RunnerError> {
+    for &pid in members(group)?.difference(trusted) {
+        match kill(Pid::from_raw(pid), Signal::SIGKILL) {
+            Ok(()) | Err(Errno::ESRCH) => {}
+            Err(_) => return Err(refuse("cannot kill tool descendant")),
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn kill_group(group: &Path) -> Result<(), RunnerError> {
@@ -248,18 +255,33 @@ impl Supervisor {
 
     /// The inner result is an ordinary command outcome, including timeout
     /// or output overflow. An outer error permanently poisons this lease.
+    /// A cancel kills what the command started until the supervisor answers.
     pub(super) async fn command(
-        &mut self, argv: Vec<String>, env: BTreeMap<String, String>, timeout_ms: u64, max_output: usize,
+        &mut self, argv: Vec<String>, env: BTreeMap<String, String>, timeout_ms: u64, max_output: usize, cancel: &Cancel,
     ) -> Result<Result<CommandOutput, RunnerError>, RunnerError> {
         self.verify_idle()?;
         self.sequence = self.sequence.checked_add(1).ok_or_else(|| refuse("supervisor sequence exhausted"))?;
         let cmd = Command { sequence: self.sequence, argv, env, timeout_ms, max_output };
+        let (group, trusted) = (self.group.clone(), self.trusted.clone());
         let exchange = async {
             write_frame(&mut self.tx, &cmd).await?;
             let frame = self.read_line(max_output.saturating_mul(4).saturating_add(LOG_LIMIT)).await?;
             serde_json::from_slice(&frame).map_err(|_| refuse("invalid supervisor IPC"))
         };
-        let response = timeout(Duration::from_millis(timeout_ms) + IPC_GRACE, exchange).await
+        let killing = async {
+            cancel.wait().await;
+            loop {
+                kill_new_members(&group, &trusted)?;
+                sleep(CANCEL_KILL_INTERVAL).await;
+            }
+        };
+        let answered = async {
+            tokio::select! {
+                response = exchange => response,
+                failed = killing => failed,
+            }
+        };
+        let response = timeout(Duration::from_millis(timeout_ms) + IPC_GRACE, answered).await
             .map_err(|_| refuse("supervisor IPC deadline"))??;
         let Response::Finished { sequence, result } = response else { return Err(refuse("unexpected supervisor IPC")) };
         if sequence != self.sequence || result.as_ref().is_ok_and(|o| o.stdout.len() + o.stderr.len() > max_output) {
