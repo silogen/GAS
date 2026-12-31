@@ -32,7 +32,7 @@ header, except those listed in section 3 (third-party) and section 7 (files that
 |------|------------|--------------|--------------------|
 | `install.sh` | Installer from a clone | Yes | Yes |
 | `stack/` | The product: gateway, broker, approver, sandbox and its Rust crates, catalogs, platform installers (`platforms/halo`, `platforms/windows`), Splunk app, scripts and demos | Yes | Yes, except `stack/demos/`, the `*.test.*` files and the e2e and demo scripts in `stack/scripts/` |
-| `README.md`, `SECURITY.md`, `THREAT_MODEL.md`, `ARCHITECTURE_SEATS.md`, `CAPABILITY_DEMO.md`, `THIRD_PARTY_NOTICES.md`, `SOURCE_MANIFEST.md`, `LICENSE` | Documentation and notices | Yes | No (documentation) |
+| `README.md`, `SECURITY.md`, `THREAT_MODEL.md`, `ARCHITECTURE_SEATS.md`, `CAPABILITY_DEMO.md`, `FOR_CLAUDE_CODE_USERS.md`, `THIRD_PARTY_NOTICES.md`, `SOURCE_MANIFEST.md`, `LICENSE` | Documentation and notices | Yes | No (documentation) |
 | `tests/` | Integration, admission and developer-journey tests | Yes | No, except `tests/router_test/config.yaml`, the optional router's default configuration |
 | `redteam/` | Red-team probes and scoring | Yes | No |
 | `experiments/` | Measurements and prototypes | Yes | No, except `experiments/windows_native/ovmm/`, the source of the Windows release's Go binaries (section 4) |

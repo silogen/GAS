@@ -51,6 +51,11 @@ The ledger can also be copied to Splunk. The event schema is
 
 **Supported agents:** Claude Code, and any MCP host ([gaia](https://github.com/amd/gaia) is the second example).
 
+**Coming from Claude Code?** [`FOR_CLAUDE_CODE_USERS.md`](./FOR_CLAUDE_CODE_USERS.md)
+is one page on what changes under GAS: how you start and leave a session,
+what Claude can use, why a command is refused or waits, how your work gets
+out, and what of your own Claude setup carries over.
+
 **Cursor and Devin:** the gateway governs an agent's model calls by standing
 in for its model base URL, so the agent must let you set that URL and must
 send a model API the gateway reads: Anthropic Messages (`/v1/messages`),
