@@ -136,7 +136,7 @@ if (process.argv.includes("--follow")) {
     signal: stop.signal,
     run: async () => {
       try {
-        const r = await shipOtlp({ dbPath, otlp: { url, headers }, layers, spans, live });
+        const r = await shipOtlp({ dbPath, otlp: { url, headers }, layers, spans, live, onLiveError: say });
         if (r.spans || r.rejected || r.error) report(r);
         return { ok: !r.error };
       } catch (e) {
@@ -150,7 +150,7 @@ if (process.argv.includes("--follow")) {
 }
 
 try {
-  const r = await shipOtlp({ dbPath, otlp: { url, headers }, layers, spans, live });
+  const r = await shipOtlp({ dbPath, otlp: { url, headers }, layers, spans, live, onLiveError: say });
   report(r);
   process.exit(r.error ? 1 : 0);
 } catch (e) {

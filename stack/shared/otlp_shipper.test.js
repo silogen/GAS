@@ -18,6 +18,7 @@ import { SqliteSink } from "./sqlite_sink.js";
 import { encodeExportTraceRequest, SPAN_KIND, STATUS_CODE } from "./otlp_proto.js";
 import { answerOf, decisionSpansOfRow, groupByResource, spanOfRow, turnRootOfRow } from "./otlp_spans.js";
 import { otlpWatermarkPath, shipOtlp } from "./otlp_shipper.js";
+import { messageText, splunkAoLive, traceUuid } from "./splunk_ao_live.js";
 
 const SHIP = join(fileURLToPath(new URL(".", import.meta.url)), "..", "splunk", "ship_otlp.mjs");
 
@@ -1049,7 +1050,7 @@ test("live: a turn opens at the row its agent is named by, before the page's spa
   }
 });
 
-test("live: a turn that closes in the page it opens in goes as without live; an open that fails leaves the page unsent", async () => {
+test("live: a turn that closes in the page it opens in goes as without live; one that cannot be opened is reported and sent when it ends", async () => {
   const { rx, dbPath, otlp, cleanup } = await fixture();
   const harness = { client: "claude-code", release: { harness: "claude-code" } };
   const rows = [
@@ -1064,17 +1065,224 @@ test("live: a turn that closes in the page it opens in goes as without live; an 
     commit(dbPath, rows);
     const whole = await shipOtlp({ dbPath, otlp, statePath: `${dbPath}.whole`, live: {
       open: async () => calls.push("open"), close: async () => (calls.push("close"), "not open") } });
-    assert.deepEqual([whole.error, whole.opened, whole.closed, calls], [null, 0, 0, ["close"]], "no open; the close finds no open trace");
+    assert.deepEqual([whole.error, whole.opened, whole.closed, calls], [null, 0, 0, []], "neither opened nor closed");
     const roots = rx.spans().filter((s) => s.spanId === ROOT);
     assert.equal(roots.length, 1);
     assert.ok(roots[0].attributes["gen_ai.output.messages"]);
 
-    const before = rx.got.length;
-    const failed = await shipOtlp({ dbPath, otlp, statePath: `${dbPath}.failed`, pageSize: 1, live: {
-      open: async () => { throw new Error("Agent Observability API unreachable: down"); }, close: async () => "closed" } });
-    assert.match(failed.error, /unreachable/);
-    assert.equal(failed.watermark, 1, "the page that opens the turn, its first model call's, is not marked sent");
-    assert.equal(rx.got.length - before, 0, "its spans are not sent before its trace is open");
+    const before = rx.spans().length;
+    const said = [];
+    const failed = await shipOtlp({ dbPath, otlp, statePath: `${dbPath}.failed`, pageSize: 1, onLiveError: (m) => said.push(m), live: {
+      open: async () => { throw new Error("Agent Observability API unreachable: down"); }, close: async () => "not open" } });
+    assert.deepEqual([failed.error, failed.watermark, failed.opened], [null, 3, 0], "the pages go on");
+    assert.deepEqual([said.length, /not shown live.*unreachable: down/.test(said[0])], [1, true]);
+    const late = rx.spans().slice(before).filter((x) => x.spanId === ROOT);
+    assert.equal(late.length, 1, "its root is sent once, at its end");
+    assert.ok(late[0].attributes["gen_ai.output.messages"]);
+  } finally {
+    await cleanup();
+  }
+});
+
+// Agent Observability as its docs and the Halo runs show it: a trace that comes
+// over OTLP is complete; a span keeps the first output and status it gets, a
+// resent one changes its times; a root sent again with its answer completes an
+// open trace; a complete trace takes no update.
+function fakeAo({ refuse = () => null, ingest = true } = {}) {
+  const traces = new Map();
+  const calls = [];
+  const waits = [];
+  const uuid = (t) => traceUuid(t);
+  const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const otlp = (body) => {
+    for (const s of decode(Buffer.from(body)).flatMap((g) => g.scopes.flatMap((x) => x.spans))) {
+      const id = uuid(s.traceId);
+      if (!traces.has(id)) traces.set(id, { is_complete: true, output: null, spans: new Map() });
+      const t = traces.get(id);
+      const output = messageText(s.attributes["gen_ai.output.messages"] ?? "");
+      const known = t.spans.get(s.spanId);
+      if (!known) t.spans.set(s.spanId, { output, error: s.attributes["error.type"] ? 500 : null });
+      if (!s.parentSpanId && output !== null) {
+        t.is_complete = true;
+        t.output ??= output;
+      }
+    }
+  };
+  const fetchImpl = async (url, init) => {
+    const { pathname: path, searchParams } = new URL(url);
+    if (path.endsWith("/otel")) {
+      if (ingest) otlp(init.body);
+      return json(200, {});
+    }
+    const body = init.body ? JSON.parse(init.body) : null;
+    calls.push([init.method, path, body, searchParams.get("starting_token")]);
+    const no = refuse(init.method, path, body);
+    if (no) return json(no, { detail: "refused" });
+    if (path === "/v2/projects/paginated") return json(200, { projects: [{ id: "p", name: "e2e" }] });
+    if (path === "/v2/projects/p/log_streams/search") return json(200, { log_streams: [{ id: "s", name: "desk" }] });
+    const [, kind, id] = path.match(/^\/v2\/projects\/p\/(traces|spans)(?:\/(.+))?$/) ?? [];
+    if (init.method === "POST") {
+      const t = body.traces[0];
+      if (traces.has(t.id)) return json(422, { detail: "exists", standard_error: { error_code: 2003 } });
+      traces.set(t.id, { is_complete: false, output: null, spans: new Map() });
+      return json(200, {});
+    }
+    if (init.method === "GET") {
+      const t = traces.get(id);
+      return t ? json(200, { is_complete: t.is_complete, spans: [...t.spans.keys()].map((k) => ({ id: k, external_id: k })) }) : json(404, { detail: "Trace not found" });
+    }
+    const t = kind === "traces" ? traces.get(id) : [...traces.values()].find((x) => x.spans.has(id));
+    if (t.is_complete) return json(422, { detail: "marked as complete" });
+    if (kind === "traces") Object.assign(t, { output: body.output, is_complete: body.is_complete === true, error: body.status_code ?? null });
+    else Object.assign(t.spans.get(id), { output: body.output, error: body.status_code ?? null });
+    return json(200, {});
+  };
+  const live = splunkAoLive({ consoleUrl: "https://ao.example", apiKey: "k", project: "e2e", stream: "desk", fetchImpl, sleepImpl: async (ms) => void waits.push(ms) });
+  return { fetchImpl, live, calls, waits, trace: (t) => traces.get(uuid(t)), span: (t, s) => traces.get(uuid(t))?.spans.get(s) };
+}
+
+const HARNESS = { client: "claude-code", release: { status: "pinned", harness: "claude-code", version: "2.1.121" } };
+const ofSession = (session) => ({ ...identity, session });
+const hex = (c, n) => String(c).repeat(n);
+const classified = (session, trace, root, time, turn = 0) => ({ event: "llm.turn_classified", time, identity: ofSession(session), trace_id: trace, span_id: hex("a", 16), parent_span_id: root, turn, envelope: "ReadOnly" });
+// The call that names a session's agent, before the turns under test.
+const EARLIER = hex(9, 32);
+let calls16 = 0;
+const modelCall = (session, trace, root, time, { asked = [], says = null, ...over } = {}) => ({
+  event: "llm.request", time, identity: ofSession(session), trace_id: trace, span_id: (++calls16).toString(16).padStart(16, "9"), parent_span_id: root, harness: HARNESS,
+  attributes: { "gen_ai.provider.name": "anthropic" }, request: { seq: 0, model: "m" }, decision: "allow", result: { status: 200, tool_use_ids: asked },
+  ...(says ? { content: { output: { text: says } } } : {}), ...over });
+const delegated = (session, sub, time, span) => ({ event: "axis.subagent.start", time, identity: ofSession(session), trace_id: ST, span_id: span, parent_span_id: null,
+  subagent: { session: sub, depth: 1, root_session: session } });
+const returned = (session, sub, time) => ({ event: "axis.subagent.end", time, identity: ofSession(session), trace_id: ST, span_id: hex("f", 16), parent_span_id: null,
+  subagent: { session: sub, outcome: "answered" } });
+const numbered = (rows) => rows.map((e) => ({ event_id: eid(), ...e }));
+
+async function shipLive(rows, { pages = [1], ...ao } = {}) {
+  const { dbPath, cleanup } = await fixture();
+  try {
+    commit(dbPath, numbered(rows));
+    const out = [];
+    for (const pageSize of pages) {
+      const fake = fakeAo(ao);
+      const said = [];
+      const r = await shipOtlp({ dbPath, statePath: `${dbPath}.${pageSize}`, otlp: { url: "https://ao.example/otel", headers: {} }, spans: "genai",
+        fetchImpl: fake.fetchImpl, live: fake.live, pageSize, onLiveError: (m) => said.push(m) });
+      out.push({ ...fake, r, said, pageSize });
+    }
+    return out;
+  } finally {
+    await cleanup();
+  }
+}
+
+test("live: a turn the API refuses is reported and sent when it ends, and later sessions are still sent and shown live", async () => {
+  const [A, B] = [hex(1, 32), hex(2, 32)];
+  const rows = [
+    modelCall("s-a", EARLIER, hex(5, 16), 99, { asked: ["x"] }), classified("s-a", A, hex(3, 16), 100), modelCall("s-a", A, hex(3, 16), 101, { asked: ["x"] }), modelCall("s-a", A, hex(3, 16), 102, { says: "one" }),
+    modelCall("s-b", EARLIER, hex(5, 16), 109, { asked: ["x"] }), classified("s-b", B, hex(4, 16), 110), modelCall("s-b", B, hex(4, 16), 111, { asked: ["x"] }), modelCall("s-b", B, hex(4, 16), 112, { says: "two" }),
+  ];
+  const refuse = (method, path, body) => (method === "POST" && path.endsWith("/traces") && body.traces[0].external_id === A ? 422 : null);
+  const [{ r, said, trace, span }] = await shipLive(rows, { refuse });
+  assert.deepEqual([r.error, r.watermark, r.opened, r.closed], [null, rows.length, 1, 1]);
+  assert.deepEqual([said.length, said[0].includes(A)], [1, true]);
+  assert.deepEqual([span(A, hex(3, 16)).output, trace(A).output], ["one", "one"]);
+  assert.deepEqual([span(B, hex(4, 16)).output, trace(B).output], ["two", "two"]);
+});
+
+test("live: a turn the session's next turn or end closes keeps its answer, wherever the pages fall, with no wait for a span not sent", async () => {
+  const [A, B] = [hex(1, 32), hex(2, 32)];
+  const refusal = { result: { status: 200, stop_reason: "refusal", tool_use_ids: [] }, content: { output: { text: "I can't" } } };
+  const rows = [
+    modelCall("s-a", EARLIER, hex(5, 16), 99, { asked: ["x"] }),
+    classified("s-a", A, hex(3, 16), 100), modelCall("s-a", A, hex(3, 16), 101, refusal),
+    classified("s-a", B, hex(4, 16), 102, 1), modelCall("s-a", B, hex(4, 16), 103, refusal),
+    { event: "llm.session_end", time: 104, identity: ofSession("s-a") },
+  ];
+  const off = await shipLive(rows, { pages: [200] });
+  const want = off[0].span(A, hex(3, 16)).output;
+  for (const { pageSize, r, said, waits, trace, span } of await shipLive(rows, { pages: [1, 2, 3, 4, 200] })) {
+    const at = `pages of ${pageSize}`;
+    assert.deepEqual([r.error, said, waits], [null, [], []], at);
+    for (const [t, root] of [[A, hex(3, 16)], [B, hex(4, 16)]]) {
+      assert.equal(span(t, root).output, want, at);
+      assert.deepEqual([trace(t).is_complete, trace(t).output], [true, want], at);
+    }
+  }
+});
+
+test("live: a parent that answers while its subagents run keeps its trace open until they are done, and each keeps its answer", async () => {
+  const [P, Q, N] = [hex(1, 32), hex(2, 32), hex(6, 32)];
+  const [RP, RQ, RN] = [hex(3, 16), hex(4, 16), hex(7, 16)];
+  const rows = [
+    modelCall("s-p", EARLIER, hex(5, 16), 99, { asked: ["x"] }),
+    classified("s-p", P, RP, 100), modelCall("s-p", P, RP, 101, { asked: ["d"] }),
+    delegated("s-p", "s-q", 102, hex("c", 16)), classified("s-q", Q, RQ, 103),
+    modelCall("s-p", P, RP, 104, { says: "started it" }),
+    delegated("s-q", "s-n", 105, hex("b", 16)), classified("s-n", N, RN, 106), modelCall("s-n", N, RN, 107, { says: "nested" }), returned("s-q", "s-n", 108),
+    modelCall("s-q", Q, RQ, 109, { says: "found it" }), returned("s-p", "s-q", 110),
+  ];
+  for (const { pageSize, r, said, waits, trace, span, calls } of await shipLive(rows, { pages: [1, 2, 3, 5, 200] })) {
+    const at = `pages of ${pageSize}`;
+    assert.deepEqual([r.error, said, waits], [null, [], []], at);
+    assert.deepEqual([RP, RQ, RN].map((s) => span(P, s)?.output), ["started it", "found it", "nested"], at);
+    assert.deepEqual([trace(P).is_complete, trace(P).output], [true, "started it"], at);
+    if (pageSize === 1) {
+      const patched = calls.filter(([m]) => m === "PATCH").map(([, path]) => path.split("/").slice(-2, -1)[0]);
+      assert.deepEqual(patched, ["spans", "spans", "spans", "spans", "traces"], "the parent's span at its answer, the subagents', then the parent's again and its trace");
+    }
+  }
+});
+
+test("live: a subagent that never ends leaves its parent's trace open only until the session ends", async () => {
+  const [P, Q] = [hex(1, 32), hex(2, 32)];
+  const rows = [
+    modelCall("s-p", EARLIER, hex(5, 16), 99, { asked: ["x"] }), classified("s-p", P, hex(3, 16), 100), modelCall("s-p", P, hex(3, 16), 101, { asked: ["d"] }),
+    delegated("s-p", "s-q", 102, hex("c", 16)), classified("s-q", Q, hex(4, 16), 103), modelCall("s-p", P, hex(3, 16), 104, { says: "started it" }),
+  ];
+  const [open] = await shipLive(rows);
+  assert.deepEqual([open.trace(P).is_complete, open.span(P, hex(3, 16)).output], [false, "started it"], "its own answer does not wait");
+  const [over] = await shipLive([...rows, { event: "axis.session_end", time: 105, identity: ofSession("s-p") }]);
+  assert.deepEqual([over.trace(P).is_complete, over.trace(P).output, over.said], [true, "started it", []]);
+});
+
+test("live: subagents that start and finish within a page of an open turn are not waited for", async () => {
+  const P = hex(1, 32);
+  const RP = hex(3, 16);
+  const sub = (n) => [delegated("s-p", `s-${n}`, 100 + n, hex(n, 16)), classified(`s-${n}`, hex(n, 32), `${n}0`.repeat(8), 100 + n), modelCall(`s-${n}`, hex(n, 32), `${n}0`.repeat(8), 100 + n, { says: `sub ${n}` }), returned("s-p", `s-${n}`, 100 + n)];
+  const rows = [
+    modelCall("s-p", EARLIER, hex(5, 16), 99, { asked: ["x"] }), classified("s-p", P, RP, 100), modelCall("s-p", P, RP, 100.5, { asked: ["d"] }), modelCall("s-p", P, RP, 100.6, { asked: ["d"] }),
+    ...sub(6), ...sub(7).slice(0, 4), modelCall("s-p", P, RP, 109, { says: "all done" }),
+  ];
+  const [{ r, waits, said, trace, span }] = await shipLive(rows, { pages: [4] });
+  assert.deepEqual([r.error, waits, said], [null, [], []]);
+  assert.deepEqual([span(P, "60".repeat(8)).output, span(P, "70".repeat(8)).output, trace(P).output], ["sub 6", "sub 7", "all done"]);
+});
+
+test("live: a turn GAS refused ends as an error with its reason, as without live", async () => {
+  const P = hex(1, 32);
+  const rows = [
+    modelCall("s-p", EARLIER, hex(5, 16), 99, { asked: ["x"] }), classified("s-p", P, hex(3, 16), 100),
+    modelCall("s-p", P, hex(3, 16), 101, { decision: "deny", request: { seq: 0, model: "m", refusal: { reason: "prompt_injection" } }, result: {} }),
+  ];
+  const [live, whole] = await shipLive(rows, { pages: [1, 200] });
+  assert.equal(live.r.closed, 1);
+  for (const { span } of [live, whole]) assert.deepEqual(span(P, hex(3, 16)), { output: "[refused by GAS: prompt_injection]", error: 500 });
+  assert.equal(live.trace(P).error, 500);
+});
+
+test("live: a shipper started again mid-turn closes the turn it opened before", async () => {
+  const { dbPath, cleanup } = await fixture();
+  const P = hex(1, 32);
+  const fake = fakeAo();
+  const ship = () => shipOtlp({ dbPath, otlp: { url: "https://ao.example/otel", headers: {} }, fetchImpl: fake.fetchImpl, pageSize: 1, live: { ...fake.live } });
+  try {
+    commit(dbPath, numbered([modelCall("s-p", EARLIER, hex(5, 16), 99, { asked: ["x"] }), classified("s-p", P, hex(3, 16), 100), modelCall("s-p", P, hex(3, 16), 101, { asked: ["x"] })]));
+    assert.equal((await ship()).opened, 1);
+    assert.deepEqual([fake.trace(P).is_complete, fake.span(P, hex(3, 16)).output], [false, null]);
+    commit(dbPath, numbered([modelCall("s-p", P, hex(3, 16), 102, { says: "done" })]));
+    assert.equal((await ship()).closed, 1);
+    assert.deepEqual([fake.trace(P).is_complete, fake.span(P, hex(3, 16)).output], [true, "done"]);
   } finally {
     await cleanup();
   }

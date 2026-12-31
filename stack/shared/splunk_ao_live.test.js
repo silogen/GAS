@@ -108,3 +108,54 @@ test("close: a trace that is complete (sent over OTLP only, or closed before) or
     assert.equal(calls.filter((c) => c.method === "PATCH").length, 0);
   }
 });
+
+test("a call that fails in passing is tried again; once one fails every try, no turn is opened for a minute and a close is tried once", async () => {
+  const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  let answers = [503, 0, 429, 200];
+  let tries = 0;
+  const waits = [];
+  const ok = fakeAo();
+  const fetchImpl = async (url, init) => {
+    tries += 1;
+    const status = answers.length > 1 ? answers.shift() : answers[0];
+    if (status === 0) throw new Error("socket hang up");
+    return status === 200 ? ok.fetchImpl(url, init) : reply(status, { detail: "busy" });
+  };
+  const live = splunkAoLive({ consoleUrl: "https://ao.example", apiKey: "k", project: "e2e", stream: "claude-code", fetchImpl, sleepImpl: async (ms) => void waits.push(ms) });
+  assert.equal(await live.open(root(null), "s"), "opened");
+  assert.deepEqual(waits, [250, 500, 1000]);
+
+  [answers, tries] = [[503], 0];
+  const later = { ...root(null), traceId: "a".repeat(32) };
+  await assert.rejects(live.open(later, "s"), /503/);
+  assert.equal(tries, 4);
+  await assert.rejects(live.open(later, "s"), /did not answer/);
+  assert.equal(tries, 4, "not asked again");
+  await assert.rejects(live.close(root("4"), { closeTrace: true }), /503/);
+  assert.equal(tries, 5);
+  answers = [200];
+  await live.close(root("4"), { closeTrace: true, sent: false });
+  assert.equal(await live.open(later, "s"), "opened", "a call it answers ends that");
+});
+
+test("a project and an Agent Stream past the first page of their lists are found; one on no page is named", async () => {
+  const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const lists = { projects: [...Array(450).keys()].map((n) => ({ id: `p${n}`, name: `project-${n}` })), log_streams: [...Array(300).keys()].map((n) => ({ id: `s${n}`, name: `stream-${n}` })) };
+  const asked = [];
+  const ok = fakeAo();
+  const fetchImpl = async (url, init) => {
+    const u = new URL(url);
+    const key = u.pathname.endsWith("/paginated") ? "projects" : u.pathname.endsWith("/search") ? "log_streams" : null;
+    if (!key) {
+      asked.push(u.pathname);
+      return ok.fetchImpl(url.replace("/p449/", "/p-1/"), init);
+    }
+    const from = Number(key === "projects" ? u.searchParams.get("starting_token") : JSON.parse(init.body).starting_token);
+    return reply(200, { [key]: lists[key].slice(from, from + 200), next_starting_token: from + 200 < lists[key].length ? from + 200 : null });
+  };
+  const named = (project, stream) => splunkAoLive({ consoleUrl: "https://ao.example", apiKey: "k", project, stream, fetchImpl, sleepImpl: async () => {} }).open(root(null), "s");
+  assert.equal(await named("project-449", "stream-299"), "opened");
+  assert.ok(asked[0].startsWith("/v2/projects/p449/"));
+  await assert.rejects(named("project-450", "stream-1"), /no project project-450/);
+  await assert.rejects(named("project-1", "stream-300"), /no Agent Stream stream-300/);
+});

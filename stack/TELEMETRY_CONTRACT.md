@@ -3558,13 +3558,25 @@ ledger, which stays the record.
   answer and duration (`PATCH …/spans/<id>`), then the trace (`PATCH
   …/traces/<id>`, `is_complete` true); the page then sends the root again, for
   its end. The order matters: the resent root can complete the trace, and a
-  complete trace takes no answer. A subagent's turn, in its delegating turn's trace, is sent as it
-  opens and given its answer as it closes, and neither opens nor closes the
-  trace. A turn that closes in the page it opens in is sent as without live
-  turns. A trace opened again (a resent page) is left as it is (error 2003),
-  and a close finds a complete or missing trace (one sent over OTLP only)
-  and leaves it alone. A failed open leaves the page unsent; a failed close
-  leaves it unsent too, and the page is sent again. Live turns
+  complete trace takes no answer. A turn that ended in an error (GAS refused
+  it) is given `status_code` 500 with its answer, which holds the reason: an
+  update takes no attributes. A subagent's turn, in its delegating turn's
+  trace, is sent as it opens and given its answer as it closes, and neither
+  opens nor closes the trace. A turn that ends while its subagents still run
+  is given its answer then, and its trace is closed, and its root sent again,
+  at the row by which they are all done (`axis.subagent.end`, or the end of
+  their session), or at the end of its own session. A turn that ends in the
+  page it opens in, by a row that closes it or by its session's next turn or
+  end, is sent as without live turns. A trace opened again (a resent page) is
+  left as it is (error 2003), and a close finds a complete or missing trace
+  (one sent over OTLP only) and leaves it alone.
+  The live view holds up nothing else. Its REST calls are retried as the
+  receiver's are (network errors, timeouts, 5xx and 429, 3 times). A turn that
+  cannot be opened is logged and sent with its answer when it ends, and so are
+  its subagents' turns; a close that fails, or finds the trace of a turn it
+  opened complete, is logged, and the page is sent. After a call that failed
+  every try, no turn is opened for a minute, or until a call is answered.
+  Live turns
   need `SPLUNK_AO_CONSOLE_URL` and `SPLUNK_AO_API_KEY_FILE`, and are refused
   through a collector, which holds the key. They are off by default, as
   Agent Observability can complete an open trace before its turn closes (it

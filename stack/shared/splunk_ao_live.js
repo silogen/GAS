@@ -13,6 +13,8 @@
 // digits set, as Agent Observability makes it; a span's REST id is its own, so
 // the agent span is found by its OTLP span id (`external_id`) in the trace.
 
+import { STATUS_CODE } from "./otlp_proto.js";
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** The REST id Agent Observability gives an OTLP trace id. */
@@ -45,15 +47,39 @@ class RestError extends Error {
  * A client for one project and Agent Stream, by name.
  *
  * @param {{ consoleUrl: string, apiKey: string, project: string, stream: string, fetchImpl?: Function,
- *           requestTimeoutMs?: number, spanWaitMs?: number, spanPollMs?: number, sleepImpl?: Function }} args
- *   `spanWaitMs`: how long a close waits for its agent span to be ingested
+ *           requestTimeoutMs?: number, maxRetries?: number, retryBaseMs?: number, downMs?: number,
+ *           spanWaitMs?: number, spanPollMs?: number, sleepImpl?: Function }} args
+ *   `spanWaitMs`: how long a close waits for its agent span to be ingested;
+ *   `downMs`: after a call that failed all its retries, how long no turn is
+ *   opened and a close is tried once, so an API that is down does not hold
+ *   up what the receiver takes
  */
 export function splunkAoLive({
   consoleUrl, apiKey, project, stream, fetchImpl = globalThis.fetch,
-  requestTimeoutMs = 10_000, spanWaitMs = 30_000, spanPollMs = 2_000, sleepImpl = sleep,
+  requestTimeoutMs = 10_000, maxRetries = 3, retryBaseMs = 250, downMs = 60_000, spanWaitMs = 30_000, spanPollMs = 2_000, sleepImpl = sleep,
 }) {
   const base = String(consoleUrl).replace(/\/+$/, "");
+  let downUntil = 0;
+  const down = () => Date.now() < downUntil;
+  const passing = (e) => e.status === 0 || e.status === 429 || e.status >= 500;
+  // Network errors, timeouts, 5xx and 429 are retried; any other status is final.
   async function call(method, path, body) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const answer = await once(method, path, body);
+        downUntil = 0;
+        return answer;
+      } catch (e) {
+        if (!passing(e)) throw e;
+        if (down() || attempt >= maxRetries) {
+          downUntil = Date.now() + downMs;
+          throw e;
+        }
+      }
+      await sleepImpl(retryBaseMs * 2 ** attempt);
+    }
+  }
+  async function once(method, path, body) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), requestTimeoutMs);
     let res;
@@ -84,14 +110,24 @@ export function splunkAoLive({
       { status: res.status, code: parsed?.standard_error?.error_code ?? null, detail });
   }
 
+  // The item called `name`, from as many pages of a list as it takes.
+  const PAGE = 200;
+  async function named(name, page, key) {
+    for (let from = 0; ;) {
+      const got = await page(from);
+      const hit = (got?.[key] ?? got?.items ?? []).find((x) => x.name === name);
+      const next = got?.next_starting_token;
+      if (hit || !Number.isInteger(next) || next <= from) return hit ?? null;
+      from = next;
+    }
+  }
+
   let ids = null;
   async function where() {
     if (ids) return ids;
-    const projects = await call("POST", "/v2/projects/paginated?limit=200", {});
-    const p = (projects?.projects ?? projects?.items ?? []).find((x) => x.name === project);
+    const p = await named(project, (from) => call("POST", `/v2/projects/paginated?limit=${PAGE}&starting_token=${from}`, {}), "projects");
     if (!p) throw new RestError(`Agent Observability has no project ${project} this key can see`, { status: 404 });
-    const streams = await call("POST", `/v2/projects/${p.id}/log_streams/search`, { limit: 200 });
-    const s = (streams?.log_streams ?? streams?.items ?? []).find((x) => x.name === stream);
+    const s = await named(stream, (from) => call("POST", `/v2/projects/${p.id}/log_streams/search`, { limit: PAGE, starting_token: from }), "log_streams");
     if (!s) throw new RestError(`Agent Observability project ${project} has no Agent Stream ${stream}`, { status: 404 });
     ids = { projectId: p.id, streamId: s.id };
     return ids;
@@ -105,6 +141,7 @@ export function splunkAoLive({
      *  first make the trace themselves, complete. A trace already there (a
      *  resent page) is left as it is. */
     async open(root, conversation) {
+      if (down()) throw new RestError("Agent Observability API did not answer a moment ago", { status: 0 });
       const { projectId, streamId } = await where();
       const id = traceUuid(root.traceId);
       let opened = "opened";
@@ -143,12 +180,17 @@ export function splunkAoLive({
 
     /** Gives a turn's agent span its answer, then, for a turn at the top of
      *  its trace, the trace too, and closes it. A trace that is not open
-     *  (sent over OTLP only, or closed by a resent page) is left alone. */
-    async close(root, { closeTrace }) {
+     *  (sent over OTLP only, or closed by a resent page) is left alone.
+     *  `sent` false: the agent span has not been sent yet, so it is not
+     *  waited for; it brings its own answer. */
+    async close(root, { closeTrace, sent = true }) {
       const { projectId, streamId } = await where();
       const id = traceUuid(root.traceId);
       const output = messageText(root.attributes["gen_ai.output.messages"]) ?? "";
       const durationNs = Number(root.endNs - root.startNs);
+      // The API's status is an HTTP one; its own SDK gives a failed span 500.
+      // The reason is in the answer: an update takes no attributes.
+      const status = root.status?.code === STATUS_CODE.ERROR ? { status_code: 500 } : {};
       let agent = null;
       for (let waited = 0; ; waited += spanPollMs) {
         let trace;
@@ -168,16 +210,16 @@ export function splunkAoLive({
           return null;
         };
         agent = find(trace?.spans);
-        if (agent || waited >= spanWaitMs) break;
+        if (agent || !sent || waited >= spanWaitMs) break;
         await sleepImpl(spanPollMs);
       }
       if (agent) {
         await call("PATCH", `/v2/projects/${projectId}/spans/${agent.id}`,
-          { log_stream_id: streamId, span_id: agent.id, output, duration_ns: durationNs, reliable: true });
+          { log_stream_id: streamId, span_id: agent.id, output, duration_ns: durationNs, ...status, reliable: true });
       }
       if (closeTrace) {
         await call("PATCH", `/v2/projects/${projectId}/traces/${id}`,
-          { log_stream_id: streamId, trace_id: id, output, duration_ns: durationNs, is_complete: true, reliable: true });
+          { log_stream_id: streamId, trace_id: id, output, duration_ns: durationNs, ...status, is_complete: true, reliable: true });
       }
       return agent ? "closed" : "closed without its agent span";
     },
