@@ -36,6 +36,7 @@ const EXACT = new Map([
   ["axis.turn_lease_kept", "authority"],
   ["axis.taint", "authority"],
   ["axis.catalog.admit", "authority"],
+  ["axis.ceiling.outside", "authority"],
   ["axis.model_auth_denied", "authority"],
   ["axis.session_door", "authority"],
   ["axis.publish_grant", "authority"],

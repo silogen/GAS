@@ -619,6 +619,31 @@ test("a start takes new_work or resume, not both, and nothing else", async () =>
   });
 });
 
+test("a start may name the rows its work asks for: a list of row labels, sorted; anything else is refused", async () => {
+  await withDoor(async ({ door, kernel, asks }) => {
+    kernel.set({ uid: 1001, pid: 7 });
+    const post = (body) =>
+      new Promise((resolve, reject) => {
+        const req = request({ socketPath: door.path, method: "POST", path: "/session/start" }, (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
+        });
+        req.on("error", reject);
+        req.end(body);
+      });
+    for (const ceiling of ['"Testing"', "null", "[5]", '["Re search"]', '["none"]', '[""]', JSON.stringify(Array.from({ length: 65 }, (_, i) => `R${i}`))]) {
+      assert.deepEqual(await post(`{"ceiling":${ceiling}}`), { status: 400, body: { error: "bad_body" } }, ceiling);
+    }
+    assert.equal(door.isBound(), false);
+    assert.equal((await post('{"new_work":true,"ceiling":["Testing","Investigation","Testing"]}')).status, 200);
+    assert.deepEqual(asks, [{ newWork: true, resume: null, ceiling: ["Investigation", "Testing"], first: true }]);
+    assert.deepEqual(door.firstAsk(), { newWork: true, resume: null, ceiling: ["Investigation", "Testing"] });
+    assert.equal((await post('{"ceiling":[]}')).status, 200);
+    assert.deepEqual(asks.at(-1).ceiling, [], "an empty list asks for no row");
+  });
+});
+
 test("resume is the start's own ask too: it names a lease of the caller's work; a session that has other work refuses it", async () => {
   const theirs = { ok: false, code: "principal_mismatch", candidates: null };
   const onStart = ({ resume }, identity) => {

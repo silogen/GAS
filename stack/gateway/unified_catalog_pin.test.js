@@ -29,6 +29,7 @@ const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
 async function dropInvestigation(path) {
   const raw = JSON.parse(await readFile(path, "utf8"));
   raw.rows = raw.rows.filter((r) => r.label !== "Investigation").map((r, i) => ({ ...r, role_id: i }));
+  for (const k of ["ceiling", "default"]) raw.session[k] = raw.session[k].filter((l) => l !== "Investigation");
   await writeFile(path, JSON.stringify(raw, null, 2));
   assert.equal(loadCatalogFile(path).rows[0].label, "Testing");
 }

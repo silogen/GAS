@@ -634,7 +634,13 @@ test("a confirmed mail outlives a turn that is simply over, and nothing else tha
   const now = catalog.current();
   b.sink.authorityCatalog = { current: () => ({ ...now, digest: "changed", catalog: { ...now.catalog, rows: now.catalog.rows.filter((r) => r.label !== "ShipMail") } }) };
   assert.equal((await ask(g)).error, "lease_not_active", "the row was withdrawn since");
+  const labels = now.catalog.rows.map((r) => r.label);
+  const reach = labels.filter((l) => l !== "ShipMail");
+  const session = { ceiling: reach, default: reach, developer: "none", approval_carry_s: 900 };
+  b.sink.authorityCatalog = { current: () => ({ ...now, digest: "narrowed", catalog: { ...now.catalog, session } }) };
+  assert.equal((await ask(g)).error, "lease_not_active", "the work may not reach the row any more");
   b.sink.authorityCatalog = catalog;
+  assert.equal((await ask(g)).ok, true);
 });
 
 test("a confirmed mail whose lease received work stopped since is canceled, and no one is mailed", async (t) => {

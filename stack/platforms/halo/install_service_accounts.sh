@@ -667,11 +667,23 @@ legacy_catalog_advice(){ # CATALOG CRED
     printf '%s' ". Or replace it with a shipped one: --catalog interactive|production"
   fi
 }
+# A catalog from before the session block: a production broker or gateway does
+# not start on it. The block it gets here is what such a catalog did, every row.
+session_block_advice(){ # CATALOG
+  printf '%s' "$1 has no \"session\" block, which says the rows a work may reach, and production does not start without one. Copy it, add to the copy \"session\": {\"ceiling\": [<row labels>], \"default\": [<row labels>], \"developer\": \"narrow\", \"approval_carry_s\": 900} (every row's label in both lists keeps what the catalog allows today; fewer narrows it), sign over the copy: $(sign_cmd "<copy>"), and re-run with --catalog <copy> and that --authority-manifest/--authority-anchors pair"
+}
 # The upgrade keeps the installed catalog unless --catalog names another: this
 # GAS must load it, before --publish-* pins it.
 if [ -z "$CATALOG" ] && [ -s "$ETC/catalog.json" ]; then
   "$NODE" --input-type=module -e "import { loadCatalogFile } from '$STACK/shared/catalog.js'; loadCatalogFile(process.argv[1]);" "$ETC/catalog.json" \
     || die "$(legacy_catalog_advice "$ETC/catalog.json" "$CRED")"
+fi
+# The catalog this install runs, kept or given, for the broker as well, which is
+# production on every install.
+session_catalog="${CATALOG:-$ETC/catalog.json}"
+if [ -s "$session_catalog" ]; then
+  "$NODE" --input-type=module -e "import { loadCatalogFile } from '$STACK/shared/catalog.js'; process.exit(loadCatalogFile(process.argv[1]).session ? 0 : 1);" "$session_catalog" \
+    || die "$(session_block_advice "$session_catalog")"
 fi
 if [ -n "$PUBLISH_REPO$PUBLISH_ID$PUBLISH_REF" ]; then
   [ -n "$PUBLISH_REPO" ] && [ -n "$PUBLISH_ID" ] && [ -n "$PUBLISH_REF" ] \

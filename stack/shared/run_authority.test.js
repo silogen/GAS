@@ -142,8 +142,9 @@ async function numericLabels() {
   const f = await fixtures();
   const last = f.catalog.rows.length - 1;
   const relabel = (r) => (r.label === "Investigation" ? { ...r, label: "1" } : r.role_id === last ? { ...r, label: "7" } : r);
+  const { session: _session, ...unsessioned } = f.catalog;
   return {
-    catalog: { ...f.catalog, rows: f.catalog.rows.map(relabel) },
+    catalog: { ...unsessioned, rows: f.catalog.rows.map(relabel) },
     catalogAdmit: { ...f.catalogAdmit, authorities: f.catalogAdmit.authorities.map(relabel) },
   };
 }
@@ -218,8 +219,9 @@ test("omitted claim with fallbackLease binds the turn envelope, not Investigatio
 test("an ordinal from the catalog the model was shown binds by label, not by a renumbered role_id", async () => {
   const shown = loadCatalogFile(CATALOG_PATH);
   const raw = JSON.parse(await readFile(CATALOG_PATH, "utf8"));
+  const { session: _session, ...unsessioned } = raw;
   const renumbered = assertCatalog({
-    ...raw,
+    ...unsessioned,
     rows: raw.rows.filter((r) => r.label !== "Investigation").map((r, i) => ({ ...r, role_id: i })),
   });
   const jev = JSON.parse(await readFile(JEV_PATH, "utf8"));

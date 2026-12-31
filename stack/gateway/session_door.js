@@ -27,7 +27,11 @@
 //                         and `unbound` { code, candidates } while it has no
 //                         work-root: beside live work of the user's, a start binds
 //                         none (resume_unresolved) and names that work. The body
-//                         is empty, {"new_work": true} or {"resume": "<lease>"}.
+//                         is empty, {"new_work": true} or {"resume": "<lease>"},
+//                         either with "ceiling": ["<row>", ...], the rows the
+//                         work may reach, as the catalog's session block lets its
+//                         starter choose (shared/session_ceiling.js); a resume
+//                         must name what the work started with.
 //                         new_work is AXIS_NEW_WORK for this start, which the
 //                         gateway's configuration cannot carry: a new work-root
 //                         beside the live ones. resume presents that lease for
@@ -35,7 +39,9 @@
 //                         the work is the caller's (principal_mismatch otherwise,
 //                         recorded). A start that bound none may be asked again
 //                         with either; a session that has its work answers 409
-//                         session_has_work, unless resume names that work. Once
+//                         session_has_work, unless resume names that work, and
+//                         session_has_rows (with the work's `ceiling`) when
+//                         `ceiling` names other rows than it started with. Once
 //                         that work is no longer active (an approver's stop, a
 //                         revoke, its expiry or its completion), the answer has
 //                         `work_ended` { lease_id, state, stopped? }: the
@@ -168,6 +174,7 @@ import { join } from "node:path";
 import { LAYOUT, layoutMode } from "../shared/gas_layout.js";
 import { accountForUid } from "../shared/identity_utils.js";
 import { peercredHelper, readPeerCred } from "../shared/peercred.js";
+import { parseCeiling } from "../shared/session_ceiling.js";
 import { safeLeaseId } from "../shared/state_namespace.js";
 import { readFrames, writeFrames } from "../shared/project_tree.js";
 import { safeTarget } from "../shared/turn_staging.js";
@@ -306,8 +313,8 @@ export function keptLine(conflicts, log) {
  * not answer within timeoutMs (a start waits for the session to start, the
  * session microVM's boot included).
  */
-export function askSessionDoor(path, { start = false, checkStart = false, work = false, newWork = false, resume = null, timeoutMs = 120_000 } = {}) {
-  const fields = { ...(newWork ? { new_work: true } : {}), ...(resume ? { resume } : {}) };
+export function askSessionDoor(path, { start = false, checkStart = false, work = false, newWork = false, resume = null, ceiling = null, timeoutMs = 120_000 } = {}) {
+  const fields = { ...(newWork ? { new_work: true } : {}), ...(resume ? { resume } : {}), ...(Array.isArray(ceiling) ? { ceiling } : {}) };
   const ask = start && Object.keys(fields).length ? JSON.stringify(fields) : "";
   return new Promise((resolve, reject) => {
     const req = request(
@@ -570,7 +577,18 @@ export function writeBackup(into, files) {
   return written;
 }
 
-/** A start's body: empty, {}, { new_work: boolean } or { resume: lease id }, not both. */
+function rowLabel(l) {
+  try {
+    const parsed = typeof l === "string" ? parseCeiling(l) : null;
+    return parsed?.length === 1 && parsed[0] === l;
+  } catch {
+    return false;
+  }
+}
+
+/** A start's body: empty, {}, { new_work: boolean } or { resume: lease id }, not
+ *  both, and optionally { ceiling: [row labels] }, the rows the person asks
+ *  the work to have (shared/session_ceiling.js). */
 function startAsk(body) {
   if (body === "") return { newWork: false, resume: null };
   let ask;
@@ -580,12 +598,17 @@ function startAsk(body) {
     return { error: "bad_body" };
   }
   if (!ask || typeof ask !== "object" || Array.isArray(ask)) return { error: "bad_body" };
-  if (Object.keys(ask).some((k) => k !== "new_work" && k !== "resume")) return { error: "unknown_field" };
+  if (Object.keys(ask).some((k) => !["new_work", "resume", "ceiling"].includes(k))) return { error: "unknown_field" };
   if (ask.new_work !== undefined && typeof ask.new_work !== "boolean") return { error: "bad_body" };
   const resume = ask.resume === undefined ? null : safeLeaseId(typeof ask.resume === "string" ? ask.resume : "");
   if (ask.resume !== undefined && !resume) return { error: "bad_body" };
   if (ask.new_work === true && resume) return { error: "conflicting_intent" };
-  return { newWork: ask.new_work === true, resume };
+  let ceiling = null;
+  if (ask.ceiling !== undefined) {
+    if (!Array.isArray(ask.ceiling) || ask.ceiling.length > 64 || !ask.ceiling.every(rowLabel)) return { error: "bad_body" };
+    ceiling = [...new Set(ask.ceiling)].sort();
+  }
+  return { newWork: ask.new_work === true, resume, ...(ceiling ? { ceiling } : {}) };
 }
 
 /** Whether `path` is still the file `st` was taken of (its device and inode). */
@@ -658,7 +681,7 @@ export function sessionDoorFromEnv(env = process.env) {
  *   identity: import("./tool_plane/identity.js").SessionIdentity,
  *   // The session's start (ensureSession), asked again on a later start; resolves
  *   // with its work-root's answer (commitLineageStart), or null without a ledger.
- *   start: (ask: { newWork: boolean, resume: string|null, first: boolean }) => Promise<{ ok: boolean, code?: string, candidates?: { lease_id: string }[] }|null|void>,
+ *   start: (ask: { newWork: boolean, resume: string|null, ceiling?: string[], first: boolean }) => Promise<{ ok: boolean, code?: string, candidates?: { lease_id: string }[] }|null|void>,
  *   isEnding?: () => boolean, // shutdown has begun; the caller can retry on a new gateway
  *   onBound?: (who: { uid: number, user: string, pid: number|null }) => void,
  *   // The session's terminal (gateway/door_terminal.js), or null without one:
@@ -680,6 +703,8 @@ export function sessionDoorFromEnv(env = process.env) {
  *   sessionToken?: () => string|null,
  *   // The work `who` could resume (tool_plane/broker.js listResumableWork), or null without a ledger.
  *   listWork?: (who: { uid: number, user: string }) => { lease_id: string, started_at?: number|null, last_active?: number|null, expires_at?: number|null }[]|null,
+ *   // The rows the session's work started with (its root's `ceiling`), or null.
+ *   workCeiling?: () => string[]|null,
  *   // The bound work-root's lease, once it is no longer active; null while it is.
  *   workEnded?: () => { lease_id: string, state: string, stopped?: object }|null,
  *   log?: (...args: unknown[]) => void,
@@ -708,6 +733,7 @@ export function createSessionDoor({
   sessionToken = () => null,
   listWork = () => null,
   workEnded = () => null,
+  workCeiling = () => null,
   endsWithHarness = false,
   log = () => {},
   readPeer = null,
@@ -1014,12 +1040,20 @@ export function createSessionDoor({
     if ((ask.newWork || ask.resume) && identity.lineageBound && !sameWork) {
       return reply(409, { error: "session_has_work", lease_id: identity.lineage.lease_id });
     }
+    // A work keeps the rows it started with: other rows are refused, not ignored.
+    const otherRows = () => {
+      if (!ask.ceiling || !identity.lineageBound) return null;
+      const ceiling = workCeiling();
+      return JSON.stringify(ceiling) === JSON.stringify(ask.ceiling) ? null : { error: "session_has_rows", lease_id: identity.lineage.lease_id, ceiling };
+    };
+    const has = otherRows();
+    if (has) return reply(409, has);
     const asking = ask.newWork ? ", for new work" : ask.resume ? `, to resume ${ask.resume}` : "";
     const first = !startedBy;
     if (first) {
       identity.bindKernelUser({ uid: peer.uid, user: account.name });
       startedBy = { uid: peer.uid, user: account.name, pid: Number.isInteger(peer.pid) ? peer.pid : null };
-      firstAsk = { newWork: ask.newWork, resume: ask.resume };
+      firstAsk = { newWork: ask.newWork, resume: ask.resume, ...(ask.ceiling ? { ceiling: ask.ceiling } : {}) };
       log(`session ${identity.session} started by ${account.name} (uid ${peer.uid}, pid ${startedBy.pid ?? "?"})${asking}`);
       onBound(startedBy);
       release(startedBy);
@@ -1028,10 +1062,13 @@ export function createSessionDoor({
     }
     let started;
     try {
-      started = await start({ newWork: ask.newWork, resume: ask.resume, first });
+      started = await start({ newWork: ask.newWork, resume: ask.resume, ...(ask.ceiling ? { ceiling: ask.ceiling } : {}), first });
     } catch (e) {
       return reply(500, { error: "session_start_failed", detail: String(e?.message || e) });
     }
+    // A call may have started the work while this start waited.
+    const got = otherRows();
+    if (got) return reply(409, got);
     unbound =
       started && started.ok === false && !identity.lineageBound
         ? { code: started.code ?? null, candidates: (started.candidates || []).map((c) => c?.lease_id).filter(Boolean) }

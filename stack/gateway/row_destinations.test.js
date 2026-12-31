@@ -282,6 +282,43 @@ test("on: the approver adds the narrowest row for the rest of the turn, and allo
   );
 });
 
+test("on: the approver is not asked to add a row the work may not reach", async () => {
+  const approver = fakeApprover(() => "approved");
+  const session = { ceiling: ["Read", "Pay"], default: ["Read", "Pay"], developer: "narrow", approval_carry_s: 900 };
+  await world(
+    async ({ gw, call, calls, bank }) => {
+      await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+      assert.equal((await call("bank__update_password", { password: "x" })).error, true);
+      assert.equal(approver.asked.length, 0);
+      assert.deepEqual(bank.sent, []);
+      assert.equal(calls().at(-1).decision, "refused");
+    },
+    { approver, catalog: { ...CATALOG, session } },
+  );
+});
+
+test("on: a tool the approver added for the session is refused once the work may no longer reach its row", async () => {
+  const approver = fakeApprover(() => "approved");
+  const session = (rows) => ({ ceiling: rows, default: rows, developer: "narrow", approval_carry_s: 900 });
+  await world(
+    async ({ gw, call, calls, bank, catalogPath }) => {
+      await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+      assert.equal((await call("bank__update_password", { password: "x" })).error, false);
+      await gw.classifyRequest(newTurn("Pay my rent to DE22RENT again"));
+      assert.equal((await call("bank__update_password", { password: "y" })).error, false);
+      assert.equal(approver.asked.length, 1, "the yes lasts the session");
+      await writeFile(catalogPath, JSON.stringify({ ...CATALOG, session: session(["Read", "Pay"]) }));
+      assert.equal((await call("bank__update_password", { password: "z" })).error, true);
+      await gw.classifyRequest(newTurn("Pay my rent to DE22RENT once more"));
+      assert.equal((await call("bank__update_password", { password: "z" })).error, true);
+      assert.equal(approver.asked.length, 1, "and it is not asked again");
+      assert.equal(bank.sent.length, 2);
+      assert.equal(calls().at(-1).decision, "refused");
+    },
+    { approver, catalog: { ...CATALOG, session: session(["Read", "Pay", "Admin"]) } },
+  );
+});
+
 test("on: a tool the approver added is not asked about again in a later turn of the session; own records start afresh", async () => {
   const approver = fakeApprover(() => "approved");
   await world(

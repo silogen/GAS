@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { normalizeDestinations } from "./destinations.js";
 import { isNamedHuman } from "./effect_grant.js";
 import { parseSpecifiers, parseVersion } from "./registry/pep440.js";
+import { normalizeSession } from "./session_ceiling.js";
 import { isValidName, normalizeName } from "./registry/requirements.js";
 import { WEB_AUDIENCE, normalizeWebEgress } from "./web_fetch.js";
 import { SEARCH_AUDIENCE, normalizeSearchEgress } from "./web_search.js";
@@ -1127,6 +1128,14 @@ export function assertCatalog(catalog) {
       if (destRootsOverlap(fileRoot, sqlRoot)) {
         throw new Error("catalog dest_root nested");
       }
+    }
+  }
+  if (Object.hasOwn(catalog, "session")) {
+    if (version === 1) throw new Error("catalog session needs schema_version 2");
+    try {
+      catalog.session = normalizeSession(catalog.session, [...seen]);
+    } catch (e) {
+      throw new Error(`catalog ${e.message}`);
     }
   }
   return catalog;

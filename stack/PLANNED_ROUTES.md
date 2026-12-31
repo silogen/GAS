@@ -124,7 +124,8 @@ before, until it is cleared itself.
 
 - A session that starts on a tainted work starts tainted, and is capped like
   any tainted session: ExecuteLocal or narrower, no egress, and a turn that
-  needs more is held for the approver.
+  needs more is held for the approver. Having held nothing before the taint,
+  it does not widen on its own either: any turn wider than ReadOnly is held.
 - A sub-agent starts tainted if its parent is tainted or the work is. A
   sub-agent's own taint that isn't cleared when it ends taints its parent.
   The `delegate` tool (#69) already does both, and reuses the

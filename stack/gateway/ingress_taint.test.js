@@ -182,6 +182,23 @@ test("an outside result taints the session even when clean: the write turn it ar
   );
 });
 
+test("a tainted session never widens on its own: a ReadOnly session that read outside content has its next exec turn held", async () => {
+  await withGateway(async ({ gw, post, rows }) => {
+    const ask = "investigate why the parser fails";
+    assert.equal(await post(conversation(ask)), 200);
+    assert.equal((await gw.runTool("echo before")).event.envelope, "ReadOnly");
+    const calls = [{ id: "toolu_q", tool: "mcp__qa__ask", text: POISON }];
+    assert.equal(await post(conversation(ask, calls)), 200);
+    assert.equal(rows("axis.taint").length, 1);
+    assert.equal(gw.identity.taint.held.envelope, "ReadOnly", "what the session held as the taint began");
+
+    await post(withNewTurn(conversation(ask, calls), "run the tests"));
+    assert.equal((await gw.runTool("pytest -q")).event.envelope, "ReadOnly", "ExecuteLocal is within the taint cap, but wider than the session held");
+    await post(withNewTurn(conversation(ask, calls), "investigate the next failure"));
+    assert.equal((await gw.runTool("echo still")).event.envelope, "ReadOnly");
+  });
+});
+
 test("a taint with only a sibling over the cap: the turn's lease stays, the sibling ends, and its row comes back under the cap", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ingress-rows-"));
   const replay = join(dir, "turn.jev.json");

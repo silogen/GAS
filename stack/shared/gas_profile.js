@@ -117,6 +117,10 @@ export function loadPinnedCatalog(env = process.env, { log = () => {}, path = nu
     if (pairs.length) {
       log(`catalog rows the routing order cannot compare (a call with no row named between two of them, in one turn, must name one): ${pairs.map(([a, b]) => `${a} and ${b}`).join("; ")}`);
     }
+    // Production states the rows a work may reach; dev without a block has every row.
+    if (isProduction(env) && !catalog.session) {
+      throw new Error("catalog has no session block: production needs its ceiling, default, developer and approval_carry_s");
+    }
     return catalog;
   } catch (e) {
     if (isProduction(env)) throw e;

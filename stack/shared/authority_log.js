@@ -69,6 +69,7 @@ export const LEASE_FIELDS = [
   "subagent_depth",
   "authority_epoch",
   "succeeds",
+  "ceiling",
   ...PRINCIPAL_FIELDS,
 ];
 
@@ -455,6 +456,7 @@ export class AuthorityFold {
           subagent_depth: p.subagent_depth ?? null,
           authority_epoch: p.authority_epoch ?? null,
           succeeds: p.succeeds ?? null,
+          ceiling: p.ceiling ?? null,
           expiry: p.expiry ?? null,
           expiry_at: [row.seq, 0],
         };
@@ -561,7 +563,7 @@ export function startAuthorityLog(db, log, { ttlSec = null } = {}) {
     ? db
         .prepare(
           `SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, expiry, envelope, policy_digest, egress,
-                  axis, cred_ref, subagent_depth, authority_epoch, succeeds, principal_user, principal_tenant, principal_workspace, principal_uid, principal_source
+                  axis, cred_ref, subagent_depth, authority_epoch, succeeds, ceiling, principal_user, principal_tenant, principal_workspace, principal_uid, principal_source
              FROM leases ORDER BY created_at, rowid`,
         )
         .all()
@@ -589,6 +591,7 @@ export function startAuthorityLog(db, log, { ttlSec = null } = {}) {
           ...(raw.subagent_depth != null ? { subagent_depth: raw.subagent_depth } : {}),
           ...(raw.authority_epoch != null ? { authority_epoch: raw.authority_epoch } : {}),
           ...(raw.succeeds != null ? { succeeds: raw.succeeds } : {}),
+          ...(raw.ceiling != null ? { ceiling: raw.ceiling } : {}),
           principal_user: raw.principal_user ?? null,
           principal_tenant: raw.principal_tenant ?? null,
           principal_workspace: raw.principal_workspace ?? null,

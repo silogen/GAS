@@ -7,7 +7,7 @@
 // whoever runs this: the gateway reads this process's uid from the kernel and
 // the session is that account's.
 //
-//   node scripts/session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--token-file PATH] [--door PATH]   start it, or get it again
+//   node scripts/session_door.mjs start [--new-work | --resume LEASE] [--ceiling ROW,...|none] [--project DIR] [--interactive [--quiet]] [--token-file PATH] [--door PATH]   start it, or get it again
 //   node scripts/session_door.mjs show  [--door PATH]                                                  the session, and who the kernel says you are
 //   node scripts/session_door.mjs work  [--top N] [--door PATH]                                        your work you can resume
 //   node scripts/session_door.mjs status [--door PATH]                                                 whether the current turn is held for an approver, in one line
@@ -55,7 +55,10 @@
 // ended (an approver's stop, a revoke, its expiry) says so.
 // --new-work starts new work even beside live work of yours in the ledger
 // (AXIS_NEW_WORK, for this start). --resume resumes that work, if it is yours
-// (AXIS_LEASE_ID, for this start). --interactive then puts this terminal on
+// (AXIS_LEASE_ID, for this start). --ceiling names the catalog rows the work
+// may reach at all, `none` for none (shared/session_ceiling.js): the
+// catalog's session block says whether you may choose, and from which rows;
+// a resume must name the rows the work started with. --interactive then puts this terminal on
 // the harness's own interface, through the door: the broker checks the attach
 // against the work's lease and records it, and Ctrl-Space (or GAS_DETACH_KEY) detaches while the
 // harness goes on (scripts/terminal_client.mjs). While attached, the turn's
@@ -102,6 +105,7 @@ import {
   writeBackup,
 } from "../gateway/session_door.js";
 import { baselinePath, bringIn, pull, review, watch } from "../gateway/project_client.js";
+import { parseCeiling } from "../shared/session_ceiling.js";
 import { readAnswer } from "../isolation_sandbox/client/terminal.js";
 import { detachKeyOrExit, runTerminal, sizeNow } from "./terminal_client.mjs";
 
@@ -113,6 +117,14 @@ const valueOf = (flag) => {
 const door = (valueOf("--door") ?? process.env.GATEWAY_SESSION_DOOR ?? "").trim();
 const newWork = rest.includes("--new-work");
 const resume = valueOf("--resume");
+const ceilingArg = valueOf("--ceiling");
+let ceiling = null;
+try {
+  ceiling = parseCeiling(ceilingArg);
+} catch (e) {
+  console.error(`[session-door] --ceiling ${ceilingArg}: ${e.message}`);
+  process.exit(2);
+}
 const interactive = rest.includes("--interactive");
 const interval = Number(valueOf("--interval") ?? 1);
 const projectArg = valueOf("--project");
@@ -138,7 +150,8 @@ const topN = top === null ? Infinity : Number(top);
 if (
   !["start", "show", "work", "status", "watch", "project"].includes(cmd) ||
   !door ||
-  ((newWork || resume !== null || interactive) && cmd !== "start") ||
+  ((newWork || resume !== null || interactive || ceilingArg !== null) && cmd !== "start") ||
+  ceilingArg === "" ||
   (quiet && !interactive) ||
   (newWork && resume !== null) ||
   resume === "" ||
@@ -159,7 +172,7 @@ if (
   (top !== null && (cmd !== "work" || !Number.isInteger(topN) || topN < 1))
 ) {
   console.error(
-    "usage: node session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--token-file PATH] [--door PATH] | show [--door PATH] | work [--top N] [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]\n" +
+    "usage: node session_door.mjs start [--new-work | --resume LEASE] [--ceiling ROW,...|none] [--project DIR] [--interactive [--quiet]] [--token-file PATH] [--door PATH] | show [--door PATH] | work [--top N] [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]\n" +
       "       node session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH] | project review --into DIR [--door PATH] | project status [--door PATH] | project release|discard ID [--door PATH]\n" +
       "       node session_door.mjs project backup ID --into DIR [--door PATH] | project show ID [--file PATH | --all] [--door PATH] | project approve|deny ID DIGEST [--door PATH]  (or set GATEWAY_SESSION_DOOR)",
   );
@@ -359,6 +372,14 @@ const RESUME_REFUSED = {
   lease_completing: "that work is completing",
   not_found: "this gateway's ledger has no such work",
 };
+// Why a start was refused for the rows it asked for.
+const ROWS_REFUSED = {
+  ceiling_outside: "it asked for rows this desk's catalog does not allow a work",
+  ceiling_not_chosen: "this desk's catalog does not let the person starting a work choose those rows",
+  ceiling_invalid: "the broker's GAS_SESSION_CEILING or the catalog's session block does not read; an operator fixes it",
+  ceiling_no_catalog: "the broker has no catalog to take rows from",
+  ceiling_mismatch: "that work started with other rows, and keeps them: resume it without --ceiling",
+};
 
 const two = (n) => String(n).padStart(2, "0");
 const at = (t) => {
@@ -449,7 +470,7 @@ for (;;) {
     }
     // Older gateways do not have the readiness check.
     if (!starting || answer.status === 200 || answer.status === 405) {
-      answer = await askSessionDoor(door, { start: starting, newWork, resume });
+      answer = await askSessionDoor(door, { start: starting, newWork, resume, ceiling });
     }
     if (!starting || answer.status !== 503 || answer.body?.error !== "session_ending" || Date.now() >= waitUntil) break;
   } catch (e) {
@@ -495,6 +516,7 @@ if (answer.status !== 200) {
   const hint = {
     user_mismatch: "this account is not a desk user of this gateway. An operator adds one with install_service_accounts.sh --add-desk-user, and the account logs in again",
     session_belongs_to_another_user: "this gateway already has a session for another desk user. One gateway is one session",
+    session_has_rows: `this session's work ${answer.body?.lease_id ?? ""} started with ${answer.body?.ceiling?.length ? `the rows ${answer.body.ceiling.join(", ")}` : answer.body?.ceiling ? "no rows" : "no named rows"}, and a work keeps the rows it started with. Leave --ceiling out to carry it on, or end the session and start new work with other rows`,
     desk_users_missing: "the gateway's desk-user list is missing or empty",
     desk_users_unreadable: "the gateway cannot read its desk-user list",
     session_start_failed: /environment variable "[^"]+" is not allowed/.test(String(answer.body?.detail ?? ""))
@@ -515,7 +537,9 @@ if (cmd === "start" && unbound) {
         ? `; ${resume ?? "that lease"} is another account's work`
         : RESUME_REFUSED[unbound.code]
           ? `; ${RESUME_REFUSED[unbound.code]}`
-          : "";
+          : ROWS_REFUSED[unbound.code]
+            ? `; ${ROWS_REFUSED[unbound.code]}. Its calls are blocked until a start with other rows, or with none named`
+            : "";
   console.error(`[session-door] the session started without work: ${unbound.code}${live}${next}`);
   if (work?.length) {
     console.error("[session-door] your work you can resume, the last active first:");

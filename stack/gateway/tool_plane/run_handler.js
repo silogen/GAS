@@ -214,6 +214,17 @@ export function shortOfEnvelope(out) {
   return Boolean(r) && r.code !== 0 && !r.timedOut && DENIED.test(`${r.stderr ?? ""}\n${r.stdout ?? ""}`);
 }
 
+/** Why the turn is ReadOnly when its row is outside the rows its work may
+ *  reach (shared/session_ceiling.js); null when it is not. */
+export function describeOutsideCeiling(outside) {
+  if (!outside) return null;
+  const rows = outside.rows?.length ? outside.rows.join(", ") : "none";
+  return (
+    `turn ${outside.turn} asked for ${outside.label}, which this work may not use (its rows: ${rows}), so the turn is ReadOnly and no approval changes that; ` +
+    `tell the user: they can start new work that includes ${outside.label}, where the catalog lets them`
+  );
+}
+
 // `[blocked] <what> under <envelope>, and <taint>: <why>; <hold>; command was not run`.
 // The prefix up to <what> stays fixed: tests and the model key on it.
 function refusalText(head, { envelope = null, taint = null, held = null, limit = null, why = null, hint = null } = {}) {
@@ -286,6 +297,12 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
       .filter(Boolean);
     const named = ids.length ? ` (${ids.join(", ")})` : "";
     return say(`[blocked] resume unresolved${named}`, { hint: "set AXIS_LEASE_ID or AXIS_NEW_WORK=1" });
+  }
+  if (blockReason === BLOCK_REASON.unknown_lease && extra.startRefused) {
+    return say(`[blocked] this session has no work (${extra.startRefused})`, {
+      why: "its start asked for catalog rows it may not have",
+      hint: "tell the user to start the session again with other rows (gas claude --ceiling, or GAS_WORK_CEILING where a launcher sets it), or with none named; do not retry",
+    });
   }
   if (blockReason === BLOCK_REASON.principal_mismatch) {
     return say("[blocked] this lease is another account's work");
@@ -484,6 +501,8 @@ export async function handleRun({
   guardUnavailable = false,
   workspaceNotSeeded = null,
   dependencyNotActive = null,
+  startRefused = null,
+  workStart = {},
   leaseEnded = false,
   requireApproval = false,
   policyDigest = null,
@@ -534,7 +553,7 @@ export async function handleRun({
   const envelopeAndTaint = (lease = null) => ({
     envelope: identity.lineage?.lease_id ? normalizeEnvelope(lease?.envelope ?? identity.lineage.envelope) : null,
     taint: describeTaint(identity.taint),
-    held: describeHold(identity.held),
+    held: describeHold(identity.held) ?? describeOutsideCeiling(identity.outsideCeiling),
     classification: describeClassification(identity.classification),
   });
   const sinkOk = Boolean(sink?.ok?.());
@@ -553,7 +572,9 @@ export async function handleRun({
   let dependency = null;
   let admission = null;
 
-  const started = sinkOk ? commitLineageStart(sink, { identity, env }) : null;
+  // A start refused for the rows it asked for stays refused: this call does
+  // not start work of its own in its place (unified_server.js startLineage).
+  const started = !sinkOk ? null : (startRefused ?? commitLineageStart(sink, { identity, env, ...workStart }));
   if (started && !started.ok) {
     if (started.code === LEASE_CODE.store_unavailable) {
       authorityStoreOk = false;
@@ -828,7 +849,7 @@ export async function handleRun({
         classified.block_reason,
         admission.policyAdmission.decision,
         admission.policyAdmission.engine,
-        { candidates: started?.candidates, publishScan, egressCause, mismatch, exportPath, unseeded: workspaceNotSeeded, dependency, context: envelopeAndTaint(lease) },
+        { candidates: started?.candidates, startRefused: startRefused?.code ?? null, publishScan, egressCause, mismatch, exportPath, unseeded: workspaceNotSeeded, dependency, context: envelopeAndTaint(lease) },
       ),
     };
   };

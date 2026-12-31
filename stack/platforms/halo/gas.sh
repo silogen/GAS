@@ -7,10 +7,13 @@
 # platforms/windows/gas.cmd is on Windows. install_service_accounts.sh puts it
 # in /opt/gas/bin and links /usr/local/bin/gas to it.
 #
-#   gas claude [--new-work | --resume LEASE] [--project DIR]
+#   gas claude [--new-work | --resume LEASE] [--ceiling ROW,...|none] [--project DIR]
 #                                               start your session at the door, or get it
 #                                               again, and put this terminal on Claude Code
-#                                               in the session microVM; --project brings the
+#                                               in the session microVM; --ceiling names the
+#                                               catalog rows the work may reach, as the
+#                                               catalog's session block lets you choose;
+#                                               --project brings the
 #                                               checkout DIR into new work, and writes the
 #                                               agent's edits into it while you are attached
 #   gas status                                  the services, your session as the door shows it,
@@ -51,7 +54,7 @@ DOOR="${GATEWAY_SESSION_DOOR:-/run/gas-session/door.sock}"
 die(){ echo "[gas] $*" >&2; exit 2; }
 
 usage(){
-  echo "usage: gas claude [--new-work | --resume LEASE] [--project DIR] | gas status | gas work | gas approve [list | approve ID | deny ID | stop SESSION] | gas ask [list | show ID | answer ID TEXT | approve ID [DIGEST] | deny ID | watch] | gas log [SESSION | --last] [--all] [--json] | gas help" >&2
+  echo "usage: gas claude [--new-work | --resume LEASE] [--ceiling ROW,...|none] [--project DIR] | gas status | gas work | gas approve [list | approve ID | deny ID | stop SESSION] | gas ask [list | show ID | answer ID TEXT | approve ID [DIGEST] | deny ID | watch] | gas log [SESSION | --last] [--all] [--json] | gas help" >&2
   exit 2
 }
 
@@ -119,10 +122,10 @@ cmd="${1:-}"
 [ $# -eq 0 ] || shift
 case "$cmd" in
   claude)
-    # --new-work or --resume LEASE, and --project DIR, each at most once:
-    # anything else is refused, not passed on.
-    opts="(--new-work or --resume LEASE, and --project DIR)"
-    args=(start --interactive --quiet --door "$DOOR") work="" project="" after=""
+    # --new-work or --resume LEASE, --ceiling ROWS and --project DIR, each at
+    # most once: anything else is refused, not passed on.
+    opts="(--new-work or --resume LEASE, --ceiling ROWS, and --project DIR)"
+    args=(start --interactive --quiet --door "$DOOR") work="" ceiling="" project="" after=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --new-work|--resume)
@@ -136,6 +139,13 @@ case "$cmd" in
             args+=(--resume "$2") after="--resume takes one LEASE"
             shift 2
           fi
+          ;;
+        --ceiling)
+          [ -z "$ceiling" ] || die "gas claude: one --ceiling ROWS (--ceiling is extra)"
+          if [ $# -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then die "gas claude: --ceiling needs ROW,ROW,... or none"; fi
+          ceiling="$2"
+          args+=(--ceiling "$2") after="--ceiling takes one list of ROWS"
+          shift 2
           ;;
         --project)
           [ -z "$project" ] || die "gas claude: one --project DIR (--project is extra)"

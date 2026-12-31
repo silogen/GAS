@@ -140,6 +140,42 @@ function turnOn(sink, session, category, tools = []) {
   return { identity, minted, run };
 }
 
+test("the rows a work may reach, over the wire: a new work takes the gateway's, a resume keeps its own, and an edit of the session block ends the lease it leaves outside", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "broker-ceiling-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const catalog = join(dir, "catalog.json");
+  const rows = [role(0, "Build", ENVELOPE.ExecuteLocal, "allow", []), role(1, "Check", ENVELOPE.ExecuteLocal, "allow", [])];
+  const write = (ceiling) => writeFileSync(catalog, JSON.stringify({ schema_version: 2, session: { ceiling, default: ceiling, developer: "narrow", approval_carry_s: 900 }, rows }));
+  write(["Build", "Check"]);
+  const b = await startBrokerProcess(t, { AXIS_CATALOG: catalog });
+  const sink = b.ledger();
+  const begin = (session, user, args, lease = null) => {
+    const identity = identityFor(session, user);
+    if (lease) identity.lineage.lease_id = lease;
+    return { identity, started: commitLineageStart(sink, { identity, env: {}, ...args }) };
+  };
+  const one = begin("s-one", "dev-one", { work_ceiling: ["Build"] });
+  assert.equal(one.started.ok, true);
+  const root = one.identity.lineage.lease_id;
+  assert.deepEqual(sink.leases().get(root).ceiling, ["Build"]);
+  assert.equal(begin("s-one-b", "dev-one", { work_ceiling: ["Check"] }, root).started.ok, true, "a resume does not read it");
+  assert.equal(begin("s-one-c", "dev-one", { ceiling: ["Check"] }, root).started.code, "ceiling_mismatch");
+  assert.equal(begin("s-typo", "dev-typo", { work_ceiling: ["Biuld"] }).started.code, "ceiling_outside");
+
+  const build = turnOn(sink, "s-build", "Build");
+  const check = turnOn(sink, "s-check", "Check");
+  assert.equal(build.run(0).admission.run, true);
+  write(["Check"]);
+  assert.equal(build.run(1).admission.block_reason, "authority_changed");
+  assert.equal(check.run(0).admission.run, true);
+  const db = b.db();
+  const changed = db.prepare("SELECT data FROM events WHERE event = 'axis.authority.changed'").all().map((r) => JSON.parse(r.data));
+  db.close();
+  assert.deepEqual(changed.map((e) => [e.lease_id, e.reason, e.changed]), [
+    [build.minted.lease.lease_id, "ceiling_outside", { field: "ceiling", granted: "Build", current: ["Check"] }],
+  ]);
+});
+
 test("the broker stamps each lease from its own catalog, and an edit of one row ends only that row's leases", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "broker-authority-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
