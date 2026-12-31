@@ -140,7 +140,7 @@ journey: a failure there is cheaper to read. Each script's header says what it n
 | Per-turn classification and leases | `halo_claude_perturn_e2e.sh`, `halo_claude_unified_e2e.sh` |
 | Session microVM, harness in the VM | `halo_claude_session_microvm_e2e.sh`, `halo_claude_harness_vm_e2e.sh` |
 | Terminal and door (J12) | `halo_claude_terminal_e2e.sh` |
-| Revocation | `halo_claude_revoke_e2e.sh`, `halo_claude_sibling_revoke_e2e.sh`, `halo_claude_sibling_revoke_liveb.sh` |
+| Revocation | `halo_claude_revoke_e2e.sh`, `halo_claude_sibling_revoke_e2e.sh`, `halo_claude_sibling_revoke_liveb.sh`, `halo_claude_dependency_revoke_e2e.sh` |
 | Ingress and taint (J11) | `halo_claude_ingress_e2e.sh` |
 | Model auth | `halo_claude_model_auth_e2e.sh` |
 | What a launch opens: prompt, skills, tools, memory | `halo_claude_harness_adapter_e2e.sh`, `halo_claude_harness_openings_e2e.sh`, `halo_claude_harness_vm_skills_e2e.sh` |

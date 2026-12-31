@@ -107,7 +107,7 @@ test("a subagent's session keeps its own head: it starts from the work's, and th
     assert.equal(t.read("S1", "notes.txt"), "the parent's\n");
     t.write("S1", "notes.txt", "the subagent's\n");
     sub.retired("S1");
-    t.sink.applyLeaseCommand({ command_id: "revoke:S1", op: LEASE_OP.revoke, lease_id: "S1" });
+    t.sink.applyLeaseCommand({ command_id: "turn-end:S1", op: LEASE_OP.revoke, lease_id: "S1" });
     assert.equal((await sub.ensure(t.call("S2"))).source_lease_id, "S1");
     assert.equal(t.read("S2", "notes.txt"), "the subagent's\n");
     assert.equal(readHead(t.stateRoot, "S"), "S2");
@@ -458,7 +458,7 @@ test("a head revoked by someone else seeds nothing; one this session retired at 
     const s = t.seeder();
     await s.ensure(t.call("T1"));
     t.write("T1", "notes.txt", "turn 1\n");
-    t.sink.applyLeaseCommand({ command_id: "retire:T1", op: LEASE_OP.revoke, lease_id: "T1" });
+    t.sink.applyLeaseCommand({ command_id: "turn-end:T1", op: LEASE_OP.revoke, lease_id: "T1" });
     s.retired("T1");
     assert.equal((await s.ensure(t.call("T2"))).source_lease_id, "T1");
     assert.equal(t.read("T2", "notes.txt"), "turn 1\n");
@@ -491,6 +491,64 @@ test("the work-root's own directory seeds the first turn lease; a root or a leas
     assert.equal(t.read("T2", "from-root.txt"), null);
   } finally {
     await t.cleanup();
+  }
+});
+
+test("a lease copies another lease's files only once it depends on that lease; a head built on a stopped lease copies nothing", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    for (const id of ["T1", "T2", "T3"]) t.mint(id, root);
+    t.write("R", "from-root.txt", "root\n");
+    const s = t.seeder();
+    assert.equal((await s.ensure(t.call("T1"))).source_lease_id, "R");
+    assert.deepEqual(t.sink.leases().dependenciesOf("T1"), [], "the work-root's own files make no dependency");
+    t.write("T1", "notes.txt", "turn 1\n");
+    assert.equal((await s.ensure(t.call("T2"))).source_lease_id, "T1");
+    assert.deepEqual(t.sink.leases().dependenciesOf("T2"), ["T1"]);
+    t.write("T2", "notes.txt", "turn 2\n");
+
+    t.sink.applyLeaseCommand({ command_id: "retire:T1", op: LEASE_OP.revoke, lease_id: "T1" });
+    const refused = await s.ensure(t.call("T3"));
+    assert.deepEqual([refused.refused, refused.source_lease_id, refused.sync_error], ["dependency_not_recorded", "T2", "dependency_not_active (T1)"]);
+    assert.equal(holdsNoWork(join(t.stateRoot, "T3")), true, "nothing of T2's reached T3");
+    assert.deepEqual(t.sink.leases().dependenciesOf("T3"), []);
+    assert.equal(readHead(t.stateRoot, root), "T2", "the head stays where it was");
+    assert.match(unseededReason(refused), /^dependency_not_recorded: .*could not be recorded \(dependency_not_active \(T1\)\)/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("after a stop, a lease starts over from the work-root's files only when the work has a released head whose first files still stand", async () => {
+  for (const [over, starts] of [[null, false], [{ from: "T1" }, false], [{ from: "T0" }, true], [{ from: null }, true]]) {
+    const t = await setup();
+    try {
+      const root = t.mint("R");
+      for (const id of ["T0", "T1", "T2", "T3"]) t.mint(id, root);
+      t.write("R", "from-root.txt", "root\n");
+      const s = createWorkspaceSeeder({ sink: t.sink, stateRoot: t.stateRoot, startOver: () => over });
+      await s.ensure(t.call("T1"));
+      assert.equal(s.startedFrom("T1"), null);
+      t.write("T1", "notes.txt", "stopped work\n");
+      await s.ensure(t.call("T2"));
+      assert.equal(s.startedFrom("T2"), "T1");
+      t.sink.applyLeaseCommand({ command_id: "retire:T1", op: LEASE_OP.revoke, lease_id: "T1" });
+      const seed = await s.ensure(t.call("T3"));
+      const why = JSON.stringify(over);
+      assert.equal(t.read("T3", "notes.txt"), null, `${why}: nothing of the stopped work`);
+      assert.equal(readHead(t.stateRoot, root), starts ? "T3" : "T2", why);
+      if (!starts) {
+        assert.equal(seed.refused, "dependency_not_recorded", why);
+        continue;
+      }
+      assert.deepEqual([seed.refused, seed.source_lease_id, seed.stopped_source], [null, "R", "T2"], why);
+      assert.equal(t.read("T3", "from-root.txt"), "root\n");
+      assert.equal(s.startedFrom("T3"), over.from);
+      assert.deepEqual(t.sink.leases().dependenciesOf("T3"), over.from ? [over.from] : [], why);
+    } finally {
+      await t.cleanup();
+    }
   }
 });
 

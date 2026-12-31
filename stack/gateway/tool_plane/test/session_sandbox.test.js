@@ -746,7 +746,7 @@ test("syncLease fails closed when the lease was never imported", async () => {
 test("a stale epoch releases the lease's sandbox but does not end the lease, which runs again once granted anew", () => {
   assert.ok(RELEASE_ON.has("stale_epoch"));
   assert.equal(LEASE_ENDED_ON.has("stale_epoch"), false);
-  assert.deepEqual([...LEASE_ENDED_ON].sort(), ["authority_changed", "lease_completed", "lease_expired", "lease_revoked", "unknown_lease"]);
+  assert.deepEqual([...LEASE_ENDED_ON].sort(), ["authority_changed", "dependency_limit", "dependency_not_active", "lease_completed", "lease_expired", "lease_revoked", "unknown_lease"]);
 });
 
 test("syncLease surfaces pack-walk export_escape, not a generic tar error", async () => {

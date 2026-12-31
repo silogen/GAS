@@ -16,7 +16,8 @@
 // Only transitions are recorded: mint (root), hop (child mint), renew (epoch
 // bump, a legacy root's first expiry, an identity stamp), revoke (to DRAINING,
 // then to REVOKED), end (to COMPLETING, COMPLETED or EXPIRED), and admission
-// for key gates (publish grant mint and apply). The per-call renew that fences
+// for key gates (publish grant mint and apply) and for a lease's dependency
+// on another's work (`lease.depends`, never removed). The per-call renew that fences
 // an admit changes nothing and writes nothing here: toolcalls never enter this
 // log. The sliding expiry an admitted call moves is carried by that call's
 // axis.toolcall.intent event instead (`expiry`); a mint record notes the TTL
@@ -102,6 +103,9 @@ const GRANT_FIXED = [
   "precondition_source",
   "created_at",
 ];
+
+/** The admission kind that records a lease's dependency on another lease's work. */
+export const DEPENDS_KIND = "lease.depends";
 
 const MAGIC = Buffer.from("GASL4v1\n", "ascii");
 
@@ -332,6 +336,7 @@ export class AuthorityFold {
   #intent = { id: 0, data: null };
   #leases = new Map();
   #grants = new Map();
+  #depends = new Map();
   #broken = null;
   #stmts = null;
   #intentStmts = null;
@@ -352,12 +357,18 @@ export class AuthorityFold {
     return [...this.#leases.keys()];
   }
 
+  /** The leases whose work `lease_id` was recorded as depending on, in the order recorded. */
+  dependencies(lease_id) {
+    return [...(this.#depends.get(lease_id) ?? [])];
+  }
+
   reset() {
     this.#seq = 0;
     this.#head = GENESIS_PREV;
     this.#intent = { id: 0, data: null };
     this.#leases = new Map();
     this.#grants = new Map();
+    this.#depends = new Map();
     this.#broken = null;
   }
 
@@ -475,6 +486,19 @@ export class AuthorityFold {
             return;
           }
           g.apply = p.apply_digest;
+        } else if (p.kind === DEPENDS_KIND) {
+          const source = typeof p.source_lease_id === "string" ? p.source_lease_id : "";
+          if (source === row.lease_id) {
+            this.#broken = `authority_log dependency of ${row.lease_id} on itself at seq ${row.seq}`;
+            return;
+          }
+          if (!this.#leases.has(row.lease_id) || !this.#leases.has(source)) {
+            this.#broken = `authority_log dependency of ${row.lease_id} on unknown lease ${source || "(none)"} at seq ${row.seq}`;
+            return;
+          }
+          const deps = this.#depends.get(row.lease_id) ?? new Set();
+          deps.add(source);
+          this.#depends.set(row.lease_id, deps);
         }
         break;
       default:

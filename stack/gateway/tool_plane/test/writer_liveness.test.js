@@ -422,6 +422,20 @@ test("retireTurnCone: an exporting turn keeps only its own lease; its children a
   });
 });
 
+test("retireTurnCone aside: the turn's lease waits, and all under it ends as work that is over", async () => {
+  await withSink((sink) => {
+    turnTree(sink);
+    const { revoked, kept } = retireTurnCone(sink, "T1", [], { aside: true });
+    assert.deepEqual([[...revoked].sort(), kept, state(sink, "T1")], [["C1", "C2", "G", "S"], [], LEASE_STATE.ACTIVE]);
+    for (const id of revoked) {
+      assert.equal(sink.leases().endedNormally(id), true, `${id}: work received from it still stands`);
+      assert.equal(sink.leases().endedWithTurn(id, { over: true }), false, `${id}: not a turn's own end, so no confirmed mail of its own goes out`);
+    }
+    assert.deepEqual(retireTurnCone(sink, "T1").revoked.includes("T1"), true, "its own end comes later");
+    assert.equal(sink.leases().endedNormally("T1"), true);
+  });
+});
+
 test("retireTurnCone: an export on a catalog child keeps it and the turn's lease, nothing else", async () => {
   await withSink((sink, dbPath) => {
     turnTree(sink);

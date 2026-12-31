@@ -425,7 +425,7 @@ test("the session's token never reaches the upstream", async () => {
   });
 });
 
-test("the next turn ends the previous one: axis.turn_end, on its trace, names its lease and every lease the revoke reached", async () => {
+test("the next turn ends the previous one: axis.turn_end, on its trace, names its lease, waiting for a later turn, and every lease under it, ended", async () => {
   await withSetup(async ({ open, db }) => {
     const gw = await open({ AXIS_SESSION: "turns" });
     assert.equal((await modelCall(gw.port, INVESTIGATE)).status, 200);
@@ -437,15 +437,15 @@ test("the next turn ends the previous one: axis.turn_end, on its trace, names it
     const d = db();
     const ends = rows(d, "axis.turn_end");
     const [classified] = rows(d, "llm.turn_classified");
-    assert.equal(stateOf(d, turn), "DRAINING");
+    assert.equal(stateOf(d, turn), "ACTIVE");
     assert.equal(stateOf(d, subagent), "DRAINING");
     d.close();
     assert.equal(ends.length, 1);
     assert.equal(ends[0].session, "turns");
     assert.equal(ends[0].lease_id, turn);
     const { revoked, ...end } = ends[0].data.turn_end;
-    assert.deepEqual(end, { turn: turnNo, lease_id: turn, reason: "next_turn", next_turn: gw.gw.getTurn() });
-    assert.ok(revoked.includes(turn) && revoked.includes(subagent), JSON.stringify(revoked));
+    assert.deepEqual(end, { turn: turnNo, lease_id: turn, reason: "next_turn", next_turn: gw.gw.getTurn(), aside: [turn] });
+    assert.deepEqual(revoked, [subagent]);
     assert.equal(ends[0].data.trace_id, classified.data.trace_id);
     assert.equal(ends[0].data.parent_span_id, classified.data.parent_span_id);
   });

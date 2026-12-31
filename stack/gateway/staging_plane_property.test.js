@@ -5,6 +5,7 @@
 // Invariant I4 of turn staging: erasing every call on a local lease from a
 // trace leaves the head as it was. Random traces over three host leases
 // (ReadOnly local, ExecuteLocal local, ExecuteLocal publish), from fixed seeds.
+// Along each trace, a lease brought up to another lease's work depends on it.
 
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -68,6 +69,7 @@ async function run(t, seed, ops) {
     mkdirSync(dirname(p), { recursive: true });
     writeFileSync(p, text);
   };
+  const depends = new Map();
   const plane = createStagingPlane({
     stateRoot,
     session: "s1",
@@ -77,6 +79,12 @@ async function run(t, seed, ops) {
     publishRows: () => ["Development"],
     runApply: async () => assert.fail("host leases need no apply program"),
     authority: ({ fence }) => ({ ok: true, rule: null, digest: fence?.digest }),
+    depend: ({ lease_id, sources }) => {
+      const held = depends.get(lease_id) ?? new Set();
+      for (const s of sources) held.add(s.lease_id);
+      depends.set(lease_id, held);
+      return { ok: true, recorded: sources.map((s) => s.lease_id) };
+    },
   });
   const store = createStagingStore({ root: `${stateRoot}.staging`, work: "w1" });
   for (const l of Object.keys(LEASES)) for (const rel of FILES) write(l, rel, `${rel}\n`);
@@ -86,6 +94,10 @@ async function run(t, seed, ops) {
       continue;
     }
     assert.equal(await plane.beforeCall(op.lease), null);
+    const open = plane.status().stagings.find((s) => !s.parked);
+    for (const { lease_id } of store.stagedBy(store.get(open.id)).sources) {
+      if (lease_id !== op.lease) assert.ok(depends.get(op.lease)?.has(lease_id), `seed ${seed}: ${op.lease} was brought up to ${lease_id}'s work without depending on it`);
+    }
     for (const e of op.edits) {
       if (e.remove) rmSync(join(stateRoot, op.lease, e.rel), { force: true });
       else write(op.lease, e.rel, e.text);

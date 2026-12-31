@@ -288,6 +288,7 @@ export async function startBroker({
         policyWouldDeny: args.policyWouldDeny === true,
         guardUnavailable: args.guardUnavailable === true,
         workspaceNotSeeded: str(args.workspaceNotSeeded),
+        dependencyNotActive: str(args.dependencyNotActive),
         requireApproval: args.requireApproval === true,
         policyDigest: str(args.policyDigest),
         approver: str(args.approver),
@@ -399,6 +400,13 @@ export async function startBroker({
       }),
     }),
     stagingAuthority: ({ args }) => ({ ok: true, result: writers.stagingAuthority(sink, args) }),
+    recordLeaseDependencies: ({ args = {} }) => ({
+      ok: true,
+      result: writers.recordLeaseDependencies(sink, {
+        lease_id: str(args.lease_id),
+        sources: Array.isArray(args.sources) ? args.sources : [],
+      }),
+    }),
     carryChildren: ({ args = {} }) => ({
       ok: true,
       result: writers.carryChildren(sink, {
@@ -442,10 +450,13 @@ export async function startBroker({
       }
       return { ok: true, result };
     },
-    retireLeaseCone: ({ lease_id }) => ({ ok: true, result: writers.retireLeaseCone(sink, str(lease_id)) }),
-    retireTurnCone: ({ lease_id, keep, over }) => ({
+    retireLeaseCone: ({ lease_id, end }) => ({ ok: true, result: writers.retireLeaseCone(sink, str(lease_id), { end: str(end) }) }),
+    retireTurnCone: ({ lease_id, keep, over, aside }) => ({
       ok: true,
-      result: writers.retireTurnCone(sink, str(lease_id), Array.isArray(keep) ? keep.map(str).filter(Boolean) : [], { over: over === true }),
+      result: writers.retireTurnCone(sink, str(lease_id), Array.isArray(keep) ? keep.map(str).filter(Boolean) : [], {
+        over: over === true,
+        aside: aside === true,
+      }),
     }),
     // The start gate's probe receipts; the policies are this process's own.
     commitPolicyProbe: ({ args = {} }) => ({

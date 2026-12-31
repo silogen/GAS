@@ -49,6 +49,13 @@
 // its first turn starts from the work's head, its later turns from its own,
 // and the work's head stays with the parent, so the parent's next turn never
 // starts from a subagent's retired lease.
+//
+// Before a copy of another lease's files (a head other than the work-root, a
+// carried child's old lease), the writer records that the lease depends on
+// that lease's work (broker.js recordLeaseDependencies), so a stop of it
+// refuses the lease too (dependency_not_active). A dependency that cannot be
+// recorded, or a source whose work no longer stands, copies nothing
+// (dependency_not_recorded).
 
 import { createHash } from "node:crypto";
 import {
@@ -68,8 +75,9 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 
-import { LEASE_STATE } from "../../shared/lease_authority.js";
+import { DEPENDENCY_LIMIT_WHY, LEASE_STATE } from "../../shared/lease_authority.js";
 import { safeLeaseId, workspacePath } from "../../shared/state_namespace.js";
+import { recordLeaseDependencies } from "./broker.js";
 import { inSandboxDir, SANDBOX_LOST } from "./session_sandbox.js";
 
 /** Top-level names of a lease directory that a seed never copies: a call
@@ -78,7 +86,7 @@ import { inSandboxDir, SANDBOX_LOST } from "./session_sandbox.js";
 export const SEED_SKIP = ["inbox", "tmp", ".axis-tmp"];
 
 /** Refusals after which the work's files exist but are not in the lease. */
-const UNSEEDED = new Set(["source_not_synced", "source_lost", "source_not_active", "source_busy", "copy_failed"]);
+const UNSEEDED = new Set(["source_not_synced", "source_lost", "source_not_active", "source_busy", "copy_failed", "dependency_not_recorded"]);
 
 const UNSEEDED_WHY = {
   source_not_synced: (seed) => `the work's files did not come back from the sandbox (${seed.sync_error ?? "no reason given"})`,
@@ -91,6 +99,12 @@ const UNSEEDED_WHY = {
     "an operator can recover its files by hand, or start new work (AXIS_NEW_WORK)",
   source_busy: () => "commands of the work's last turn are still running, so its files may still change",
   copy_failed: () => "the work's files could not be copied",
+  dependency_not_recorded: (seed) =>
+    seed.sync_error === "dependency_limit"
+      ? DEPENDENCY_LIMIT_WHY
+      : `the work's files are another lease's, and this lease's dependency on them could not be recorded (${seed.sync_error ?? "no reason given"}); ` +
+        "after a stop of a lease they hold work from, no later turn starts from them: " +
+        "an operator can recover what is not that lease's by hand, or start new work (AXIS_NEW_WORK)",
 };
 
 /** The refusal for a head the executor's settle found not current. */
@@ -98,6 +112,9 @@ function notCurrent(error) {
   if (error === SANDBOX_LOST) return "source_lost";
   return error === "source_busy" ? "source_busy" : "source_not_synced";
 }
+
+/** How a reason starts when the source's work was stopped. */
+const STOPPED = "dependency_not_active";
 
 /** Why no call runs on a lease `seed` left without the work's files
  *  (workspace_not_seeded, disposition.js), or null when calls may run. */
@@ -237,13 +254,28 @@ export function copyWorkTree(src, dst, { skip = SEED_SKIP } = {}) {
  *   writes axis.workspace_seed.
  *   headKey is the lease the session presented (SessionIdentity
  *   presentedLeaseId): a subagent's lease keeps the head of its own turns.
+ *   startOver says whether the work has a released head a lease can be brought
+ *   up to instead of the head lease's files (staging_plane.js startOver).
  */
-export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record = () => {}, log = () => {}, headKey = null }) {
+export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record = () => {}, log = () => {}, headKey = null, startOver = () => null }) {
+  // Null when `target` may hold `source`'s files, else why not. A source
+  // whose work was stopped starts with STOPPED.
+  const depend = (target, source) => {
+    let d;
+    try {
+      d = recordLeaseDependencies(sink, { lease_id: target, sources: [{ lease_id: source, commits: [] }] });
+    } catch (e) {
+      d = { ok: false, reason: e.message || String(e) };
+    }
+    return d?.ok === true ? null : `${d?.reason || "no answer"}${d?.dependency ? ` (${d.dependency})` : ""}`;
+  };
   const retired = new Set();
   const seeded = new Map();
   // Review bases for leases that advanced the checkout. A private snapshot
   // can copy an active turn; that turn can still change and is not a base.
   const reviewBases = new Map();
+  // The lease whose files each seeded lease started as: null, the work-root's.
+  const starts = new Map();
   // Leases whose seed left them without the work's files.
   const unseeded = new Set();
   const track = (target, seeding, { retryBusy = false } = {}) => {
@@ -315,6 +347,41 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       head_before: pointed ?? null,
       head_advanced: false,
     };
+    await copyFrom(head, root, dst, seedRecord, { pointed, keepSource });
+    let start = head === root ? null : head;
+    // The head's work was stopped, so no lease gets its files again. With a
+    // released head the lease starts from the work-root's own files instead,
+    // and staging brings it up to that head before its first call.
+    const over = seedRecord.refused && head !== root ? startOver(root) : null;
+    if (over && depend(target, head)?.startsWith(STOPPED) && (!over.from || !depend(target, over.from))) {
+      Object.assign(seedRecord, { source_lease_id: root, source_synced: null, stopped_source: head, refused: null, sync_error: null });
+      await copyFrom(root, root, dst, seedRecord, { pointed, keepSource });
+      start = over.from;
+    }
+    if (!seedRecord.refused) starts.set(target, start);
+    const source = seedRecord.stopped_source ? root : head;
+    if (takeHead && !UNSEEDED.has(seedRecord.refused)) {
+      try {
+        seedRecord.head_advanced = writeHead(stateRoot, key, target);
+      } catch (e) {
+        log(`workspace head of ${key}: ${e.message}`);
+      }
+    }
+    if (seedRecord.stopped_source) log(`workspace seed for ${target}: ${head} holds stopped work; started over from the released head`);
+    if (seedRecord.refused) log(`workspace seed for ${target} from ${source} refused: ${seedRecord.refused}`);
+    else if (seedRecord.head_advanced) reviewBases.set(target, source);
+    try {
+      record(identity, seedRecord);
+    } catch (e) {
+      log(`workspace seed record for ${target}: ${e.message}`);
+    }
+    return seedRecord;
+  }
+
+  // Copies `head`'s files into `dst` for the lease `seedRecord` names, and
+  // notes there what came of it.
+  async function copyFrom(head, root, dst, seedRecord, { pointed, keepSource }) {
+    const target = seedRecord.lease_id;
     const refused = refusal(head, root);
     if (refused) {
       seedRecord.refused = refused;
@@ -334,8 +401,12 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
           seedRecord.sync_error = settled.error ?? null;
         } else {
           const src = workspacePath(stateRoot, head);
+          const why = holdsNoWork(src) || head === root ? null : depend(target, head);
           if (holdsNoWork(src)) {
             if (head === root && !pointed) seedRecord.source_lease_id = null;
+          } else if (why) {
+            seedRecord.refused = "dependency_not_recorded";
+            seedRecord.sync_error = why;
           } else {
             try {
               Object.assign(seedRecord, copyWorkTree(src, dst));
@@ -349,21 +420,6 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
         release();
       }
     }
-    if (takeHead && !UNSEEDED.has(seedRecord.refused)) {
-      try {
-        seedRecord.head_advanced = writeHead(stateRoot, key, target);
-      } catch (e) {
-        log(`workspace head of ${key}: ${e.message}`);
-      }
-    }
-    if (seedRecord.refused) log(`workspace seed for ${target} from ${head} refused: ${seedRecord.refused}`);
-    else if (seedRecord.head_advanced) reviewBases.set(target, head);
-    try {
-      record(identity, seedRecord);
-    } catch (e) {
-      log(`workspace seed record for ${target}: ${e.message}`);
-    }
-    return seedRecord;
   }
 
   // A carried child's lease takes over its old lease's files, which no other
@@ -382,7 +438,11 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
         seedRecord.sync_error = settled.error ?? null;
       } else {
         const src = workspacePath(stateRoot, source);
-        if (src && !holdsNoWork(src)) {
+        const why = src && !holdsNoWork(src) ? depend(target, source) : null;
+        if (why) {
+          seedRecord.refused = "dependency_not_recorded";
+          seedRecord.sync_error = why;
+        } else if (src && !holdsNoWork(src)) {
           try {
             Object.assign(seedRecord, copyWorkTree(src, dst));
           } catch (e) {
@@ -394,6 +454,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     } finally {
       release();
     }
+    if (!seedRecord.refused) starts.set(target, source);
     if (seedRecord.refused) log(`workspace carry for ${target} from ${source} refused: ${seedRecord.refused}`);
     try {
       record(identity, seedRecord);
@@ -444,6 +505,11 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     /** The checkout review base, or null for a private copy or unknown base. */
     sourceOf(leaseId) {
       return reviewBases.get(safeLeaseId(leaseId)) ?? null;
+    },
+    /** The lease whose files `leaseId` started as, null for the work-root's
+     *  own, undefined when this gateway did not seed it. */
+    startedFrom(leaseId) {
+      return starts.get(safeLeaseId(leaseId));
     },
     /** True once `leaseId` is seeded or being seeded: its calls wait for it. */
     tracks(leaseId) {

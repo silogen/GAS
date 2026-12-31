@@ -79,6 +79,28 @@ ARTIFACTS=… GW_ENV=<file exporting ANTHROPIC_BASE_URL, ANTHROPIC_CUSTOM_HEADER
   bash scripts/halo_claude_sibling_revoke_e2e.sh
 ```
 
+## Live dependency revoke (`halo_claude_dependency_revoke_e2e.sh`)
+
+One `claude -p` turn, "fix the parsing, run the tests and push", with
+staging on. A copy of the deskside catalog in the scratch directory lets
+Remediation and Publish mint without an approver service, `GATEWAY_APPROVER=ops`
+pre-authorizes the write turn (dev only), and a replay scores Publish highest,
+so the turn's lease is `WriteCapable` and Remediation, Testing and Research are
+its siblings. Remediation commits `parse.py` into the turn's
+staging; Testing is brought up to it, and the authority log records that
+Testing depends on Remediation before Testing's copy changes. Then
+`scripts/dependency_revoke_watch.mjs` stops Remediation as an operator would
+(`revoke_lease.mjs`). Testing's next call and the push are refused with
+`dependency_not_active` naming Remediation. Research received none of its
+work, so its `web_fetch` still passes every check; its run call, which would
+bring it up to the staging that holds Remediation's work, is refused.
+`scripts/verify_claude_dependency_revoke.mjs` checks all of it from the ledger.
+
+```bash
+ARTIFACTS=… GW_ENV=<file exporting ANTHROPIC_BASE_URL, ANTHROPIC_CUSTOM_HEADERS> \
+  [OUT=DIR] bash scripts/halo_claude_dependency_revoke_e2e.sh
+```
+
 ## Live-B sibling revoke (`halo_claude_sibling_revoke_liveb.sh`)
 
 Live-A's turn as `LIVEB_N` trials, each on a gateway of its own, with a

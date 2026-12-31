@@ -7,7 +7,7 @@
 // proxy asks whether a ticket is backed by a live export or grant; the file
 // hop asks the same before it writes. Each answer is read from the ledger at
 // the time of asking, so a lease revoked after admission stops the exec, the
-// push or the write.
+// push or the write, and so does a stop of a lease whose work it received.
 
 import { leaseFits, parseStamp } from "../shared/authority_epoch.js";
 import { destOnLease, egressHasAudience, pushRefsAllow } from "../shared/catalog.js";
@@ -35,13 +35,30 @@ export const SERVICES_AUDIENCE = "services";
 
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 
-function refuse(reason) {
-  return { ok: false, reason };
+/** With `live` (a liveLease refusal), the lease whose stop refused it too. */
+function refuse(reason, live = null) {
+  return live?.dependency ? { ok: false, reason, dependency: live.dependency } : { ok: false, reason };
 }
 
 /**
- * The lease row, refused unless it and every ancestor are ACTIVE. Rows are
- * read checked against the authority log: one that disagrees is not there.
+ * Whether the work `lease_id` received from other leases still stands
+ * (LeaseAuthority.dependencyStanding: the authority log's `lease.depends`,
+ * recorded before a lease receives another's work, walked to every lease it
+ * reaches). A lease that was stopped, not ended as work ends, refuses:
+ * dependency_not_active, naming it in `dependency`. A store that cannot
+ * record dependencies has none.
+ */
+export function dependencyStanding(sink, lease_id, { now = null, sources = [] } = {}) {
+  const store = sink.leases?.();
+  if (!store) return { ok: false, reason: "store_unavailable", dependency: null };
+  if (typeof store.dependencyStanding !== "function") return { ok: true, reason: null, dependency: null };
+  return store.dependencyStanding(lease_id, { now, sources });
+}
+
+/**
+ * The lease row, refused unless it and every ancestor are ACTIVE, and the
+ * work it received from other leases still stands (dependencyStanding). Rows
+ * are read checked against the authority log: one that disagrees is not there.
  * With `now`, each one's deadline is also checked against it, so a lease
  * past its expiry that the sweep has not yet marked EXPIRED is refused too.
  */
@@ -59,7 +76,11 @@ export function liveLease(sink, lease_id, { now = null } = {}) {
     if (now != null && at.expiry != null && Number(at.expiry) <= now) {
       return { ok: false, reason: at === row ? "lease_expired" : "parent_expired", row };
     }
-    if (!at.parent_lease_id) return { ok: true, reason: null, row };
+    if (!at.parent_lease_id) {
+      const standing = dependencyStanding(sink, row.lease_id, { now });
+      if (!standing.ok) return { ok: false, reason: standing.reason, row, dependency: standing.dependency };
+      return { ok: true, reason: null, row };
+    }
     if (depth >= MAX_LINEAGE_DEPTH) return { ok: false, reason: "lineage_too_deep", row };
     at = read(at.parent_lease_id);
     if (!at) return { ok: false, reason: "parent_not_active", row };
@@ -157,7 +178,7 @@ export function redeemReceipt(
     const bound = DIGEST.test(String(handle.fingerprint ?? "")) ? handle.fingerprint : null;
     if (bound && argv !== bound) return refuse("command_mismatch");
     const live = liveLease(sink, lid);
-    if (!live.ok) return refuse(live.reason);
+    if (!live.ok) return refuse(live.reason, live);
     if (Number(live.row.lease_epoch) !== Number(handle.lease_epoch)) return refuse("stale_epoch");
     if (!entitledPolicyDigests(live.row, env).has(digest)) return refuse("policy_not_entitled");
     if (!sink.redeemReceiptNested({ command_id: cid, policy_digest: digest, at: now })) {
@@ -204,7 +225,7 @@ export function redeemHarness(
     if (!(now - Number(handle.created_at) <= ttlS)) return refuse("receipt_expired");
     if (handle.fingerprint !== digest) return refuse("harness_mismatch");
     const live = liveLease(sink, handle.lease_id);
-    if (!live.ok) return refuse(live.reason);
+    if (!live.ok) return refuse(live.reason, live);
     if (Number(live.row.lease_epoch) !== Number(handle.lease_epoch)) return refuse("stale_epoch");
     if (!sink.redeemReceiptNested({ command_id: cid, policy_digest: digest, at: now })) {
       return refuse("receipt_spent");
@@ -256,7 +277,7 @@ export function redeemService(
     if (handle.lease_id !== lid) return refuse("wrong_lease");
     if (handle.fingerprint !== digest) return refuse("service_mismatch");
     const live = liveLease(sink, lid);
-    if (!live.ok) return refuse(live.reason);
+    if (!live.ok) return refuse(live.reason, live);
     if (Number(live.row.lease_epoch) !== Number(handle.lease_epoch)) return refuse("stale_epoch");
     if (!egressHasAudience(live.row.egress, SERVICES_AUDIENCE)) return refuse("no_services_egress");
     if (!entitledPolicyDigests(live.row, env).has(policy)) return refuse("policy_not_entitled");
@@ -299,7 +320,7 @@ export function attachTerminal(sink, { session, lease_id, uid, sandbox_id, rows,
   }
   const out = sink.runInWriteTx(() => {
     const live = liveLease(sink, lid);
-    if (!live.ok) return refuse(live.reason);
+    if (!live.ok) return refuse(live.reason, live);
     if (live.row.principal_uid == null || live.row.principal_source !== "kernel") return refuse("owner_not_kernel_named");
     if (Number(live.row.principal_uid) !== uid) return refuse("not_the_owner");
     sink.insertEvent({
@@ -323,7 +344,7 @@ export function checkTerminal(sink, { lease_id, lease_epoch } = {}) {
   const lid = typeof lease_id === "string" ? safeLeaseId(lease_id) : null;
   if (!lid) return refuse("invalid_attach");
   const live = liveLease(sink, lid);
-  if (!live.ok) return refuse(live.reason);
+  if (!live.ok) return refuse(live.reason, live);
   if (Number(live.row.lease_epoch) !== Number(lease_epoch)) return refuse("stale_epoch");
   return { ok: true, reason: null };
 }
@@ -380,7 +401,7 @@ export function checkTicket(sink, msg = {}, { now = Date.now() / 1000 } = {}) {
     const handle = sink.receiptHandle(cid);
     if (!handle) return refuse("unknown_receipt");
     const run = liveNow(sink, handle.lease_id, now);
-    if (!run.ok) return { ...refuse(run.reason), lease_id: handle.lease_id };
+    if (!run.ok) return { ...refuse(run.reason, run), lease_id: handle.lease_id };
     if (!egressHasAudience(run.row.egress, "github")) return refuse("no_github_egress");
     const campaign = run.row.campaign_id || run.row.lease_id;
     if (campaign_id != null && campaign_id !== campaign) return refuse("wrong_campaign");
@@ -390,7 +411,7 @@ export function checkTicket(sink, msg = {}, { now = Date.now() / 1000 } = {}) {
     if (frozen.writer_lease_id === handle.lease_id) return refuse("writer_is_publisher");
     const named = { lease_id: handle.lease_id, writer_lease_id: frozen.writer_lease_id };
     const writer = liveNow(sink, frozen.writer_lease_id, now);
-    if (!writer.ok) return { ...refuse(`writer_${writer.reason}`), ...named };
+    if (!writer.ok) return { ...refuse(`writer_${writer.reason}`, writer), ...named };
     return {
       ok: true,
       reason: null,
@@ -441,7 +462,7 @@ export function checkPullRequest(sink, { approval_id, repo, base, head, head_sha
     return refuse("not_what_was_approved");
   }
   const held = liveNow(sink, rec.held_lease_id, now);
-  if (!held.ok) return refuse(held.reason);
+  if (!held.ok) return refuse(held.reason, held);
   const dest = pullRequestDest((held.row.egress ?? []).find((item) => item?.audience === "github"));
   if (!dest.ok) return refuse(dest.reason);
   if (!namesMatch(dest.repo, repo) || dest.base !== base || !pushRefsAllow(dest.refs, head) || head === base) {
@@ -472,7 +493,7 @@ export function checkPersonLease(sink, { lease_id } = {}) {
   const lid = safeLeaseId(lease_id);
   if (!lid) return refuse("invalid_lease");
   const live = liveLease(sink, lid);
-  if (!live.ok) return refuse(live.reason);
+  if (!live.ok) return refuse(live.reason, live);
   if (live.row.parent_lease_id) return refuse("not_a_root");
   if (live.row.principal_source !== "kernel" || !Number.isInteger(live.row.principal_uid)) {
     return refuse("owner_not_kernel_named");
@@ -508,7 +529,8 @@ export function checkFileGrant(
 /**
  * A grant's publish and writer leases, each with every ancestor, ACTIVE and
  * inside its deadline. With `turnOver`, one that ended only because its turn
- * was over also counts (endedOnlyWithTurn), and is named in `turn_over`.
+ * was over also counts (endedOnlyWithTurn), and is named in `turn_over`, so
+ * long as the work it received from other leases still stands.
  */
 function grantLeasesLive(sink, grant, now, { turnOver = false } = {}) {
   const named = { lease_id: grant.publish_lease_id ?? null, writer_lease_id: grant.writer_lease_id ?? null };
@@ -516,13 +538,16 @@ function grantLeasesLive(sink, grant, now, { turnOver = false } = {}) {
   const holds = (id) => {
     const live = liveNow(sink, id, now);
     if (live.ok || !turnOver || live.reason !== "lease_not_active" || !endedOnlyWithTurn(sink, live.row, now)) return live;
+    // liveLease asks this only of a lease still ACTIVE.
+    const standing = dependencyStanding(sink, live.row.lease_id, { now });
+    if (!standing.ok) return { ok: false, reason: standing.reason, row: live.row, dependency: standing.dependency };
     ended.push(live.row.lease_id);
     return { ok: true };
   };
   const publisher = holds(grant.publish_lease_id);
-  if (!publisher.ok) return { ...refuse(publisher.reason), ...named };
+  if (!publisher.ok) return { ...refuse(publisher.reason, publisher), ...named };
   const writer = holds(grant.writer_lease_id);
-  if (!writer.ok) return { ...refuse(`writer_${writer.reason}`), ...named };
+  if (!writer.ok) return { ...refuse(`writer_${writer.reason}`, writer), ...named };
   return { ok: true, reason: null, ...named, leases: [grant.publish_lease_id, grant.writer_lease_id], ...(ended.length ? { turn_over: ended } : {}) };
 }
 

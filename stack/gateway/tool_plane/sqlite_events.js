@@ -341,6 +341,7 @@ export function buildToolCall({
   publishMismatch = null,
   native = null,
   content = null,
+  dependency = null,
 }) {
   assertJointDisposition({
     decision,
@@ -397,6 +398,7 @@ export function buildToolCall({
   if (native) ev.native = native;
   // Only with GAS_LEDGER_CONTENT=on (ledger_content.js): { stdout, stderr }, redacted.
   if (content) ev.content = content;
+  if (dependency && blockReason === "dependency_not_active") ev.dependency = dependency;
   if (identity.route) ev.route = identity.route;
   // Record the capability class + the AXIS policy digest the call actually ran
   // under. A root / legacy lease has no envelope; its calls carry the digest of
@@ -534,6 +536,7 @@ export function buildWorkspaceSeed(identity, seed) {
     head_before: seed.head_before ?? null,
     head_advanced: seed.head_advanced ?? false,
     ...(seed.carried ? { carried: true } : {}),
+    ...(seed.stopped_source ? { stopped_source: seed.stopped_source } : {}),
     ...(seed.sync_error ? { sync_error: seed.sync_error } : {}),
   };
 }
@@ -830,8 +833,8 @@ export function buildApprovalEvent(identity, kind, approval, links = null) {
   };
 }
 
-/** axis.turn_end: the next turn revoked this turn's lease and everything under
- *  it (catalog children, subagents and their turns). On the ended turn's trace
+/** axis.turn_end: the next turn revoked this turn's lease, or set it aside
+ *  (`aside`), and revoked everything under it (subagents and their turns). On the ended turn's trace
  *  and lineage; `turn_end` names the turn, its lease, the next turn, and every
  *  lease the revoke reached. */
 export function buildTurnEnd(identity, trace, turnEnd) {
@@ -849,7 +852,7 @@ export function buildTurnEnd(identity, trace, turnEnd) {
 }
 
 /** axis.turn_lease_kept: a new turn asked for the authority the current
- *  turn's lease was minted under, and kept that lease instead of ending it.
+ *  turn's lease, or one set aside, was minted under, and acts on that lease.
  *  On the new turn's trace; `kept` names the turn, the turn that minted the
  *  lease, the lease, its envelope and category, the siblings the new turn
  *  has (`catalog`), those set aside (`aside`) and those that ended

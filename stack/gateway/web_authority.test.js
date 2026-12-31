@@ -16,9 +16,19 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 import { startBrokerProcess } from "../broker/test_support.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
+import { recordLeaseDependencies, retireLeaseCone } from "./tool_plane/broker.js";
 import { createUnifiedGateway } from "./unified_server.js";
 
+// Changes that stop Remediation: the leases that had received its work.
+const RECEIVED = {
+  "stopped work the primary received": ["primary"],
+  "stopped work the route received": ["route"],
+  "stopped work both received": ["primary", "route"],
+  "stopped primary that also received stopped work": ["primary"],
+};
+
 async function heldWebCall(t, name, change) {
+  const received = RECEIVED[change] ?? null;
   const dir = await mkdtemp(join(tmpdir(), "web-grant-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const seen = [];
@@ -41,9 +51,10 @@ async function heldWebCall(t, name, change) {
   const catalog = { schema_version: 3, source: "test", rows: [
     { ...row, role_id: 0, label: "Investigation", egress: [] },
     { ...row, role_id: 1, label: "Research", egress: [item] },
+    ...(received ? [{ ...row, role_id: 2, label: "Remediation", egress: [] }] : []),
   ] };
   const gatewayPath = join(dir, "catalog.json");
-  const writerPath = change === "writer catalog" ? join(dir, "broker.json") : gatewayPath;
+  const writerPath = change === "writer catalog" || received ? join(dir, "broker.json") : gatewayPath;
   await writeFile(gatewayPath, JSON.stringify(catalog));
   if (writerPath !== gatewayPath) await writeFile(writerPath, JSON.stringify(catalog));
   const broker = writerPath !== gatewayPath ? await startBrokerProcess(t, { AXIS_CATALOG: writerPath }) : null;
@@ -55,7 +66,7 @@ async function heldWebCall(t, name, change) {
     ...(broker ? { GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET } : {}),
   };
   await writeFile(env.AXIS_JEV_REPLAY, JSON.stringify({ replay: true, threshold: 0.7,
-    questions: { Investigation: { noul: 0.99 }, Research: { noul: 0.9 } } }));
+    questions: { Investigation: { noul: 0.99 }, Research: { noul: 0.9 }, ...(received ? { Remediation: { noul: 0.8 } } : {}) } }));
   await writeFile(env.GAS_WEBSEARCH_KEY_FILE, "test-search-key\n");
   const asked = Promise.withResolvers();
   const decision = Promise.withResolvers();
@@ -99,11 +110,25 @@ async function heldWebCall(t, name, change) {
       assert.ok(gw.sink.applyLeaseCommand({ command_id: "stop-primary", op: LEASE_OP.revoke, lease_id: primary }).ok);
       assert.equal(store.get(route).state, "ACTIVE");
     }
+    if (received) {
+      const source = gw.identity.catalogAdmit.authorities.find((a) => a.label === "Remediation" && a.mint)?.lease_id;
+      assert.ok(source);
+      for (const who of received) {
+        assert.ok(recordLeaseDependencies(gw.sink, { lease_id: { primary, route }[who], sources: [{ lease_id: source }] }).ok, who);
+      }
+      assert.ok(retireLeaseCone(gw.sink, source).includes(source));
+      assert.equal(store.get(primary).state, "ACTIVE");
+      if (change.startsWith("stopped primary")) assert.ok(retireLeaseCone(gw.sink, primary).includes(primary));
+      assert.equal(store.get(route).state, "ACTIVE");
+      const checked = recordLeaseDependencies(gw.sink, { lease_id: primary, sources: [] });
+      assert.equal(checked.ok, !received.includes("primary"));
+    }
     decision.resolve({ decision: "approved", approver: "bob", approval_id: approval.approval_id });
     const result = await pending;
     const sent = change === "catalog changed before response";
-    assert.equal(seen.length, change === "unchanged" || sent ? 1 : 0, "only a current grant may reach the site");
-    assert.equal(Boolean(result.isError), change !== "unchanged");
+    const answered = change === "unchanged" || change === "stopped work the primary received";
+    assert.equal(seen.length, answered || sent ? 1 : 0, "only a current grant may reach the site");
+    assert.equal(Boolean(result.isError), !answered);
     if (result.isError) assert.match(result.content[0].text, /ended or changed while it waited/);
     if (sent) assert.doesNotMatch(result.content[0].text, /Nothing was sent/);
   } finally {
@@ -116,7 +141,7 @@ async function heldWebCall(t, name, change) {
 
 for (const name of ["web_fetch", "web_search"]) {
   for (const change of ["stopped primary", "expired ancestor", "local catalog", "writer catalog", "kept lease on next turn",
-    "catalog changed before response", "unchanged"]) {
+    "catalog changed before response", "unchanged", ...Object.keys(RECEIVED)]) {
     test(`I3: ${name} after approval wait: ${change}`, (t) => heldWebCall(t, name, change));
   }
 }

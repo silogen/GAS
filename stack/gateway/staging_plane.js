@@ -17,6 +17,14 @@
 // host, and comes in again at its call. A lease that cannot be brought up
 // does not run the call (staging_not_brought_up).
 //
+// Before anything is written into a lease's copy, the writer records that the
+// lease depends on each lease whose unreleased work the staging holds
+// (`depend`, tool_plane/broker.js recordLeaseDependencies; the commits that
+// wrote each changed path name them). Once one of those is stopped, not ended
+// with its turn, the broker refuses every call, redeem, push and release of
+// the lease (dependency_not_active). A source that is already stopped, or a
+// dependency that cannot be recorded, writes nothing and runs nothing.
+//
 // After each call on a lease of a `publish` row (a lease with no row counts
 // as publish), its copy is synced back and what it changed commits into the
 // staging (turn_staging.js commit). The model is told what committed, or
@@ -67,6 +75,7 @@ import { copyFileSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { join } from "node:path";
 
 import { canonicalJson } from "../shared/canonical_json.js";
+import { DEPENDENCY_LIMIT_WHY } from "../shared/lease_authority.js";
 import { workspacePath } from "../shared/state_namespace.js";
 import { changedPaths, createStagingStore, pathsDigest, scanSelected } from "../shared/turn_staging.js";
 import { COMMAND_MAX_BYTES, PYTHON } from "./tool_plane/file_tools.js";
@@ -250,6 +259,8 @@ export const STAGING_INSTRUCTIONS =
  *   publishRows?: () => string[],
  *   runApply: (leaseId: string, spec: object) => Promise<object>,
  *   authority: (args: object) => object | null,
+ *   depend?: (args: { lease_id: string, sources: { lease_id: string, commits: string[] }[] }) => object | null,
+ *   startedFrom?: (leaseId: string) => string | null | undefined,
  *   askRelease?: ((ask: object, apply: (d: object) => object) => Promise<{ approval_id: string } | null>) | null,
  *   onApproved?: (entry: object) => { cleared: boolean } | null,
  *   developerDecides?: boolean,
@@ -259,6 +270,11 @@ export const STAGING_INSTRUCTIONS =
  *   authority: synchronous writer check of the work, caller and sources;
  *   returns the effective rule, and for publication fences the exact
  *   version against concurrent stops. Without it no work can land.
+ *   depend: records, before a bring-up writes, that the lease depends on the
+ *   leases whose work it receives; { ok } or { ok: false, reason,
+ *   dependency }. Without it no lease receives another lease's work.
+ *   startedFrom: the lease whose files a lease's copy started as, null for
+ *   the work-root's, undefined when not known (workspace_seed.js).
  *   askRelease: sends a held release to the approver (`ask`: staging_id, by,
  *   turn, session, base_generation, generation, marked, mark, rows,
  *   approver_rule, changes) and calls `apply` with the decision when it
@@ -282,6 +298,8 @@ export function createStagingPlane({
   publishRows = () => [],
   runApply,
   authority = null,
+  depend = null,
+  startedFrom = () => undefined,
   askRelease = null,
   onApproved = () => null,
   developerDecides = false,
@@ -294,6 +312,15 @@ export function createStagingPlane({
     } catch (e) {
       log(`staging: checking authority failed: ${e.message || e}`);
       return { ok: false, not_live: "work" };
+    }
+  };
+  const recordDependencies = (args) => {
+    try {
+      const d = depend?.(args);
+      return typeof d?.ok === "boolean" ? d : { ok: false, reason: "no_dependency_writer", dependency: null };
+    } catch (e) {
+      log(`staging: recording dependencies failed: ${e.message || e}`);
+      return { ok: false, reason: "no_dependency_writer", dependency: null };
     }
   };
   const root = `${stateRoot}.staging`;
@@ -437,6 +464,20 @@ export function createStagingPlane({
     return { via };
   }
 
+  /** The other leases whose unreleased work `state` holds, each with the
+   *  commits of theirs it holds; null when a change names no lease. */
+  function workSources(store, state, leaseId) {
+    const { sources, unattributed } = store.stagedBy(state);
+    if (unattributed.length) return null;
+    const commits = new Map(sources.filter((s) => s.lease_id !== leaseId).map((s) => [s.lease_id, new Set()]));
+    for (const rel of store.changes(state)) {
+      const id = state.wrote[rel];
+      const by = state.committed_by[id];
+      for (const c of by.backup ? [by, by.backup] : [by]) commits.get(c.lease_id)?.add(id);
+    }
+    return [...commits].map(([lease_id, ids]) => ({ lease_id, commits: [...ids].sort() }));
+  }
+
   /**
    * Brings `leaseId` up to its turn's staging. Null when it was brought up
    * or has no part in it; { refused, why } when the call must not run.
@@ -458,10 +499,26 @@ export function createStagingPlane({
         if (!s.ok) return refuse(s.reason || "sync_failed");
         // The work-root's own copy is what the developer brought in.
         const held = Object.keys(await scanSelected(workspacePath(stateRoot, work)));
-        const head = store.initHead(dir, { held });
+        const head = store.initHead(dir, { held, from: leaseId === work ? null : startedFrom(leaseId) });
         emit("head", { lease_id: leaseId, generation: head.generation, files: Object.keys(head.files).length, digest: pathsDigest(Object.keys(head.files)) });
       }
       const state = openStaging(store);
+      // Before this lease's copy holds anything of another lease's: an undo
+      // below puts back staging versions it was brought up to.
+      const sources = workSources(store, state, leaseId);
+      if (!sources) return refuse("a change in the staging names no lease that made it");
+      if (sources.length) {
+        const d = recordDependencies({ lease_id: leaseId, sources });
+        if (!d.ok) {
+          const reason = d.reason || "dependency_not_recorded";
+          log(`staging: ${leaseId} not brought up: ${reason}${d.dependency ? ` (${d.dependency})` : ""}`);
+          emit("bring_up", { lease_id: leaseId, refused: reason, ...(d.dependency ? { dependency: d.dependency } : {}) });
+          return reason === "dependency_not_active"
+            ? { refused: reason, dependency: d.dependency, why: `this turn's staging holds work of lease ${d.dependency}, which was stopped` }
+            : { refused: "staging_not_brought_up", why: reason === "dependency_limit" ? DEPENDENCY_LIMIT_WHY : `this lease's dependency on the work in this turn's staging could not be recorded (${reason})` };
+        }
+      }
+      const dependsOn = sources.length ? { depends_on: sources.map((s) => s.lease_id) } : {};
       // An undo still owed is the lease's, whichever staging it was owed
       // under: done before this lease is brought up to any staging. So is
       // one for a local call that ran and was never followed up (the
@@ -507,6 +564,7 @@ export function createStagingPlane({
         writes: plan.writes.length,
         deletes: plan.deletes.length,
         digest: pathsDigest([...plan.writes.map((w) => w.path), ...plan.deletes]),
+        ...dependsOn,
       });
       return opened();
     } catch (e) {
@@ -1162,6 +1220,15 @@ export function createStagingPlane({
     return { outcome: "discarded", files: changed };
   }
 
+  /** Whether a lease may start over from the released head, not from the
+   *  files of the lease before it: null before the head, or for one that does
+   *  not say where its first files came from; else { from }, that lease, or
+   *  null when they were the work-root's own. */
+  function startOver(work) {
+    const h = storeOf(work).head();
+    return h && h.from !== undefined ? { from: h.from } : null;
+  }
+
   /** What a pull reads, or null before the head: the head's generation and
    *  manifest, any earlier generation's (`at`, null when it never had it),
    *  and where each file's content is (`objectPath`, by sha256). */
@@ -1190,6 +1257,7 @@ export function createStagingPlane({
     afterCall,
     turnStarted,
     sessionEnding,
+    startOver,
     release,
     adopt,
     restore,

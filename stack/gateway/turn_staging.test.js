@@ -28,7 +28,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 import { randomUUID } from "node:crypto";
 import { createUnifiedGateway } from "./unified_server.js";
-import { askSessionDoor, projectStagingAction } from "./session_door.js";
+import { askSessionDoor, projectStaging, projectStagingAction } from "./session_door.js";
 import { createStagingPlane, STAGING_APPLY_SCRIPT, stagingApplySpec } from "./staging_plane.js";
 import { retireLeaseCone, stagingAuthority } from "./tool_plane/broker.js";
 import { startBrokerProcess } from "../broker/test_support.js";
@@ -57,6 +57,10 @@ function run(command, cwd) {
   if (verb === "write") {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, `${rest.join(" ")}\n`);
+    return done(0, "");
+  }
+  if (verb === "remove") {
+    rmSync(path, { force: true });
     return done(0, "");
   }
   if (verb === "read") return existsSync(path) ? done(0, readFileSync(path, "utf8")) : done(1, "", `${file}: missing`);
@@ -98,6 +102,8 @@ function emulatedHelper(stateRoot) {
         renameSync(fresh, host);
         return { files: 1, bytes: 0, skipped: [] };
       },
+      startService: async ({ serviceId, lease }) => ({ service_id: serviceId, lease, uid: 10100 }),
+      stopService: async (serviceId) => calls.push({ op: "stop_service", serviceId }),
       close: async () => rmSync(disk, { recursive: true, force: true }),
     };
   };
@@ -114,7 +120,7 @@ const CATALOG = {
   ],
 };
 
-async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, approver = false, brokerTest = null, perTurn = false, afterClose = null, door = false, exec = async (command, ctx) => run(command, ctx.cwd), noul = { Investigation: 0.1, Testing: 0.9, Development: 0.95 } } = {}) {
+async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, approver = false, brokerTest = null, perTurn = false, afterClose = null, door = false, extraEnv = {}, exec = async (command, ctx) => run(command, ctx.cwd), noul = { Investigation: 0.1, Testing: 0.9, Development: 0.95 } } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "uni-staging-"));
   const ipc = (name) => (process.platform === "win32" ? `\\\\.\\pipe\\gas-staging-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`));
   const sockets = { gateway: ipc("gw"), admin: ipc("admin") };
@@ -147,6 +153,7 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, ap
     ...(staging === "default" ? {} : { GAS_TURN_STAGING: staging ? "on" : "off" }),
     ...(sandbox ? { SANDBOX_SOCKET: "/nonexistent/helper.sock" } : {}),
     ...(approver ? { APPROVER_GATEWAY_SOCKET: sockets.gateway } : {}),
+    ...extraEnv,
   };
   const helper = emulatedHelper(env.AXIS_STATE_ROOT);
   const sessionDoor = { readPeer: () => ({ uid: 1001, gid: 1001, pid: 4242 }), lookupAccount: (uid) => ({ uid, name: "alice" }) };
@@ -338,6 +345,155 @@ test("host AXIS: a later turn carries on the unreleased staging, and release lan
     assert.equal(headFile("b.txt"), "two\n");
     assert.match(await call("adopt"), /^adopt_refused: this work has no parked staging/);
   }, { sandbox: false });
+});
+
+for (const sandbox of [true, false]) {
+  test(`${sandbox ? "sandbox" : "host AXIS"}, with the broker: a lease taken back runs on the other lease's newer change, before and after a release`, { skip: !PYTHON_BIN && "no python" }, async (t) => {
+    await world(async ({ gw, env, call, headFile }) => {
+      const ask = (label) => writeFile(env.AXIS_JEV_REPLAY, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(CATALOG.rows.map((r) => [r.label, { noul: r.label === label ? 0.95 : 0.1 }])) }));
+      const turnOf = async (label, words) => {
+        await ask(label);
+        await gw.classifyRequest(newTurn(words));
+        return gw.identity.turnLeaseId;
+      };
+      const ran = async (command) => {
+        const out = await gw.runTool(command);
+        assert.equal(out.ran, true, out.mcpText);
+        return out.mcpText;
+      };
+      const state = (id) => gw.sink.leases().get(id)?.state;
+      const dev = await turnOf("Development", "fix the bug");
+      await ran("write app.py one");
+      const testing = await turnOf("Testing", "run the tests");
+      assert.deepEqual([state(dev), testing === dev], ["ACTIVE", false]);
+      const reads = async (text) => {
+        const out = await ran("read app.py");
+        assert.ok(out.includes(text) || out.includes(sha256(`${text}\n`)), out);
+      };
+      await reads("one");
+      for (const n of ["two", "three"]) {
+        assert.equal(await turnOf("Development", `fix it again, ${n}`), dev);
+        await ran(`write app.py ${n}`);
+        assert.equal(await turnOf("Testing", `rerun the tests, ${n}`), testing);
+        await reads(n);
+      }
+      assert.match(await call("release"), /^released: 1 file/);
+      assert.equal(headFile("app.py"), "three\n");
+      assert.equal(await turnOf("Development", "one more fix"), dev);
+      await reads("three");
+      await ran("write app.py four");
+      assert.match(await call("release"), /^released: 1 file/);
+      assert.equal(await turnOf("Testing", "a last test run"), testing);
+      await reads("four");
+    }, { sandbox, brokerTest: t });
+  });
+}
+
+for (const sandbox of [true, false]) {
+  for (const stopped of ["the lease before", "the current lease"]) {
+    test(`${sandbox ? "sandbox" : "host AXIS"}, with the broker: after a stop of ${stopped}, a discard lets the next message work, from what was released`, { skip: !PYTHON_BIN && "no python" }, async (t) => {
+      await world(async ({ gw, env, call, headFile, events }) => {
+        await gw.ensureSession();
+        const root = gw.identity.lineage.campaign_id || gw.identity.lineage.lease_id;
+        // What the developer brought in: one file no release names, and two that a release changes.
+        for (const [rel, text] of [["notes.txt", "mine"], ["base.txt", "old"], ["gone.txt", "old"], [".gitignore", "local.cfg"], ["local.cfg", "kept"]]) {
+          mkdirSync(join(env.AXIS_STATE_ROOT, root), { recursive: true });
+          writeFileSync(join(env.AXIS_STATE_ROOT, root, rel), `${text}\n`);
+        }
+        const turnOf = async (words, label) => {
+          await writeFile(env.AXIS_JEV_REPLAY, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(CATALOG.rows.map((r) => [r.label, { noul: r.label === label ? 0.95 : 0.1 }])) }));
+          await gw.classifyRequest(newTurn(words));
+          return gw.identity.turnLeaseId;
+        };
+        const reads = async (file, text) => {
+          const out = await gw.runTool(`read ${file}`);
+          assert.equal(out.ran, true, out.mcpText);
+          if (text === null) assert.match(out.mcpText, /\[exit 1\]/, `${file} is gone`);
+          else assert.ok(out.mcpText.includes(text) || out.mcpText.includes(sha256(`${text}\n`)), out.mcpText);
+        };
+        const blocked = async (reason, dependency) => {
+          const out = await gw.runTool("read notes.txt");
+          assert.deepEqual([out.ran, out.event.block_reason, out.event.dependency], [false, reason, dependency], out.mcpText);
+          return out.mcpText;
+        };
+        const dev = await turnOf("fix the bug", "Development");
+        await gw.runTool("write base.txt released");
+        await gw.runTool("remove gone.txt");
+        assert.match(await call("release"), /^released: 2 file/);
+        await gw.runTool("write app.py bad");
+        let held = dev;
+        if (stopped === "the lease before") {
+          held = await turnOf("run the tests", "Testing");
+          await reads("app.py", "bad");
+        }
+        assert.ok(retireLeaseCone(gw.sink, dev).includes(dev));
+        await gw.runTool("read notes.txt");
+        // Without a discard the staging still holds the stopped work: a new lease, and still nothing runs.
+        const next = await turnOf("run the tests again", "Testing");
+        assert.notEqual(next, held);
+        assert.match(await blocked("dependency_not_active", dev), /discards the staging .* sends the next message/);
+
+        const { stagings } = await projectStaging(gw.door.path);
+        assert.deepEqual(stagings.map((s) => s.id).length, 1);
+        assert.equal((await projectStagingAction(gw.door.path, "discard", stagings[0].id)).outcome, "discarded");
+        for (const label of ["Testing", "Investigation", "Development"]) {
+          await turnOf(`carry on as ${label}`, label);
+          await reads("app.py", null);
+          await reads("base.txt", "released");
+          await reads("gone.txt", null);
+          await reads("notes.txt", "mine");
+          await reads("local.cfg", "kept");
+        }
+        await gw.runTool("write app.py good");
+        assert.match(await call("release"), /^released: 1 file/);
+        assert.equal(headFile("app.py"), "good\n");
+        const over = events("axis.workspace_seed").filter((e) => e.stopped_source);
+        assert.deepEqual(over.map((e) => [e.source_lease_id, e.stopped_source, e.refused, e.head_advanced]), [[root, held, null, true]], "one new start, and later leases follow from it");
+      }, { sandbox, brokerTest: t, door: true });
+    });
+  }
+}
+
+test("sandbox, with the broker: an open service ends when the work its lease holds is stopped, and when its turn's lease is set aside", { skip: !PYTHON_BIN && "no python" }, async (t) => {
+  const catalog = { ...CATALOG, rows: CATALOG.rows.map((r) => (r.label === "Testing" ? { ...r, egress: [{ audience: "services", scopes: [] }] } : r)) };
+  await world(async ({ gw, env, call, events, admin, helper }) => {
+    const turnOf = async (words, label) => {
+      await writeFile(env.AXIS_JEV_REPLAY, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(catalog.rows.map((r) => [r.label, { noul: r.label === label ? 0.95 : 0.1 }])) }));
+      await gw.classifyRequest(newTurn(words));
+      return gw.identity.turnLeaseId;
+    };
+    const until = async (what, ms = 10_000) => {
+      for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) {
+        const got = await what();
+        if (got) return got;
+      }
+      return null;
+    };
+    const open = async () => {
+      const answer = call("open_service", { service_id: "web", command: "serve" });
+      const asked = await until(async () => (await admin({ op: "list" })).pending.find((p) => p.kind === "service"));
+      assert.ok(asked, "the approver is asked");
+      assert.equal((await admin({ op: "approve", approval_id: asked.approval_id })).type, "ok");
+      assert.match(await answer, /^Service web is running/);
+    };
+    const closed = () => events("axis.service_close").map((e) => [e.service.lease_id, e.service.reason]);
+    const dev = await turnOf("fix the bug", "Development");
+    await gw.runTool("write app.py one");
+    const testing = await turnOf("run the tests", "Testing");
+    await open();
+    await turnOf("fix it again", "Development");
+    assert.ok(await until(() => closed().length === 1, 2000), "at once, before any call of the new turn");
+    assert.deepEqual(closed(), [[testing, "lease_released:set_aside"]]);
+
+    assert.equal(await turnOf("run the tests again", "Testing"), testing);
+    assert.equal(closed().length, 1);
+    await open();
+    assert.ok(retireLeaseCone(gw.sink, dev).includes(dev));
+    assert.equal(gw.sink.leases().get(testing).state, "ACTIVE");
+    assert.ok(await until(() => closed().length === 2), "at the service's next check");
+    assert.deepEqual(closed()[1], [testing, "lease_ended"]);
+    assert.equal(helper.calls.filter((c) => c.op === "stop_service").length, 2);
+  }, { brokerTest: t, door: true, approver: true, catalog, extraEnv: { GAS_SERVICE_PORTS: "on" } });
 });
 
 test("host AXIS: once the work is revoked, the agent's release is refused and the head does not move", async () => {

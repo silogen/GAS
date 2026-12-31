@@ -51,7 +51,7 @@ const historyOf = (ledger) => (root) =>
 
 async function world(
   fn,
-  { tainted = false, scopes = [], judge = async () => ({}), leases: extra = [], turnEnvelope = "ExecuteLocal", env: extraEnv = {}, ledger = [], session = "s1", history = historyOf(ledger), projects = PROJECTS, route = null, onApprove = () => {} } = {},
+  { usable = null, tainted = false, scopes = [], judge = async () => ({}), leases: extra = [], turnEnvelope = "ExecuteLocal", env: extraEnv = {}, ledger = [], session = "s1", history = historyOf(ledger), projects = PROJECTS, route = null, onApprove = () => {} } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), "registry-tool-"));
   try {
@@ -125,6 +125,7 @@ async function world(
       emitApproval: (kind, approval) => events.push({ event: `axis.approval.${kind}`, identity: { session }, approval }),
       fetchImpl: idx.fetch,
       fresh: (id) => !inSandbox.has(id),
+      ...(usable ? { usable } : {}),
       ...(route ? { route: (itemOf, authority) => route(itemOf, leases, authority) } : {}),
       runTool: async (command, _exec, _harness, _authority, leaseId) => {
         await gateway();
@@ -412,6 +413,20 @@ test("the policy authority: no answer refuses; an alert holds the request for th
   );
 });
 
+test("a lease no call could run on any more once the approver decided, though still ACTIVE: refused, nothing fetched or delivered", async () => {
+  for (const gone of ["L-turn", "L-dep"]) {
+    await world(
+      async ({ tool, rows, idx, approvals }) => {
+        assert.match(await tool.installPackages({ packages: ["requests"] }), /holds work from a lease that was stopped, so nothing is fetched or delivered/, gone);
+        assert.equal(approvals.length, 1, gone);
+        assert.deepEqual(rows().map((r) => [r.decision, r.reason]), [["refused", "lease_revoked"]], gone);
+        assert.equal(idx.calls.filter((u) => u.endsWith(".whl")).length, 0, gone);
+      },
+      { judge: async () => ALERT, usable: (id) => id !== gone },
+    );
+  }
+});
+
 test("a lease revoked or past its expiry while the approver decides, the install's own or one above the turn: refused, nothing fetched or delivered", async () => {
   const revoke = (id) => (leases) => leases.set(id, { ...leases.get(id), state: "REVOKED" });
   // Still ACTIVE: the expiry sweep has not run.
@@ -419,7 +434,7 @@ test("a lease revoked or past its expiry while the approver decides, the install
   for (const [id, end] of ["L-dep", "L-turn", "L-root"].flatMap((id) => [[id, revoke], [id, expire]])) {
     await world(
       async ({ tool, rows, idx, approvals }) => {
-        assert.match(await tool.installPackages({ packages: ["requests"] }), /revoked or expired while it waited, so nothing is fetched or delivered/, id);
+        assert.match(await tool.installPackages({ packages: ["requests"] }), /was revoked or expired while it waited, or holds work from a lease that was stopped, so nothing is fetched or delivered/, id);
         assert.equal(approvals.length, 1, id);
         assert.deepEqual(rows().map((r) => [r.stage, r.decision, r.reason]), [["done", "refused", "lease_revoked"]], id);
         assert.equal(idx.calls.filter((u) => u.endsWith(".whl")).length, 0, id);

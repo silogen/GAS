@@ -11,7 +11,7 @@ import test from "node:test";
 import { createStagingPlane } from "./staging_plane.js";
 import { fileFacts, planPull } from "../shared/project_tree.js";
 
-function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }), approver = false, onApproved, approverRule, developerDecides = false, parents = {} } = {}) {
+function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }), approver = false, onApproved, approverRule, developerDecides = false, parents = {}, depend = null } = {}) {
   const roots = Object.fromEntries(Object.values(parents).map((p) => [p, true]));
   const dir = mkdtempSync(join(tmpdir(), "gas-plane-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -33,6 +33,14 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
   const leaseLive = (id) => Boolean(id) && !dead.has(id) && !revoked.has(id) && !revoked.has(parentOf(id));
   let tainted = null;
   let turn = 1;
+  // Leases stopped, not ended with their turn: work built on theirs is refused.
+  const stopped = new Set();
+  const depends = [];
+  const recordDepends = depend ?? (({ lease_id, sources }) => {
+    depends.push([lease_id, sources]);
+    const gone = sources.find((s) => stopped.has(s.lease_id));
+    return gone ? { ok: false, reason: "dependency_not_active", dependency: gone.lease_id } : { ok: true };
+  });
   const executor = {
     holds: (id) => live.has(id),
     fresh: (id) => !live.has(id),
@@ -63,6 +71,7 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
       if (fence?.approved_rule !== undefined && rule !== fence.approved_rule) return { ok: false, changed: "approver_rule" };
       return { ok: true, rule, digest: fence?.digest };
     },
+    depend: recordDepends,
     askRelease: approver
       ? async (ask, decide) => {
           asked.push({ ask, decide });
@@ -84,6 +93,8 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
     restart: () => (plane = make()),
     dead,
     retired,
+    stopped,
+    depends,
     stateRoot,
     write,
     read: (lease, rel) => (existsSync(join(stateRoot, lease, rel)) ? readFileSync(join(stateRoot, lease, rel), "utf8") : null),
@@ -103,6 +114,7 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
         currentTurn: () => 1,
         leaseInfo: (id) => leases[id] ?? null,
         runApply: async () => ({ ran: true, result: { code: 0 } }),
+        depend: recordDepends,
         leaseLive,
         parentOf,
         record: (kind, fields) => events.push([kind, fields]),
@@ -182,7 +194,7 @@ test("a lease of a work that held nothing, with no directory yet, is brought up 
   assert.equal(existsSync(join(w.stateRoot, "T")), false, "no seed gave T a directory");
   assert.equal(await w.plane.beforeCall("T"), null);
   assert.equal(w.read("T", "parse.py"), "def parse(line): return line.split()\n");
-  assert.deepEqual(w.events.filter(([k]) => k === "bring_up").map(([, f]) => [f.lease_id, f.via, f.writes]), [["T", "host", 1]]);
+  assert.deepEqual(w.events.filter(([k]) => k === "bring_up").map(([, f]) => [f.lease_id, f.via, f.writes, f.depends_on]), [["T", "host", 1, ["D"]]]);
 });
 
 test("undo: a local call's changes to the staging's files are written back and kept as a backup; its new files stay", async (t) => {
@@ -1056,4 +1068,78 @@ test("under dev, an approver's hold with no approver service to ask is refused, 
   w.plane.holdReleases({ hold_id: "h1", by: "rev" });
   assert.match(await w.plane.release("D"), /^release_refused: an approver put this work's releases on hold, so this release needs an approver/);
   assert.equal(w.plane.head("w1").generation, 0);
+});
+
+test("a lease is brought up to another lease's work only once it depends on it, with the commits of that lease it receives", async (t) => {
+  const seen = [];
+  const w = await committedWorld(t, {
+    leases: { D: DEV, T: TEST },
+    depend: ({ lease_id, sources }) => {
+      seen.push([lease_id, sources, w.read(lease_id, "a.txt")]);
+      return { ok: true };
+    },
+  });
+  const commit = w.events.find(([k]) => k === "commit")[1].commit_id;
+  w.write("T", "a.txt", "a\n");
+  assert.equal(await w.plane.beforeCall("T"), null);
+  assert.deepEqual(seen, [["T", [{ lease_id: "D", commits: [commit] }], "a\n"]], "recorded while T's copy held none of D's work");
+  assert.equal(w.read("T", "a.txt"), "dev\n");
+  assert.deepEqual(w.events.filter(([k, f]) => k === "bring_up" && f.lease_id === "T").map(([, f]) => f.depends_on), [["D"]]);
+  assert.equal(await w.plane.beforeCall("D"), null);
+  assert.equal(seen.length, 1, "a lease's own work makes no dependency");
+});
+
+test("a bring-up past the dependency limit says so, and names no lease as stopped", async (t) => {
+  const w = await committedWorld(t, { leases: { D: DEV, T: TEST }, depend: () => ({ ok: false, reason: "dependency_limit", dependency: null }) });
+  const out = await w.plane.beforeCall("T");
+  assert.deepEqual([out.refused, out.dependency], ["staging_not_brought_up", undefined]);
+  assert.match(out.why, /links more than 1024 leases.*AXIS_NEW_WORK/);
+});
+
+test("a bring-up to a stopped lease's work is refused before any of it is written, until the developer discards that staging", async (t) => {
+  const w = await committedWorld(t, { leases: { D: DEV, T: TEST, R: READ } });
+  w.write("T", "a.txt", "a\n");
+  w.write("R", "a.txt", "a\n");
+  w.stopped.add("D");
+  for (const id of ["T", "R"]) {
+    const out = await w.plane.beforeCall(id);
+    assert.deepEqual([out?.refused, out?.dependency], ["dependency_not_active", "D"], id);
+    assert.match(out.why, /holds work of lease D, which was stopped/);
+    assert.equal(w.read(id, "a.txt"), "a\n", `${id}: none of D's work reached it`);
+  }
+  assert.deepEqual(
+    w.events.filter(([k, f]) => k === "bring_up" && f.refused).map(([, f]) => [f.lease_id, f.refused, f.dependency]),
+    [["T", "dependency_not_active", "D"], ["R", "dependency_not_active", "D"]],
+  );
+  const [staging] = w.plane.status().stagings;
+  assert.equal(w.plane.discard(staging.id).outcome, "discarded");
+  assert.equal(await w.plane.beforeCall("T"), null, "a new staging holds nothing of D's");
+  assert.equal(w.read("T", "a.txt"), "a\n");
+});
+
+test("a bring-up whose dependency cannot be recorded is refused, and so is one to a change that names no lease", async (t) => {
+  const writers = [
+    ["no writer", () => undefined, "no_dependency_writer"],
+    ["the store is unavailable", () => ({ ok: false, reason: "store_unavailable" }), "store_unavailable"],
+    ["the writer throws", () => assert.fail("broker gone"), "no_dependency_writer"],
+  ];
+  for (const [name, depend, reason] of writers) {
+    const w = await committedWorld(t, { leases: { D: DEV, T: TEST }, depend });
+    w.write("T", "a.txt", "a\n");
+    const out = await w.plane.beforeCall("T");
+    assert.equal(out?.refused, "staging_not_brought_up", name);
+    assert.match(out.why, new RegExp(`could not be recorded \\(${reason}\\)`), name);
+    assert.equal(w.read("T", "a.txt"), "a\n", `${name}: none of D's work reached T`);
+  }
+  const w = await committedWorld(t, { leases: { D: DEV, T: TEST } });
+  const [staging] = w.plane.status().stagings;
+  const path = join(`${w.stateRoot}.staging`, "w1", "turns", `${staging.id}.json`);
+  const old = JSON.parse(readFileSync(path, "utf8"));
+  delete old.committed_by;
+  writeFileSync(path, JSON.stringify(old));
+  w.write("T", "a.txt", "a\n");
+  const out = await w.plane.beforeCall("T");
+  assert.match(out?.why ?? "", /a change in the staging names no lease that made it/);
+  assert.deepEqual(w.depends, [], "nothing recorded");
+  assert.equal(w.read("T", "a.txt"), "a\n");
 });

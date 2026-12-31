@@ -28,7 +28,7 @@ import {
 import { resolveChokepoint } from "./chokepoint.js";
 import { emitDurable } from "./fallback_sink.js";
 import { commitLineageStart, commitRunAdmit, commitPublishGrant, consumePublishGrant, commitPublishExport, freezePublishExport, campaignPublishExport } from "./broker.js";
-import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
+import { DEPENDENCY_LIMIT_WHY, LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 import { killInFlight, registerInFlight, unregisterInFlight } from "../../shared/in_flight.js";
 import { ENVELOPE, normalizeEnvelope } from "../../shared/envelope_policy.js";
 import { describeTaint } from "../../shared/ingress.js";
@@ -290,6 +290,14 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   if (blockReason === BLOCK_REASON.principal_mismatch) {
     return say("[blocked] this lease is another account's work");
   }
+  if (blockReason === BLOCK_REASON.dependency_not_active) {
+    return say("[blocked] dependency not active", {
+      why: `this lease holds work from a lease that was stopped${extra.dependency ? ` (${extra.dependency})` : ""}, so nothing runs on it again; with staging, the developer discards the staging that holds that work at the session door and then sends the next message, which starts from what was released; without staging an operator can start new work (AXIS_NEW_WORK)`,
+    });
+  }
+  if (blockReason === BLOCK_REASON.dependency_limit) {
+    return say("[blocked] dependency limit", { why: DEPENDENCY_LIMIT_WHY });
+  }
   if (blockReason === BLOCK_REASON.authority_changed) {
     return say("[blocked] authority changed", {
       why: "the catalog row this lease was granted under, or the tools offered, changed so that the lease no longer fits, and it was revoked; what still fits carries on, and the gateway admits the rest again under what is in force now (which may ask for approval), retry",
@@ -412,6 +420,7 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   policyWouldDeny?: boolean,
  *   guardUnavailable?: boolean,
  *   workspaceNotSeeded?: string | null,
+ *   dependencyNotActive?: string | null,
  *   requireApproval?: boolean,
  *   policyDigest?: string | null,
  *   approver?: string | null,
@@ -444,6 +453,9 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   guardUnavailable by the caller, so it reaches the broker before any receipt.
  *   workspaceNotSeeded says why the call's lease lacks the work's files
  *   (workspace_seed.js unseededRefusal); the call is then refused.
+ *   dependencyNotActive names the stopped lease whose work kept the lease
+ *   from being brought up (staging_plane.js): the writer refuses the call
+ *   as dependency_not_active once the lease itself is found live.
  *   rulesDigest is the digest of the admission rules file this gateway judged
  *   the call by; the writer compares it with its own (rules_mismatch).
  *   native is one of the harness's own calls GAS runs for it (a native Bash,
@@ -453,6 +465,9 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   runs, and an export or a push is left to the run tool.
  *   installTool is install_packages when the gateway serves it: a command
  *   that fails outside a ReadOnly turn says that it installs Python and npm packages.
+ *   leaseEnded: the caller found the call's lease no longer usable (its turn
+ *   is over, or it is set aside for a later turn) after the call waited for
+ *   an approval; the call is refused as lease_revoked and asks no one.
  */
 export async function handleRun({
   command,
@@ -466,6 +481,8 @@ export async function handleRun({
   policyWouldDeny = false,
   guardUnavailable = false,
   workspaceNotSeeded = null,
+  dependencyNotActive = null,
+  leaseEnded = false,
   requireApproval = false,
   policyDigest = null,
   approver = null,
@@ -530,6 +547,7 @@ export async function handleRun({
   let conflictingIntent = false;
   let principalMismatch = false;
   let crossLeaseState = false;
+  let dependency = null;
   let admission = null;
 
   const started = sinkOk ? commitLineageStart(sink, { identity, env }) : null;
@@ -646,7 +664,14 @@ export async function handleRun({
     identity.rememberWallet({ lease_id: identity.lineage.lease_id });
   }
 
+  if (leaseEnded && !admission) {
+    authorityStoreOk = true;
+    leaseRevoked = true;
+    admission = planAdmission({ sinkOk: true, auditRequired: auditRequired(env), leaseRevoked: true, policyDigest, approver, evidence });
+  }
+
   const brokered =
+    !leaseEnded &&
     sinkOk &&
     !unknownLease &&
     !(started && !started.ok) &&
@@ -663,6 +688,7 @@ export async function handleRun({
         policyWouldDeny,
         guardUnavailable,
         workspaceNotSeeded,
+        ...(dependencyNotActive ? { dependencyNotActive } : {}),
         requireApproval,
         policyDigest,
         approver,
@@ -690,6 +716,7 @@ export async function handleRun({
       killInFlight(ids);
     }
     crossLeaseState = brokered.crossLeaseState;
+    dependency = typeof brokered.dependencyNotActive === "string" ? brokered.dependencyNotActive : null;
     receipt = brokered.receipt;
     admission = brokered.admission;
   } else if (!admission) {
@@ -780,6 +807,7 @@ export async function handleRun({
       publishScan,
       publishMismatch: mismatch,
       native: binding,
+      dependency,
     });
     const durable = emitDurable({
       sqliteSink: sink,
@@ -797,7 +825,7 @@ export async function handleRun({
         classified.block_reason,
         admission.policyAdmission.decision,
         admission.policyAdmission.engine,
-        { candidates: started?.candidates, publishScan, egressCause, mismatch, exportPath, unseeded: workspaceNotSeeded, context: envelopeAndTaint(lease) },
+        { candidates: started?.candidates, publishScan, egressCause, mismatch, exportPath, unseeded: workspaceNotSeeded, dependency, context: envelopeAndTaint(lease) },
       ),
     };
   };
