@@ -26,7 +26,18 @@
 //                    Both are refused (409, work_tainted) while `outTainted()`
 //                    names a reason: a session changed the work's files after
 //                    it read outside content, and no approver has cleared that
-//                    taint (shared/work_taint.js).
+//                    taint (shared/work_taint.js). With `outChecked` (the
+//                    catalog's tainted_exits, exit_check.js), a manifest of a
+//                    staged head first has GAS check that generation for its
+//                    purpose; once it passes, that purpose's send of that
+//                    generation goes out under the same taint, and its
+//                    axis.project_out carries the check. A generation never
+//                    changes, so the check holds for what is sent; a head
+//                    without staging has no generation and is never checked.
+//                    `purpose` is "pull", into the developer's checkout, or
+//                    "review", into a new or empty directory (tainted_exits
+//                    review): a review is offered to no receipt, and a pass
+//                    for one is no pass for a pull.
 //   changes(base)    what a pull would bring that differs from lease `base`:
 //                    the list, a clipped diff and a digest (work_changes.js),
 //                    for the approver deciding on that taint, so not refused for it.
@@ -92,6 +103,7 @@ export class ProjectRefused extends Error {
  *   record?: (event: "in"|"out"|"landed", fields: object) => void,
  *   log?: (...a: unknown[]) => void, env?: Record<string, string|undefined>, now?: () => number,
  *   outTainted?: () => string | null,
+ *   outChecked?: ((work: string, generation: number, purpose: "pull"|"review") => Promise<{ pass: boolean, why?: string, record: object } | null>) | null,
  *   onOffered?: (files: Record<string, { sha256: string, size: number, exec: boolean }>) => void,
  *   onKept?: (kept: { path: string, reason: string }[]) => void,
  *   onReceived?: (work: string, dir: string) => void,
@@ -110,6 +122,7 @@ export function createProjectDoor({
   env = process.env,
   now = Date.now,
   outTainted = () => null,
+  outChecked = null,
   onReceived = () => {},
   stagedHead = null,
 }) {
@@ -147,11 +160,46 @@ export function createProjectDoor({
     return work;
   }
 
-  function needOut() {
+  // Per work: the staged head generations GAS's check passed, for a pull or a
+  // review, under the taint outTainted named then
+  // ({ tainted, passed: Map("purpose:generation" -> record) }). A pass for a
+  // review is no pass for a pull. Another taint is checked again.
+  const checked = new Map();
+
+  function passedCheck(work, generation, tainted, purpose) {
+    const c = checked.get(work);
+    return c && c.tainted === tainted && generation !== null ? (c.passed.get(`${purpose}:${generation}`) ?? null) : null;
+  }
+
+  /** The work, unless a taint keeps its files in: then staged head
+   *  `generation` must have passed GAS's check for `purpose`. Returns { work, check }. */
+  function needOut(generation = null, purpose = "pull") {
     const work = need();
     const tainted = outTainted();
-    if (tainted) throw new ProjectRefused("work_tainted", tainted);
-    return work;
+    if (!tainted) return { work, check: null };
+    const check = passedCheck(work, generation, tainted, purpose);
+    if (!check) throw new ProjectRefused("work_tainted", tainted);
+    return { work, check };
+  }
+
+  /** GAS's check of staged head `generation` for a tainted pull or review,
+   *  when the catalog asks for one for that exit; one that does not pass refuses it. */
+  async function checkOut(work, generation, purpose) {
+    const tainted = outTainted();
+    if (!tainted || !outChecked || passedCheck(work, generation, tainted, purpose)) return;
+    let c;
+    try {
+      c = await outChecked(work, generation, purpose);
+    } catch (e) {
+      log(`project: the automatic ${purpose} check of generation ${generation} failed: ${e?.message || e}`);
+      c = { pass: false, why: "the automatic check failed" };
+    }
+    if (!c) return;
+    if (!c.pass) throw new ProjectRefused("work_tainted", `${tainted}. GAS's automatic check of what this ${purpose} would bring did not pass: ${c.why}`);
+    const was = checked.get(work);
+    const entry = was?.tainted === tainted ? was : { tainted, passed: new Map() };
+    entry.passed.set(`${purpose}:${generation}`, c.record);
+    checked.set(work, entry);
   }
 
   /** The staged head's manifest a send reads: of `generation`, the one the
@@ -166,8 +214,9 @@ export function createProjectDoor({
   }
 
   /** Before a send answers: refused as the send would be. */
-  function outReady({ generation } = {}) {
-    stagedFiles(needOut(), generation);
+  function outReady({ generation, purpose = "pull" } = {}) {
+    const staged = stagedFiles(need(), generation);
+    needOut(staged?.generation ?? null, purpose);
   }
 
   async function receive(readable) {
@@ -278,22 +327,33 @@ export function createProjectDoor({
     return state.ready;
   }
 
+  /** A pull's manifest offered `files`: its receipt may name them (landed). */
+  function offer(work, files) {
+    const paths = offered.get(work) ?? new Set();
+    for (const rel of Object.keys(files)) if (paths.size < maxFiles) paths.add(rel);
+    offered.set(work, paths);
+    onOffered(files);
+  }
+
   // Neither walks nor hashes on the event loop: a poll of a large head does not stall the gateway.
-  async function manifest() {
-    const work = needOut();
-    const staged = stagedHead?.(work);
+  async function manifest({ purpose = "pull" } = {}) {
+    const first = need();
+    const staged = stagedHead?.(first);
+    if (staged) await checkOut(first, staged.generation, purpose);
+    // Read again: the check may have waited on DefenseClaw.
+    const { work } = needOut(staged?.generation ?? null, purpose);
+    if (work !== first) throw new ProjectRefused("no_work", "the session's work changed during the pull");
     if (staged) {
-      await recoverImport(work);
       const files = Object.fromEntries(Object.entries(staged.files).filter(([rel]) => mayLeaveWork(rel)));
-      const paths = offered.get(work) ?? new Set();
-      for (const rel of Object.keys(files)) if (paths.size < maxFiles) paths.add(rel);
-      offered.set(work, paths);
-      onOffered(files);
+      if (purpose === "pull") {
+        await recoverImport(work);
+        offer(work, files);
+      }
       return { root: work, lease_id: work, generation: staged.generation, files };
     }
     const lease = await freshHead(work);
     const dir = workspacePath(root, lease);
-    if (lease !== work) await recoverImport(work);
+    if (lease !== work && purpose === "pull") await recoverImport(work);
     const listed = await scanTreeAsync(dir, { keep: (rel) => mayLeaveWork(rel), skipTop: LEASE_OWN, facts: false });
     const files = {};
     const seen = new Set();
@@ -311,10 +371,7 @@ export function createProjectDoor({
       files[rel] = { sha256: f.sha256, size: f.size, exec };
     }
     for (const key of facts.keys()) if (!seen.has(key)) facts.delete(key);
-    const paths = offered.get(work) ?? new Set();
-    for (const rel of Object.keys(files)) if (paths.size < maxFiles) paths.add(rel);
-    offered.set(work, paths);
-    onOffered(files);
+    if (purpose === "pull") offer(work, files);
     return { root: work, lease_id: lease, files };
   }
 
@@ -336,14 +393,23 @@ export function createProjectDoor({
     return workChanges({ baseDir: workspacePath(root, from), headDir: workspacePath(root, lease), baseLease: from, headLease: lease });
   }
 
-  async function send(paths, out, { generation } = {}) {
-    const work = needOut();
-    const staged = stagedFiles(work, generation);
+  async function send(paths, out, { generation, purpose = "pull" } = {}) {
+    const staged = stagedFiles(need(), generation);
+    const { work, check } = needOut(staged?.generation ?? null, purpose);
     const lease = staged ? work : headOf(work);
     const rels = [...new Set(paths)].filter((p) => mayLeaveWork(p) && (!staged || Object.hasOwn(staged.files, p)));
     const from = staged ? (rel) => ({ path: staged.objectPath(staged.files[rel].sha256), exec: Boolean(staged.files[rel].exec) }) : null;
     const sent = await writeFrames(out, staged ? null : workspacePath(root, lease), rels, { from });
-    if (sent.files) record("out", { lease_id: lease, files: sent.files, bytes: sent.bytes, digest: treeDigest(sent.sent) });
+    if (sent.files) {
+      record("out", {
+        lease_id: lease,
+        files: sent.files,
+        bytes: sent.bytes,
+        digest: treeDigest(sent.sent),
+        ...(purpose === "review" ? { purpose } : {}),
+        ...(check ? { auto_check: { ...check, generation: staged.generation } } : {}),
+      });
+    }
     return sent;
   }
 

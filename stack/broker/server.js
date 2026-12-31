@@ -74,7 +74,8 @@ import {
   redeemReceipt,
   redeemService,
 } from "./checks.js";
-import { approvalRecordFromWire, checkTurnApproval, childApproved } from "./approvals.js";
+import { approvalRecordFromWire, checkTurnApproval, childApproved, takeOutsideTool } from "./approvals.js";
+import { listWithdrawals, restoreRow, supersedeWithdrawals, withdrawRow } from "./row_withdrawal.js";
 import { measureStart } from "./attestation.js";
 import { identityFromWire, identityPatch } from "./identity_wire.js";
 import { APPROVER_OPS, BROKER_EVENTS, GATEWAY_OPS, HELPER_OPS, PROXY_OPS, readLines, send } from "./protocol.js";
@@ -98,6 +99,9 @@ function callEnv(own, claimed) {
   for (const key of COMMAND_ID_OVERRIDES) delete out[key];
   return out;
 }
+
+/** The most leases one lease.stopped asks about: a gateway's running calls. */
+const MAX_STOPPED_ASK = 256;
 
 function str(v) {
   return typeof v === "string" && v ? v : null;
@@ -201,6 +205,7 @@ export async function startBroker({
   if (!sink.ok()) throw new Error(`broker: ledger ${dbPath}: ${sink.health().lastError}`);
   let catalog;
   let ledger;
+  let authority = null;
   try {
     ledger = startLedgerChecks({
       sink,
@@ -216,7 +221,7 @@ export async function startBroker({
       log(`ledger: ${e.message || e}`);
     });
     // The manifest's rollback floor is read from the ledger, so the ledger is vouched for first.
-    acceptAuthority(sink, env, log);
+    authority = acceptAuthority(sink, env, log);
     catalog = loadPinnedCatalog(env, { log });
     // What this process grants under: the catalog it verified, narrowed by
     // any later edit of the file (shared/authority_epoch.js). The leases a
@@ -227,6 +232,8 @@ export async function startBroker({
     // are not these is refused in production, recorded otherwise.
     sink.policyVersions = policyTracker(env, { since: sink.latestEvent("axis.policy.changed")?.versions ?? {} });
     sink.rulesAgreement = production ? "refuse" : "record";
+    // A row withdrawal a newer catalog supersedes is lifted before anything is minted.
+    if (catalog) supersedeWithdrawals(sink, { catalog, authority, log: (m) => log(`withdrawal: ${m}`) });
     writers.sweepAuthority(sink, env);
     await measureStart({ sink, env, dbPath, checkpointer: ledger?.checkpointer, production, log, tools: tpmTools });
     await ledger?.checkpointer?.begin();
@@ -257,7 +264,14 @@ export async function startBroker({
       return recorded(() => sink.emit(event)) ? { ok: true } : { ok: false, error: "emit_dropped" };
     },
     device_sample: ({ sample }) => ({ ok: true, result: sink.recordDeviceSample(sample ?? null) }),
-    "lease.get": ({ lease_id }) => ({ ok: true, result: str(lease_id) ? sink.leases()?.get(lease_id) ?? null : null }),
+    "lease.get": ({ lease_id }) => {
+      const store = str(lease_id) ? sink.leases() : null;
+      return { ok: true, result: store?.get(lease_id) ?? null, withdrawn: store?.withdrawnChain?.(lease_id) ?? null };
+    },
+    "lease.stopped": ({ lease_ids }) => ({
+      ok: true,
+      result: Array.isArray(lease_ids) ? sink.leases()?.stoppedAmong(lease_ids.slice(0, MAX_STOPPED_ASK).filter(str)) ?? [] : [],
+    }),
     "grant.get": ({ command_id }) => ({ ok: true, result: sink.publishGrant(str(command_id)) }),
     "push.last": ({ campaign_id, repo, ref }) => ({
       ok: true,
@@ -397,8 +411,13 @@ export async function startBroker({
       ok: true,
       result: writers.outsideAuthority(sink, {
         turn_id: str(args.turn_id), siblings: Array.isArray(args.siblings) ? args.siblings.filter(str) : [],
-        offered: str(args.offered), tool: str(args.tool), tools: Array.isArray(args.tools) ? args.tools : [], env,
+        offered: str(args.offered), tool: str(args.tool), tools: Array.isArray(args.tools) ? args.tools : [],
+        session: str(args.session), taint_ref: args.taint_ref === null ? null : (str(args.taint_ref) ?? ""), env,
       }),
+    }),
+    takeOutsideTool: ({ args = {} }) => ({
+      ok: true,
+      result: takeOutsideTool(sink, { approval_id: str(args.approval_id), session: str(args.session), lease_id: str(args.lease_id) }),
     }),
     webAuthority: ({ args = {} }) => ({
       ok: true,
@@ -505,12 +524,29 @@ export async function startBroker({
     }),
   };
 
+  // A refusal because a catalog row was withdrawn is the broker's to record:
+  // a redeem refusal otherwise reaches only this process's log. The helper's
+  // reply stays {ok, error}: it refuses a reply with any other field
+  // (sandbox-helper/src/broker.rs Reply), so the withdrawal is named here.
+  const rowRefused = (check, msg, out) => {
+    if (!out.withdrawal) return;
+    sink.emit(writers.rowRefusedEvent(check, out.withdrawal, {
+      reason: out.reason,
+      command_id: str(msg.command_id),
+      lease_id: str(msg.lease_id) ?? out.lease_id ?? null,
+      ...(str(msg.session) ? { identity: { session: str(msg.session) } } : {}),
+    }));
+  };
+
   const helper = {
     health: () => ({ ok: true }),
     "receipt.redeem": (msg) => {
       writers.sweepAuthority(sink, env);
       const out = redeemReceipt(sink, msg, { env, ttlS: receiptTtlS });
-      if (!out.ok) log(`receipt ${str(msg.command_id) ?? "?"} refused: ${out.reason}`);
+      if (!out.ok) {
+        log(`receipt ${str(msg.command_id) ?? "?"} refused: ${out.reason}`);
+        rowRefused("receipt.redeem", msg, out);
+      }
       return out.ok
         ? { ok: true, lease_id: out.lease_id, envelope: out.envelope, policy_digest: out.policy_digest }
         : { ok: false, error: out.reason };
@@ -518,13 +554,19 @@ export async function startBroker({
     "harness.redeem": (msg) => {
       writers.sweepAuthority(sink, env);
       const out = redeemHarness(sink, msg, { ttlS: receiptTtlS });
-      if (!out.ok) log(`harness receipt ${str(msg.command_id) ?? "?"} refused: ${out.reason}`);
+      if (!out.ok) {
+        log(`harness receipt ${str(msg.command_id) ?? "?"} refused: ${out.reason}`);
+        rowRefused("harness.redeem", msg, out);
+      }
       return out.ok ? { ok: true, lease_id: out.lease_id } : { ok: false, error: out.reason };
     },
     "service.redeem": (msg) => {
       writers.sweepAuthority(sink, env);
       const out = redeemService(sink, msg, { env, ttlS: receiptTtlS });
-      if (!out.ok) log(`service receipt ${str(msg.command_id) ?? "?"} refused: ${out.reason}`);
+      if (!out.ok) {
+        log(`service receipt ${str(msg.command_id) ?? "?"} refused: ${out.reason}`);
+        rowRefused("service.redeem", msg, out);
+      }
       return out.ok ? { ok: true, lease_id: out.lease_id, policy_digest: out.policy_digest } : { ok: false, error: out.reason };
     },
   };
@@ -538,7 +580,7 @@ export async function startBroker({
       time: Date.now() / 1000,
       check_id: `chk_${randomBytes(12).toString("hex")}`,
       kind,
-      stage: msg.stage === "effect" || kind === "file" || kind === "sql" || kind === "mail" ? "effect" : "issue",
+      stage: kind === "mail" && msg.stage === "hold" ? "hold" : msg.stage === "effect" || kind === "file" || kind === "sql" || kind === "mail" ? "effect" : "issue",
       purpose: str(msg.purpose),
       command_id: str(msg.command_id),
       grant_id: str(msg.grant_id),
@@ -548,6 +590,7 @@ export async function startBroker({
       ...(out.turn_over?.length ? { turn_over: out.turn_over } : {}),
       ok: out.ok,
       reason: out.reason ?? null,
+      ...(out.withdrawal ? { withdrawal: out.withdrawal } : {}),
       // The leases a yes was given on: a fetch or a pull request has no grant to find them by.
       ...(out.ok && out.leases ? { leases: out.leases } : {}),
       ...authorityAt(sink),
@@ -559,9 +602,9 @@ export async function startBroker({
     if (!out.ok) {
       const what = str(msg.command_id) ?? str(msg.approval_id) ?? str(msg.grant_id) ?? str(msg.lease_id) ?? "?";
       log(`${kind} ${str(msg.purpose) ?? str(msg.server) ?? ""} ${what} refused: ${out.reason}`);
-      return { ok: false, error: out.reason, check_id: row.check_id };
+      return { ok: false, error: out.reason, check_id: row.check_id, ...(out.withdrawal ? { withdrawal: out.withdrawal } : {}) };
     }
-    return { ok: true, check_id: row.check_id, checked_at: row.time };
+    return { ok: true, check_id: row.check_id, checked_at: row.time, stage: row.stage };
   };
 
   const proxy = {
@@ -602,6 +645,20 @@ export async function startBroker({
       }
       return { ok: true, approval_id: out.approval.approval_id, expires_at: out.approval.expires_at };
     },
+    "row.withdraw": (msg) => {
+      if (!catalog) return { ok: false, error: "no_catalog" };
+      const out = withdrawRow(sink, msg, { loaded: catalog, authority, production });
+      log(out.ok
+        ? `row ${out.withdrawal.label} withdrawn (${out.withdrawal.withdrawal_id}) by ${out.withdrawal.approver}${out.replay ? ", replay" : ""}`
+        : `row ${str(msg.label) ?? "?"} not withdrawn: ${out.error}`);
+      return out;
+    },
+    "row.restore": (msg) => {
+      const out = restoreRow(sink, msg, { production });
+      log(out.ok ? `row ${out.withdrawal.label} restored (${out.withdrawal.withdrawal_id})` : `row ${str(msg.label) ?? "?"} not restored: ${out.error}`);
+      return out;
+    },
+    "row.list": () => listWithdrawals(sink),
   };
 
   const conns = new Set();

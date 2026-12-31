@@ -167,6 +167,9 @@ export function describeHold(held) {
       `${DECIDES[who](held.approval_id)}; once it is approved, make the same call again; ${AFTER}`
     );
   }
+  if (held.state === "row_withdrawn") {
+    return `${asked}, but an operator withdrew the catalog row ${held.withdrawal?.label ?? held.category} for every session (withdrawal ${held.withdrawal?.withdrawal_id ?? "?"}), so no lease is granted for it: do not retry; tell the user, who can ask an approver to restore the row`;
+  }
   const by = held.decided_by ? ` by ${held.decided_by}` : "";
   const why = {
     no_approver: "which needs an approver's decision, and no approver service is set",
@@ -292,11 +295,17 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   }
   if (blockReason === BLOCK_REASON.dependency_not_active) {
     return say("[blocked] dependency not active", {
-      why: `this lease holds work from a lease that was stopped${extra.dependency ? ` (${extra.dependency})` : ""}, so nothing runs on it again; with staging, the developer discards the staging that holds that work at the session door and then sends the next message, which starts from what was released; without staging an operator can start new work (AXIS_NEW_WORK)`,
+      why: `this lease holds work from a lease that was stopped, or whose catalog row an operator withdrew${extra.dependency ? ` (${extra.dependency})` : ""}, so nothing runs on it again; with staging, the developer discards the staging that holds that work at the session door and then sends the next message, which starts from what was released; without staging an operator can start new work (AXIS_NEW_WORK)`,
     });
   }
   if (blockReason === BLOCK_REASON.dependency_limit) {
     return say("[blocked] dependency limit", { why: DEPENDENCY_LIMIT_WHY });
+  }
+  if (blockReason === BLOCK_REASON.row_withdrawn) {
+    const w = extra.withdrawal;
+    return say(`[blocked] row withdrawn${w?.label ? ` (${w.label}, withdrawal ${w.withdrawal_id})` : ""}`, {
+      why: "an operator withdrew the catalog row this lease was granted under, for every session; it does not run again and is not admitted again under that row. Do not retry: tell the developer",
+    });
   }
   if (blockReason === BLOCK_REASON.authority_changed) {
     return say("[blocked] authority changed", {
@@ -433,6 +442,7 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   issueTicket?: (handle: string) => Promise<{ok: boolean, ticket?: string, reason?: string}>,
  *   syncLease?: (leaseId: string) => Promise<object>,
  *   resultBodies?: boolean,
+ *   resultNote?: string | null,
  *   argvRedacted?: string[] | null,
  *   toolName?: string,
  *   shell?: string | null,
@@ -442,7 +452,8 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   timeoutMs?: number | null,
  *   installTool?: string | null,
  * }} args
- *   resultBodies false returns exit and hashes to the agent, not the output.
+ *   resultBodies false returns exit and hashes to the agent, not the output,
+ *   and resultNote (axis.js withheldNote), which says why.
  *   A file tool call (file_tools.js) brings the argv the ledger records for it
  *   (its tool and arguments, contents as digests), its tool's name, and its
  *   shell form, where its paths are written out; a run call records its
@@ -495,6 +506,7 @@ export async function handleRun({
   issueTicket = null,
   syncLease = null,
   resultBodies = true,
+  resultNote = null,
   argvRedacted: recordedArgv = null,
   toolName = "run",
   shell = null,
@@ -825,7 +837,7 @@ export async function handleRun({
         classified.block_reason,
         admission.policyAdmission.decision,
         admission.policyAdmission.engine,
-        { candidates: started?.candidates, publishScan, egressCause, mismatch, exportPath, unseeded: workspaceNotSeeded, dependency, context: envelopeAndTaint(lease) },
+        { candidates: started?.candidates, publishScan, egressCause, mismatch, exportPath, unseeded: workspaceNotSeeded, dependency, context: envelopeAndTaint(lease), withdrawal: admission.policyAdmission.withdrawal },
       ),
     };
   };
@@ -1028,7 +1040,7 @@ export async function handleRun({
       result,
       durable,
       receipt,
-      mcpText: formatToolResult(result, { bodies: resultBodies }),
+      mcpText: formatToolResult(result, { bodies: resultBodies, note: resultNote }),
     };
   }
 
@@ -1143,6 +1155,23 @@ export async function handleRun({
           : 0,
     });
     if (!mintedGrant.ok) {
+      if (mintedGrant.withdrawal && (mintedGrant.reason === "row_withdrawn" || mintedGrant.reason === "writer_row_withdrawn")) {
+        admission = {
+          run: false,
+          decision: "block",
+          outcome: "not_run",
+          block_reason: BLOCK_REASON.row_withdrawn,
+          policyAdmission: buildPolicyAdmission({
+            decision: ADMISSION_DECISION.refuse,
+            reason: mintedGrant.reason,
+            policy_digest: admission.policyAdmission?.policy_digest ?? null,
+            approver: admission.policyAdmission?.approver ?? null,
+            evidence: admission.policyAdmission?.evidence ?? [],
+            withdrawal: mintedGrant.withdrawal,
+          }),
+        };
+        return emitBlocked(classifyToolCall({ admitted: false, blockReason: BLOCK_REASON.row_withdrawn, result: null }), { lease });
+      }
       if (isPublishLivenessReason(mintedGrant.reason)) {
         const reason = mintedGrant.reason;
         admission = {
@@ -1228,7 +1257,7 @@ export async function handleRun({
       receipt,
       // The commit GAS built and pushed, not the workspace's HEAD: open_pull_request takes this one.
       mcpText:
-        formatToolResult(result, { bodies: resultBodies }) +
+        formatToolResult(result, { bodies: resultBodies, note: resultNote }) +
         (result.code === 0 ? `\n[GAS pushed commit ${grant.commit_sha} to ${grant.ref} on ${grant.repo}.]` : ""),
     };
   }
@@ -1298,6 +1327,6 @@ export async function handleRun({
     durable,
     receipt,
     outside,
-    mcpText: failedRunText(formatToolResult(result, { bodies: resultBodies }), result, { ...ranUnder, installTool }, outside),
+    mcpText: failedRunText(formatToolResult(result, { bodies: resultBodies, note: resultNote }), result, { ...ranUnder, installTool }, outside),
   };
 }

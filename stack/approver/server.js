@@ -7,7 +7,8 @@
 //   gateway socket  the gateway submits held turns and held commands and
 //                   waits. It can only request; approve/deny/stop are
 //                   refused here.
-//   admin socket    humans (gas-approve) list, approve, deny, and stop.
+//   admin socket    humans (gas-approve) list, approve, deny, and stop, and
+//                   withdraw or restore a catalog row for every session.
 //
 // Which principal can reach which socket is decided by file ownership and
 // mode (see platforms/halo/install_approver.sh), not by anything a client
@@ -23,8 +24,12 @@
 // the approval on the approver's own broker socket: the broker mints the
 // approved turn lease (a plan's under the envelope it needs) and its
 // approval-needing catalog children against that record, not against what
-// the gateway says (broker/approvals.js). A record the broker refuses fails
-// the approve and the request stays pending.
+// the gateway says (broker/approvals.js). An outside call held because no row
+// of its turn grants the tool is recorded the same way, with the row and the
+// taint it was asked under: once the gateway that asked takes the yes, the
+// broker grants that tool under the session's turn leases. It is asked for
+// only as long as the gateway waits (wait_s). A record the broker refuses
+// fails the approve and the request stays pending.
 //
 // Gateway protocol (JSON lines):
 //   -> {op:"request", approval:{approval_id, session, turn, envelope, category, labels, held_lease_id, ...}}
@@ -120,6 +125,12 @@
 //      need a written reason. Only once the gateway confirms the hold does
 //      it invalidate earlier pending releases. Releases asked under a hold
 //      stay pending when it is lifted.
+//   -> {op:"withdraw_row", label, approver?, reason}   -> {op:"restore_row", label, withdrawal_id?, approver?, reason}
+//                         <- {type:"row_withdrawn"|"row_restored", withdrawal, replay} | {type:"error", error}
+//   -> {op:"rows"}        <- {type:"rows", withdrawals}
+//      With rowAuthority: withdraw a catalog row for every session at once,
+//      on the broker (broker/row_withdrawal.js), or restore it; both need a
+//      written reason. Answered once the broker has recorded it, or refused.
 // clear_taint, on a tainted held turn or plan, also lifts the session's taint
 // until the next result that taints; it needs a written reason, which goes to
 // the gateway's ledger and this log. The approve is answered once the gateway
@@ -164,7 +175,7 @@ import { isHeadSha, pullRequestDigest, pullRequestTextRefusal } from "../shared/
 import { FETCH_LIMITS } from "../shared/web_fetch.js";
 import { APPROVAL_LABELS, ASKED_CHARS, LABEL_CHARS, labelsWhole, outsideCallDigest, readLines, send } from "./protocol.js";
 
-const ADMIN_OPS = new Set(["list", "show", "files", "page", "approve", "deny", "answer", "stop", "hold", "unhold"]);
+const ADMIN_OPS = new Set(["list", "show", "files", "page", "approve", "deny", "answer", "stop", "hold", "unhold", "withdraw_row", "restore_row", "rows"]);
 const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages", "service", "pull_request", "release", "outside_call"]);
 const SERVICE_ID_RE = /^[a-z0-9-]{1,64}$/;
 const SERVICE_ENV = 16;
@@ -416,7 +427,10 @@ const MIN_CLEAR_REASON = 8;
 // plan, whatever it needs: the broker asks for an approver whenever the
 // turn's catalog row needs approval, even for an ExecuteLocal plan.
 // A pull request too: the credential proxy opens it only on that record.
-const brokerAuthorizes = (a) => a?.kind === "turn" || a?.kind === "plan" || a?.kind === "pull_request";
+// An outside call held because no row of its turn grants the tool adds the
+// tool for the session, so the broker records it; a held destination does not.
+const brokerAuthorizes = (a) =>
+  a?.kind === "turn" || a?.kind === "plan" || a?.kind === "pull_request" || (a?.kind === "outside_call" && a.call?.reason === "not_in_row");
 
 // What approving a plan, a pull request or a held release takes (plan_digest
 // on the wire): the digest of all of it, which only show gives; a release's
@@ -478,6 +492,7 @@ function listen(server, path, gid = null) {
  *   requesterSocket?: string|null, requesterGid?: number|null,
  *   selfApprove?: string, profile?: "dev"|"production", gatewayUid?: number|null,
  *   recordApproval?: ((record: object) => Promise<{ ok: boolean, error?: string }>)|null,
+ *   rowAuthority?: ((op: "withdraw"|"restore"|"list", msg: object) => Promise<{ ok: boolean, error?: string }>)|null,
  *   clearReportS?: number, stopReportS?: number,
  *   now?: () => number, log?: Function }} opts
  *   The gids set each socket's group (mode 0660): the gateway's group on the
@@ -486,7 +501,10 @@ function listen(server, path, gid = null) {
  *   the kernel (shared/peercred.js); lookupAccount names its uid. The
  *   requester socket needs readPeer: there, who asks is all that decides.
  *   recordApproval records a turn's or a plan's approval with the broker
- *   before the gateway hears of it, whoever approved it.
+ *   before the gateway hears of it, whoever approved it. rowAuthority asks
+ *   the broker to withdraw a catalog row for every session, restore it, or
+ *   list the withdrawals (broker/row_withdrawal.js), as the approver the
+ *   kernel named on the admin socket; the requester socket cannot.
  */
 export async function startApprover({
   gatewaySocket,
@@ -505,6 +523,7 @@ export async function startApprover({
   readPeer = null,
   lookupAccount = accountForUid,
   recordApproval = null,
+  rowAuthority = null,
   now = () => Date.now(),
   log = () => {},
 }) {
@@ -787,7 +806,22 @@ export async function startApprover({
     p.recording = true;
     let out;
     try {
-      out = await recordApproval({
+      out = await recordApproval(p.approval.kind === "outside_call" ? {
+        approval_id: id,
+        kind: "outside_tool",
+        session: p.approval.session,
+        turn: p.approval.turn,
+        held_lease_id: p.approval.call.lease_id,
+        category: p.approval.call.row,
+        tool: p.approval.call.tool_id,
+        row_digest: p.approval.call.row_digest ?? null,
+        taint_ref: p.approval.call.taint_ref ?? null,
+        approver: who.name,
+        approver_uid: who.uid,
+        approver_source: who.source,
+        approver_role: who.role ?? "approver",
+        decided_at: now() / 1000,
+      } : {
         approval_id: id,
         kind: p.approval.kind,
         session: p.approval.session,
@@ -934,6 +968,11 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: "an outside approval needs its complete action and digest" });
       return;
     }
+    // A yes that is to count in a tainted session is given on the taint shown.
+    if (kind === "outside_call" && a.call.taint_ref && !taintOf(a.taint)) {
+      send(socket, { type: "error", approval_id: id, error: "an outside approval in a tainted session needs its taint" });
+      return;
+    }
     if (kind === "command" && !(typeof a.command === "string" && a.command)) {
       send(socket, { type: "error", approval_id: id, error: "a held command needs its command" });
       return;
@@ -1000,6 +1039,8 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: `a service approval needs its id, its whole command (at most ${COMMAND_CHARS} characters) and its env whole` });
       return;
     }
+    // An outside call's gateway gives up after wait_s: an answer after that would count for nothing.
+    const waitS = kind === "outside_call" && Number.isFinite(a.wait_s) && a.wait_s > 0 ? Math.min(timeoutS, a.wait_s) : timeoutS;
     const approval = {
       approval_id: id,
       kind,
@@ -1083,9 +1124,9 @@ export async function startApprover({
           }
         : {}),
       requested_at: now() / 1000,
-      expires_at: now() / 1000 + timeoutS,
+      expires_at: now() / 1000 + waitS,
     };
-    const timer = setTimeout(() => decide(id, "expired", null, "timeout"), timeoutS * 1000);
+    const timer = setTimeout(() => decide(id, "expired", null, "timeout"), waitS * 1000);
     timer.unref?.();
     pending.set(id, { approval, socket, timer, pages: new Map(), pagedBytes: 0, pagesDropped: 0 });
     // The log keeps digests: never a plan's text, a question or its options.
@@ -1246,6 +1287,45 @@ export async function startApprover({
         };
         record(hold);
         collectHold(hold, [...gatewayConns].filter((c) => send(c, hold)), (out) => send(socket, out), confirmed);
+        return;
+      }
+      case "withdraw_row":
+      case "restore_row": {
+        const who = approverOf(msg, peer);
+        if (who.error) return send(socket, { type: "error", error: who.error });
+        if (!rowAuthority) return send(socket, { type: "error", error: "this approver has no broker to withdraw rows with (APPROVER_BROKER_SOCKET)" });
+        const label = str(msg.label, 128);
+        if (!label) return send(socket, { type: "error", error: `${msg.op} needs the row's label` });
+        const reason = str(msg.reason, 500)?.trim() ?? "";
+        if (reason.length < MIN_CLEAR_REASON) {
+          return send(socket, { type: "error", error: `${msg.op.replace("_", "-")} needs a written reason (at least ${MIN_CLEAR_REASON} characters)` });
+        }
+        const withdraw = msg.op === "withdraw_row";
+        const ask = {
+          label,
+          withdrawal_id: withdraw ? `wd-${randomUUID()}` : str(msg.withdrawal_id, 128),
+          reason,
+          approver: who.name,
+          approver_uid: who.uid,
+          approver_source: who.source,
+          approver_role: "approver",
+          at: now() / 1000,
+        };
+        record({ type: msg.op, ...ask });
+        rowAuthority(withdraw ? "withdraw" : "restore", ask).then(
+          (reply) => send(socket, reply?.ok
+            ? { type: withdraw ? "row_withdrawn" : "row_restored", withdrawal: reply.withdrawal ?? null, replay: reply.replay === true }
+            : { type: "error", error: `the broker refused: ${reply?.error ?? "no reply"}` }),
+          (e) => send(socket, { type: "error", error: `the broker could not be asked: ${e?.message ?? e}` }),
+        );
+        return;
+      }
+      case "rows": {
+        if (!rowAuthority) return send(socket, { type: "error", error: "this approver has no broker to ask (APPROVER_BROKER_SOCKET)" });
+        rowAuthority("list", {}).then(
+          (reply) => send(socket, reply?.ok ? { type: "rows", withdrawals: reply.withdrawals ?? [] } : { type: "error", error: `the broker refused: ${reply?.error ?? "no reply"}` }),
+          (e) => send(socket, { type: "error", error: `the broker could not be asked: ${e?.message ?? e}` }),
+        );
         return;
       }
       default:

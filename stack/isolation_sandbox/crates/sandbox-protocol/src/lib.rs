@@ -23,7 +23,7 @@ pub mod service;
 pub mod terminal;
 
 pub use control::*;
-pub use framing::{read_json_line, write_json_line};
+pub use framing::{read_json_line, write_json_line, FrameReader};
 pub use runner::*;
 pub use service::*;
 pub use terminal::*;

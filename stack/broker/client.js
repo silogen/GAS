@@ -233,6 +233,10 @@ export class BrokerRemote {
     return this.#write("outsideAuthority", { args })?.result ?? null;
   }
 
+  takeOutsideTool(args) {
+    return this.#write("takeOutsideTool", { args })?.result ?? { ok: false, reason: "store_unavailable" };
+  }
+
   webAuthority(args) {
     return this.#write("webAuthority", { args })?.result ?? null;
   }
@@ -389,7 +393,21 @@ export class RemoteLedger {
   }
 
   leases() {
-    return { get: (lease_id) => (lease_id ? this.call("lease.get", { lease_id })?.result ?? null : null) };
+    const read = (lease_id) => (lease_id ? this.call("lease.get", { lease_id }) : null);
+    const withdrawnChain = (lease_id) => read(lease_id)?.withdrawn ?? null;
+    return {
+      get: (lease_id) => read(lease_id)?.result ?? null,
+      withdrawnChain,
+      withdrawnLease: (lease_id) => {
+        const hit = withdrawnChain(lease_id);
+        return hit?.lease_id === lease_id ? hit.withdrawal : null;
+      },
+      stoppedAmong: (lease_ids) => {
+        if (!lease_ids?.length) return [];
+        const stopped = this.call("lease.stopped", { lease_ids })?.result;
+        return Array.isArray(stopped) ? stopped : [];
+      },
+    };
   }
 
   publishGrant(command_id) {
@@ -521,4 +539,20 @@ export function brokerApprovalRecorderFromEnv(env = process.env, { production = 
   if (production && uid === null) throw new Error("GAS_BROKER_UID unset");
   const ask = brokerChecker({ socketPath, uid });
   return (record) => ask({ op: "approval.record", ...record });
+}
+
+/** The same socket for an approver's row withdrawals (broker/row_withdrawal.js):
+ *  op withdraw | restore | list. Null where brokerApprovalRecorderFromEnv is. */
+export function brokerRowsFromEnv(env = process.env, { production = false } = {}) {
+  const socketPath = String(env.APPROVER_BROKER_SOCKET || "").trim();
+  if (!socketPath) {
+    if (production) throw new Error("APPROVER_BROKER_SOCKET unset");
+    return null;
+  }
+  const rawUid = String(env.GAS_BROKER_UID || "").trim();
+  const uid = rawUid === "" ? null : Number(rawUid);
+  if (uid !== null && !Number.isInteger(uid)) throw new Error(`GAS_BROKER_UID ${rawUid} is not a uid`);
+  if (production && uid === null) throw new Error("GAS_BROKER_UID unset");
+  const ask = brokerChecker({ socketPath, uid });
+  return (op, msg = {}) => ask({ ...msg, op: `row.${op}` });
 }

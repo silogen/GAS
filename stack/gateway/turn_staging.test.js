@@ -17,6 +17,7 @@ import { createHash } from "node:crypto";
 import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,6 +32,7 @@ import { createUnifiedGateway } from "./unified_server.js";
 import { askSessionDoor, projectStaging, projectStagingAction } from "./session_door.js";
 import { createStagingPlane, STAGING_APPLY_SCRIPT, stagingApplySpec } from "./staging_plane.js";
 import { retireLeaseCone, stagingAuthority } from "./tool_plane/broker.js";
+import { brokerApprovalRecorderFromEnv, brokerRowsFromEnv } from "../broker/client.js";
 import { startBrokerProcess } from "../broker/test_support.js";
 import { pullInto, readFrames } from "../shared/project_tree.js";
 import { selfApprovable, startApprover } from "../approver/server.js";
@@ -124,13 +126,18 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, ap
   const dir = await mkdtemp(join(tmpdir(), "uni-staging-"));
   const ipc = (name) => (process.platform === "win32" ? `\\\\.\\pipe\\gas-staging-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`));
   const sockets = { gateway: ipc("gw"), admin: ipc("admin") };
-  const approverService = approver
-    ? await startApprover({ gatewaySocket: sockets.gateway, adminSocket: sockets.admin, timeoutS: 30, logPath: join(dir, "decisions.jsonl") })
-    : null;
   const admin = (msg) => requestOnce(sockets.admin, { approver: "bob", ...msg });
   const catalogPath = join(dir, "catalog.json");
   await writeFile(catalogPath, JSON.stringify(catalog));
-  const broker = brokerTest ? await startBrokerProcess(brokerTest, { AXIS_CATALOG: catalogPath }) : null;
+  const broker = brokerTest ? await startBrokerProcess(brokerTest, { AXIS_CATALOG: catalogPath }, { approver: approver === "broker" }) : null;
+  // approver: "broker" records each approval, and withdraws rows, on the broker's approver socket.
+  const onBroker = approver === "broker" ? { APPROVER_BROKER_SOCKET: broker.env.BROKER_APPROVER_SOCKET } : null;
+  const approverService = approver
+    ? await startApprover({
+        gatewaySocket: sockets.gateway, adminSocket: sockets.admin, timeoutS: 30, logPath: join(dir, "decisions.jsonl"),
+        ...(onBroker ? { recordApproval: brokerApprovalRecorderFromEnv(onBroker), rowAuthority: brokerRowsFromEnv(onBroker) } : {}),
+      })
+    : null;
   const jev = join(dir, "jev.json");
   await writeFile(jev, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(Object.entries(noul).map(([k, v]) => [k, { noul: v }])) }));
   const env = {
@@ -276,11 +283,13 @@ test("sandbox: a publish row's change commits, an unnamed run goes to the local 
     assert.equal(headFile("src/a.txt"), null, "not on the head before a release");
 
     const read = await call("run", { command: "read src/a.txt" });
-    // A catalog row's result comes back as digests.
-    assert.ok(read.includes(`[stdout_sha256 ${sha256("from dev\n")}]`), "the local row's lease was brought up to the staging");
+    // Testing reads nothing Development cannot, so its output comes back.
+    assert.match(read, /^from dev\n/, "the local row's lease was brought up to the staging");
+    assert.doesNotMatch(read, /output hidden|stdout_sha256/);
     const ran = events("axis.toolcall").at(-1);
     assert.equal(ran.lease_id, testing);
     assert.deepEqual(ran.route, { by: "routed", label: "Testing" });
+    assert.deepEqual(ran.output, { to_model: "shown", by: "read_scope" }, "a local row's copy comes from the same head as the publish row's");
     const up = events("axis.staging.bring_up").find((e) => e.lease_id === testing && e.writes === 1);
     assert.equal(up.via, "inbox");
     assert.ok(helper.calls.some((c) => c.op === "exec" && / -I -S -B -c '.*' inbox\/staging\/\S+$/s.test(c.command)));
@@ -293,7 +302,7 @@ test("sandbox: a publish row's change commits, an unnamed run goes to the local 
     assert.equal(events("axis.staging.undo").at(-1).via, "inbox");
     assert.equal(events("axis.staging.undo").at(-1).lease_id, testing);
     const reread = await call("run", { command: "read src/a.txt" });
-    assert.ok(reread.includes(`[stdout_sha256 ${sha256("from dev\n")}]`), "the undo wrote the staging's version back in the sandbox");
+    assert.match(reread, /^from dev\n/, "the undo wrote the staging's version back in the sandbox");
 
     const released = await call("release");
     assert.match(released, /^released: 1 file\(s\) are now the work's head \(generation 1\)/);
@@ -494,6 +503,32 @@ test("sandbox, with the broker: an open service ends when the work its lease hol
     assert.deepEqual(closed()[1], [testing, "lease_ended"]);
     assert.equal(helper.calls.filter((c) => c.op === "stop_service").length, 2);
   }, { brokerTest: t, door: true, approver: true, catalog, extraEnv: { GAS_SERVICE_PORTS: "on" } });
+});
+
+test("sandbox, with the broker: an open service ends when the catalog row of its lease is withdrawn, though the lease stays ACTIVE", async (t) => {
+  const catalog = { ...CATALOG, rows: CATALOG.rows.map((r) => (r.label === "Testing" ? { ...r, egress: [{ audience: "services", scopes: [] }] } : r)) };
+  await world(async ({ gw, call, events, admin, helper }) => {
+    const until = async (what, ms = 10_000) => {
+      for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) {
+        const got = await what();
+        if (got) return got;
+      }
+      return null;
+    };
+    await gw.classifyRequest(newTurn("run the tests"));
+    const lease = gw.identity.turnLeaseId;
+    assert.equal((await gw.runTool("write app.py one")).ran, true);
+    const answer = call("open_service", { service_id: "web", command: "serve" });
+    const asked = await until(async () => (await admin({ op: "list" })).pending.find((p) => p.kind === "service"));
+    assert.equal((await admin({ op: "approve", approval_id: asked.approval_id })).type, "ok");
+    assert.match(await answer, /^Service web is running/);
+    assert.equal((await admin({ op: "withdraw_row", label: "Testing", reason: "credential leak suspected" })).type, "row_withdrawn");
+    assert.equal(gw.sink.leases().get(lease).state, "ACTIVE");
+    const closed = () => events("axis.service_close");
+    assert.ok(await until(() => closed().length), "at the service's next check");
+    assert.deepEqual([closed()[0].service.lease_id, closed()[0].service.reason], [lease, "lease_ended"]);
+    assert.equal(helper.calls.filter((c) => c.op === "stop_service").length, 1);
+  }, { brokerTest: t, door: true, approver: "broker", catalog, noul: { Investigation: 0.1, Testing: 0.95, Development: 0.1 }, extraEnv: { GAS_SERVICE_PORTS: "on" } });
 });
 
 test("host AXIS: once the work is revoked, the agent's release is refused and the head does not move", async () => {
@@ -848,6 +883,115 @@ test("host AXIS: under dev, without an approver, a tainted release waits for the
     assert.equal(gw.pullTainted(), null, "the developer can pull it");
     assert.match(await call("run", { command: "read a.txt", authority: "Development" }), /\[staging\] the developer alice approved release/);
   }, { sandbox: false });
+});
+
+/** A world whose catalog leaves a tainted release to GAS's own checks, with a
+ *  DefenseClaw that answers `dc.action` and keeps what it was given. */
+async function withAutoRelease(fn, { approver = false } = {}) {
+  const dc = { action: "allow", screened: [] };
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      if (req.method !== "POST" || req.url !== "/api/v1/inspect/tool") return res.writeHead(404).end();
+      dc.screened.push(body);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ action: dc.action, raw_action: dc.action, severity: dc.action === "allow" ? "NONE" : "HIGH", mode: "action" }));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const tokens = mkdtempSync(join(tmpdir(), "dc-token-"));
+  writeFileSync(join(tokens, "token"), randomUUID(), { mode: 0o600 });
+  try {
+    await world((w) => fn({ ...w, dc }), {
+      sandbox: false,
+      approver,
+      catalog: { ...CATALOG, tainted_exits: { release: "auto_check" } },
+      extraEnv: { DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_SESSION: "off", DEFENSECLAW_URL: `http://127.0.0.1:${server.address().port}`, DEFENSECLAW_TOKEN_FILE: join(tokens, "token") },
+    });
+  } finally {
+    await new Promise((r) => server.close(r));
+    rmSync(tokens, { recursive: true, force: true });
+  }
+}
+
+test("tainted_exits release auto_check: a tainted release DefenseClaw and the publish scan pass lands in the call and keeps the taint; one they do not waits for the developer", async () => {
+  await withAutoRelease(async ({ gw, call, headFile, events, dc }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    gw.identity.taint = { ...TAINT };
+    assert.match(await call("run", { command: "write a.txt from the page", authority: "Development" }), /committed 1 file/);
+    const before = dc.screened.length;
+    assert.doesNotMatch(await call("release"), /awaiting_approval/);
+    assert.ok(dc.screened.slice(before).some((b) => b.includes("from the page")), "DefenseClaw read what the release adds");
+    assert.equal(headFile("a.txt"), "from the page\n");
+    assert.notEqual(gw.pullTainted(), null, "the taint stays: a release is not a pull");
+    const landed = events("axis.staging.release").at(-1);
+    assert.deepEqual([landed.auto_check?.pass, landed.auto_check?.files], [true, 1]);
+    await assert.rejects(gw.projectDoor.manifest(), (e) => e.code === "work_tainted" && !/automatic check/.test(e.message), "a pull is left to a person");
+    const reviewed = await gw.projectDoor.manifest({ purpose: "review" });
+    assert.equal(reviewed.files["a.txt"]?.size, "from the page\n".length, "a review into a new directory is checked unattended");
+    assert.throws(() => gw.projectDoor.outReady({ generation: reviewed.generation }), (e) => e.code === "work_tainted", "its pass is no pass for a pull");
+
+    assert.match(await call("run", { command: "write b.txt from the page", authority: "Development" }), /committed 1 file/);
+    dc.action = "block";
+    assert.match(await call("release"), /^awaiting_approval:/);
+    assert.equal(headFile("b.txt"), null);
+    assert.equal(events("axis.staging.release_held").at(-1).auto_check?.pass, false);
+
+    // The developer is shown a.txt too: no person saw it reach the head.
+    const door = gw.projectDoor.staging;
+    const id = door.status().stagings.find((s) => s.files.includes("b.txt")).id;
+    const shown = door.showRelease(id);
+    assert.deepEqual([shown.files, shown.base_generation], [["a.txt", "b.txt"], 0]);
+    assert.match(shown.text, /since generation 0, the head as a person last approved it/);
+    const r = door.decideRelease(id, { decision: "approved", digest: shown.digest, by: "alice" });
+    assert.deepEqual([r.outcome, r.cleared_taint], ["released", true]);
+    assert.equal(gw.pullTainted(), null, "approved having seen both, the developer can pull them");
+  });
+});
+
+test("tainted_exits release auto_check, with an approver: the approver is shown what the automatic check let onto the head too, and approves both by one digest", async () => {
+  await withAutoRelease(async ({ gw, call, headFile, events, admin, dc }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    gw.identity.taint = { ...TAINT };
+    assert.match(await call("run", { command: "write a.txt from the page", authority: "Development" }), /committed 1 file/);
+    assert.doesNotMatch(await call("release"), /awaiting_approval/);
+    assert.match(await call("run", { command: "write b.txt from the page", authority: "Development" }), /committed 1 file/);
+    dc.action = "block";
+    const id = /approval ([0-9a-f-]+)\)/.exec(await call("release"))[1];
+
+    const shown = (await admin({ op: "show", approval_id: id })).approval;
+    assert.deepEqual([shown.changes.files.map((f) => f.path), shown.changes.base_generation], [["a.txt", "b.txt"], 0]);
+    assert.match(shown.changes.diff, /a\.txt[\s\S]*b\.txt/);
+    const files = (await admin({ op: "files", approval_id: id })).pending;
+    assert.deepEqual(files.map((f) => f.path), ["a.txt", "b.txt"], "each file's whole diff can be read");
+    assert.equal(events("axis.staging.release_held").at(-1).changes_digest, shown.changes.digest);
+    assert.equal(events("axis.approval.pending").at(-1).approval.changes.base_generation, 0);
+
+    assert.equal((await admin({ op: "approve", approval_id: id, plan_digest: shown.changes.digest })).type, "ok");
+    await gw.approvalsSettled();
+    assert.equal(headFile("b.txt"), "from the page\n");
+    const landed = events("axis.staging.release").at(-1);
+    assert.deepEqual([landed.changes_digest, landed.cleared_taint], [shown.changes.digest, true]);
+    assert.equal(gw.pullTainted(), null, "approved having seen both, the developer can pull them");
+  }, { approver: true });
+});
+
+test("tainted_exits release auto_check, with an approver: a held release that only undoes an automatic one is shown by itself, and can be approved", async () => {
+  await withAutoRelease(async ({ gw, call, headFile, admin, env }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    gw.identity.taint = { ...TAINT };
+    assert.match(await call("run", { command: "write a.txt from the page", authority: "Development" }), /committed 1 file/);
+    assert.doesNotMatch(await call("release"), /awaiting_approval/);
+    await admin({ op: "hold", session: env.AXIS_SESSION, reason: "look first" });
+    assert.match(await call("run", { command: "remove a.txt", authority: "Development" }), /committed 1 file/);
+    const id = /approval ([0-9a-f-]+)\)/.exec(await call("release"))[1];
+    const shown = (await admin({ op: "show", approval_id: id })).approval;
+    assert.deepEqual([shown.changes.counts, shown.changes.base_generation], [{ added: 0, modified: 0, deleted: 1 }, null]);
+    assert.equal((await admin({ op: "approve", approval_id: id, plan_digest: shown.changes.digest })).type, "ok");
+    await gw.approvalsSettled();
+    assert.equal(headFile("a.txt"), null);
+  }, { approver: true });
 });
 
 async function withClippedDoor(fn) {

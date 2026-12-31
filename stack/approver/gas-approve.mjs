@@ -31,6 +31,17 @@
 //                                           approver while the agent keeps working
 //                                           (GAS_TURN_STAGING); exits 1 unless a gateway says it took
 //   gas-approve unhold <session> <reason>    lift it; what waits still waits for its decision
+//   gas-approve withdraw-row <label> --reason <reason>
+//                                           withdraw a catalog row for every session now:
+//                                           each lease granted under it is refused at its
+//                                           next call, redeem, push or release, and none is
+//                                           minted under it until it is restored or a new
+//                                           catalog changes or removes it. Follow it with a
+//                                           signed catalog that does.
+//   gas-approve restore-row <label> [<withdrawal_id>] --reason <reason>
+//                                           mint under the row again; the leases the
+//                                           withdrawal ended stay ended
+//   gas-approve rows                         the withdrawals in force
 //
 // APPROVER_ADMIN_SOCKET (default /run/gas-approver/admin.sock). Only members
 // of the approvers group can open it. On Linux the approver service takes the
@@ -53,7 +64,7 @@ const approver = process.env.SUDO_USER || userInfo().username;
 
 function usage() {
   console.error(
-    "usage: gas-approve list | show <id> [<file> [page]] | files <id> | approve <id> [<digest> [<changes digest>]] [--clear-taint <reason>] | deny <id> [reason] | answer <id> <answer> | stop <session> [reason] | hold <session> <reason> | unhold <session> <reason>",
+    "usage: gas-approve list | show <id> [<file> [page]] | files <id> | approve <id> [<digest> [<changes digest>]] [--clear-taint <reason>] | deny <id> [reason] | answer <id> <answer> | stop <session> [reason] | hold <session> <reason> | unhold <session> <reason> | withdraw-row <label> --reason <reason> | restore-row <label> [<withdrawal_id>] --reason <reason> | rows",
   );
   process.exit(64);
 }
@@ -75,8 +86,13 @@ function printProposal(p, { whole = false } = {}) {
       return true;
     }
     console.log(`    action: ${shown(JSON.stringify(c))}`);
-    const scope = c.reason === "not_in_row" ? "this tool on this row and the listed exceptions" : "these destination exceptions for this tool and row";
-    console.log(`    Allows ${scope} for the rest of this turn under the same lease and policy, including calls with different arguments.`);
+    if (c.reason === "not_in_row") {
+      console.log("    Allows this tool on this row for the REST OF THIS SESSION, in later turns too, including calls with different arguments, without asking again.");
+      console.log("    It ends with the session, after 24 hours, when the row changes, or when the session reads (more) untrusted content.");
+      if (c.destinations?.length) console.log("    The listed destination exceptions are for the rest of this turn only.");
+    } else {
+      console.log("    Allows these destination exceptions for this tool and row for the rest of this turn under the same lease and policy, including calls with different arguments.");
+    }
     printRequester(p.requester);
     printTaint(p.taint, p.approval_id, p.kind);
     console.log(`    approve with: gas-approve approve ${p.approval_id} ${p.call_digest}`);
@@ -251,11 +267,18 @@ else if (cmd === "approve" && arg) {
 } else if (cmd === "deny" && arg) msg = { op: "deny", approval_id: arg, approver, reason: rest.join(" ") || null };
 else if (cmd === "stop" && arg) msg = { op: "stop", session: arg, approver, reason: rest.join(" ") || null };
 else if ((cmd === "hold" || cmd === "unhold") && arg && rest.join(" ").trim()) msg = { op: cmd, session: arg, approver, reason: rest.join(" ").trim() };
+else if ((cmd === "withdraw-row" || cmd === "restore-row") && arg) {
+  const at = rest.indexOf("--reason");
+  const reason = at >= 0 ? rest.slice(at + 1).join(" ").trim() : "";
+  const before = at >= 0 ? rest.slice(0, at) : rest;
+  if (!reason || before.length > (cmd === "restore-row" ? 1 : 0)) usage();
+  msg = { op: cmd.replace("-", "_"), label: arg, approver, reason, ...(before[0] ? { withdrawal_id: before[0] } : {}) };
+} else if (cmd === "rows") msg = { op: "rows" };
 else usage();
 
 try {
   // An approve that clears a taint, a stop and a hold are answered once the gateway says what it did.
-  const waits = msg.clear_taint || ["stop", "hold", "unhold"].includes(msg.op);
+  const waits = msg.clear_taint || ["stop", "hold", "unhold", "withdraw_row", "restore_row"].includes(msg.op);
   const reply = await requestOnce(socketPath, msg, waits ? { timeoutMs: 15000 } : {});
   if (reply.type === "error") {
     console.error(`gas-approve: ${reply.error}`);
@@ -327,6 +350,22 @@ try {
       not_held: `${arg}'s releases were not on hold`,
     };
     console.log(said[reply.outcome] ?? `${cmd} ${arg}: ${reply.outcome}`);
+  } else if (reply.type === "row_withdrawn") {
+    const w = reply.withdrawal ?? {};
+    console.log(`${reply.replay ? "already withdrew" : "withdrew"} row ${shown(w.label ?? arg)} for every session as ${shown(w.approver ?? approver)} (withdrawal ${shown(w.withdrawal_id ?? "?")})`);
+    console.log("    each lease granted under it is refused at its next call, redeem, push or release; none is minted under it");
+    console.log(`    lift it with: gas-approve restore-row ${shown(w.label ?? arg)} ${shown(w.withdrawal_id ?? "")} --reason "<why>"`);
+    console.log("    and follow it with a signed catalog that changes or removes the row: one that carries it unchanged leaves it withdrawn");
+  } else if (reply.type === "row_restored") {
+    const w = reply.withdrawal ?? {};
+    console.log(`restored row ${shown(w.label ?? arg)} (withdrawal ${shown(w.withdrawal_id ?? "?")}): leases may be minted under it again; those it ended stay ended`);
+  } else if (reply.type === "rows") {
+    if (!reply.withdrawals.length) console.log("no row is withdrawn");
+    for (const w of reply.withdrawals) {
+      console.log(`${shown(w.label)}  withdrawal ${shown(w.withdrawal_id)} by ${shown(w.approver ?? "?")} (${shown(w.approver_source ?? "?")}) ${age(w.withdrawn_at ?? 0)} ago` +
+        `${w.authority_version != null ? ` under catalog v${w.authority_version}` : ""}`);
+      console.log(`    ${shown(w.reason ?? "")}`);
+    }
   } else if (cmd === "answer") {
     console.log(`answered ${arg} as ${reply.approver ?? approver}`);
   } else {

@@ -258,6 +258,14 @@ function migrateApprovals(db) {
   if (!cols.has("grant_id")) db.exec("ALTER TABLE approvals ADD COLUMN grant_id TEXT");
   // A pull request approval: {repo, base, head, digest}, spent once (used_at).
   if (!cols.has("pull_request")) db.exec("ALTER TABLE approvals ADD COLUMN pull_request TEXT");
+  // An outside tool added to a session's turns: the tool (name@digest), the
+  // digest of the row that grants it, the work root the session's turn
+  // leases are minted under, and the taint the approver was shown (null for
+  // none). It counts once used_at is set.
+  if (!cols.has("tool")) db.exec("ALTER TABLE approvals ADD COLUMN tool TEXT");
+  if (!cols.has("row_digest")) db.exec("ALTER TABLE approvals ADD COLUMN row_digest TEXT");
+  if (!cols.has("parent_lease_id")) db.exec("ALTER TABLE approvals ADD COLUMN parent_lease_id TEXT");
+  if (!cols.has("taint_ref")) db.exec("ALTER TABLE approvals ADD COLUMN taint_ref TEXT");
 }
 
 function parseApprovalRow(row) {
@@ -597,14 +605,20 @@ export class SqliteSink {
         this.#db
           .prepare(
             `INSERT INTO approvals (approval_id, session, turn, held_lease_id, envelope, category, labels, approver,
-               approver_uid, approver_source, approver_role, decided_at, recorded_at, expires_at, pull_request, grant_id)
+               approver_uid, approver_source, approver_role, decided_at, recorded_at, expires_at, pull_request, grant_id,
+               tool, row_digest, parent_lease_id, taint_ref)
              VALUES (@approval_id, @session, @turn, @held_lease_id, @envelope, @category, @labels, @approver,
-               @approver_uid, @approver_source, @approver_role, @decided_at, @recorded_at, @expires_at, @pull_request, @grant_id)`,
+               @approver_uid, @approver_source, @approver_role, @decided_at, @recorded_at, @expires_at, @pull_request, @grant_id,
+               @tool, @row_digest, @parent_lease_id, @taint_ref)`,
           )
           .run({
             ...row,
             approver_role: row.approver_role ?? null,
             grant_id: row.grant_id ?? null,
+            tool: row.tool ?? null,
+            row_digest: row.row_digest ?? null,
+            parent_lease_id: row.parent_lease_id ?? null,
+            taint_ref: row.taint_ref ?? null,
             labels: JSON.stringify(row.labels ?? []),
             pull_request: row.pull_request ? JSON.stringify(row.pull_request) : null,
           });
@@ -625,6 +639,7 @@ export class SqliteSink {
           approver_role: row.approver_role ?? null,
           expires_at: row.expires_at,
           ...(row.pull_request ? { pull_request: row.pull_request } : {}),
+          ...(row.tool ? { tool: row.tool, row_digest: row.row_digest ?? null, parent_lease_id: row.parent_lease_id ?? null, taint_ref: row.taint_ref ?? null } : {}),
         });
         return { ok: true, reason: null, approval: this.approval(row.approval_id) };
       });
@@ -648,6 +663,20 @@ export class SqliteSink {
       return row;
     } catch {
       return null;
+    }
+  }
+
+  /** The outside-tool approvals `session`'s gateway took for `tool` under the
+   *  work root `parent_lease_id`, unexpired at `now`. Never throws. */
+  outsideToolApprovals({ session, parent_lease_id, tool, now = Date.now() / 1000 }) {
+    if (!this.#db || !session || !parent_lease_id || !tool) return [];
+    try {
+      return this.#db
+        .prepare("SELECT * FROM approvals WHERE tool = ? AND parent_lease_id = ? AND session = ? AND used_at IS NOT NULL AND expires_at >= ? ORDER BY recorded_at")
+        .all(String(tool), String(parent_lease_id), String(session), now)
+        .map(parseApprovalRow);
+    } catch {
+      return [];
     }
   }
 
@@ -681,6 +710,25 @@ export class SqliteSink {
         if (info.changes !== 1) return false;
         const lease_id = this.#db.prepare("SELECT held_lease_id FROM approvals WHERE approval_id = ?").get(String(approval_id))?.held_lease_id ?? null;
         this.#insertEventInner({ event: "axis.approval.used", time: at, lease_id, approval_id, use: "pull_request" });
+        return true;
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  /** Broker-only: mark an outside tool's approval taken by the gateway that
+   *  asked for it, which makes it count. False when it was already. Never throws. */
+  spendApprovalOnOutsideTool(approval_id, at = Date.now() / 1000) {
+    if (!this.#db || !this.#writeTx) return false;
+    try {
+      return this.#inWriteTx(() => {
+        const info = this.#db
+          .prepare("UPDATE approvals SET used_at = ? WHERE approval_id = ? AND tool IS NOT NULL AND used_at IS NULL")
+          .run(at, String(approval_id));
+        if (info.changes !== 1) return false;
+        const lease_id = this.#db.prepare("SELECT held_lease_id FROM approvals WHERE approval_id = ?").get(String(approval_id))?.held_lease_id ?? null;
+        this.#insertEventInner({ event: "axis.approval.used", time: at, lease_id, approval_id, use: "outside_tool" });
         return true;
       });
     } catch {
@@ -828,6 +876,7 @@ export class SqliteSink {
     walked_depth,
     reached_root,
     dependency = null,
+    withdrawal = null,
   }) {
     this.insertEvent({
       event: "axis.publish_grant",
@@ -842,6 +891,7 @@ export class SqliteSink {
       admission: {
         decision: "refuse",
         reason,
+        ...(withdrawal ? { withdrawal } : {}),
       },
     });
     return {
@@ -851,7 +901,16 @@ export class SqliteSink {
       walked_depth: walked_depth ?? null,
       reached_root: reached_root ?? null,
       ...(dependency ? { dependency } : {}),
+      ...(withdrawal ? { withdrawal } : {}),
     };
+  }
+
+  // The withdrawal that ends `lease_id` or a lease above it, as a refusal names it.
+  #withdrawnChain(lease_id) {
+    const hit = this.#leases?.withdrawnChain?.(lease_id) ?? null;
+    if (!hit) return null;
+    const w = hit.withdrawal;
+    return { label: w.label, withdrawal_id: w.withdrawal_id, withdrawn_lease_id: hit.lease_id, withdrawn_at: w.time ?? null };
   }
 
   #recordPublishGrantInner(grant) {
@@ -927,6 +986,14 @@ export class SqliteSink {
       !credential_handle
     ) {
       return { ok: false, reason: "invalid_grant", grant: null };
+    }
+    // The row-live conjunct, for the publisher and the writer: before a
+    // replay too, so a grant recorded before the withdrawal is not handed back.
+    for (const [lease_id, prefix] of [[publish_lease_id, ""], [writer_lease_id, "writer_"]]) {
+      const withdrawal = this.#withdrawnChain(lease_id);
+      if (withdrawal) {
+        return this.#refusePublishGrant({ reason: `${prefix}row_withdrawn`, command_id, writer_lease_id, publish_lease_id, withdrawal });
+      }
     }
     const existingCmd = this.publishGrant(command_id);
     if (existingCmd) return { ok: true, reason: "replay", grant: existingCmd };

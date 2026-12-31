@@ -393,6 +393,8 @@ export function buildLlmRequest({
   const provider = tier === "frontier" ? "frontier" : tier === "responses" ? "responses" : "lemonade";
   const executionLocation = tier === "frontier" || (tier === "responses" && !onThisMachine(routing?.upstream)) ? "cloud" : "deskside";
   const promptTokens = result?.promptTokens ?? null;
+  const cacheReadTokens = result?.cacheReadTokens ?? null;
+  const cacheCreationTokens = result?.cacheCreationTokens ?? null;
   const completionTokens = result?.completionTokens ?? null;
   const tokensMeasured = promptTokens != null || completionTokens != null;
   const totalTokens = tokensMeasured
@@ -416,6 +418,8 @@ export function buildLlmRequest({
         provider,
         executionLocation,
         inputTokens: promptTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
         outputTokens: completionTokens,
         stopReason: result?.stopReason ?? null,
       }),
@@ -450,6 +454,8 @@ export function buildLlmRequest({
           status: result.status ?? null,
           duration_ms: result.durationMs ?? null,
           prompt_tokens: promptTokens,
+          ...(cacheReadTokens != null ? { cache_read_tokens: cacheReadTokens } : {}),
+          ...(cacheCreationTokens != null ? { cache_creation_tokens: cacheCreationTokens } : {}),
           completion_tokens: completionTokens,
           total_tokens: totalTokens,
           completion_chars: result.completionChars ?? null,

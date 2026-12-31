@@ -400,6 +400,17 @@ test("a tool call says who decided it and under which policy: GAS, the lease and
   assert.equal(degraded.attributes["gas.decision.summary"],
     "GAS admitted it under ExecuteLocal, the turn's lease; AXIS did not enforce policy d92afeae3ac9 in firecracker (degraded: landlock_path_skipped)");
   assert.deepEqual(degraded.attributes["gas.axis.degraded"], ["landlock_path_skipped"]);
+  const axisSaid = (over) => {
+    const span = spanOfRow({ id: 6, data: { ...base, event: "axis.toolcall", decision: "allow", outcome: "ok", envelope: "ExecuteLocal",
+      policy_digest: `sha256:${"d92afeae3ac9".padEnd(64, "0")}`, admission: { decision: "admit" }, ...over } }).span;
+    return [span.attributes["gas.axis.decision"], span.attributes["gas.decision.summary"].split("; ").at(-1)];
+  };
+  assert.deepEqual(axisSaid({}), ["unknown", "AXIS enforcement unknown for policy d92afeae3ac9"],
+    "a run GAS cannot tell AXIS enforced does not read as enforced");
+  assert.deepEqual(axisSaid({ axis_enforced: true, axis_degraded: ["seccomp_off"] }), ["degraded", "AXIS did not enforce policy d92afeae3ac9 (degraded: seccomp_off)"],
+    "nor a degraded one");
+  assert.deepEqual(axisSaid({ axis_enforced: false }), ["not_enforced", "AXIS did not enforce policy d92afeae3ac9"]);
+  assert.deepEqual(axisSaid({ axis_enforced: true }), ["enforced", "AXIS enforced policy d92afeae3ac9"]);
 
   const opener = (consult) => ({ id: 1, data: { event: "llm.turn_classified", time: 1, trace_id: T, span_id: "9999999999999999",
     parent_span_id: "d".repeat(16), turn: 0, envelope: "ReadOnly", source: "llm", ...(consult === undefined ? {} : { consult }) } });
@@ -412,7 +423,7 @@ test("a tool call says who decided it and under which policy: GAS, the lease and
     "with DEFENSECLAW_CONSULT off the prompt is marked not checked");
 });
 
-test("each policy check is a control span: admission and its engines under execute_tool, which starts at admission; the run; DefenseClaw on the prompt under the turn", () => {
+test("each policy check is a control span: admission where the call would be, its engines and then execute_tool, the run, under it; DefenseClaw on the prompt under the turn", () => {
   const T = "a".repeat(32);
   const CALL = "c1c1c1c1c1c1c1c1";
   const TURN = "d".repeat(16);
@@ -431,15 +442,19 @@ test("each policy check is a control span: admission and its engines under execu
 
   const admitted = decisionSpansOfRow(call());
   const tool = spanOfRow(call()).span;
-  const [admission, dcSpan, amdSpan, run] = admitted;
+  const [admission, dcSpan, amdSpan] = admitted;
   assert.deepEqual(admitted.map(view), [
-    { name: "apply_guardrail gas tool_call", parent: CALL, start: ns(99.77), end: ns(99.8) },
+    { name: "apply_guardrail gas tool_call", parent: TURN, start: ns(99.77), end: ns(99.8) },
     { name: "apply_guardrail defenseclaw tool_call", parent: admission.span.spanId, start: ns(99.77), end: ns(99.795) },
     { name: "apply_guardrail amd-rules tool_call", parent: admission.span.spanId, start: ns(99.77), end: ns(99.775) },
-    { name: "sandbox run", parent: CALL, start: ns(99.8), end: ns(100) },
-  ], "the engines run side by side from admission's start; the run follows admission");
-  assert.deepEqual([tool.startNs, tool.endNs, tool.attributes["gas.run.duration_ns"], tool.attributes["gas.admission.duration_ns"]],
-    [ns(99.77), ns(100), 200e6, 30e6], "execute_tool covers admission and the run; their lengths are attributes, in nanoseconds as Splunk reads them");
+  ], "admission takes the call's place under the turn; the engines run side by side from its start");
+  assert.deepEqual(view({ span: tool }), { name: "execute_tool run", parent: admission.span.spanId, start: ns(99.8), end: ns(100) },
+    "the call runs once admitted, so execute_tool is under admission, from where it ends: the run, with no span of its own");
+  assert.deepEqual([tool.attributes["gas.run.duration_ns"], tool.attributes["gas.admission.duration_ns"]], [200e6, 30e6],
+    "both lengths are attributes, in nanoseconds as Splunk reads them");
+  assert.deepEqual(["gas.axis.decision", "gas.axis.policy_digest", "gas.sandbox.backend", "gas.run.exit", "gas.run.outcome"].map((k) => tool.attributes[k]),
+    ["enforced", `sha256:${"e22d2c0278ce".padEnd(64, "0")}`, "firecracker", 0, "ok"], "what AXIS did in the run is on execute_tool");
+  assert.ok(!admitted.some((c) => c.span.name === "sandbox run"));
   assert.ok(admitted.every((c) => c.genai && c.span.attributes["gas.span.type"] === "control" && c.span.traceId === T && c.span.status === null
     && c.span.attributes["gas.ledger.row"] === 7 && c.span.attributes["gen_ai.conversation.id"] === "s"));
   assert.deepEqual(admission.span.attributes["gas.policy.decided_by"], ["defenseclaw", "amd-rules"]);
@@ -450,17 +465,15 @@ test("each policy check is a control span: admission and its engines under execu
     .map((k) => dcSpan.span.attributes[k]), ["control", "defenseclaw", "pre", "tool_call", "observe", false], "an engine's check is a leaf, so a Splunk control span");
   assert.deepEqual([admission.span.attributes["gen_ai.operation.name"], admission.span.attributes["galileo.span.kind"]], ["apply_guardrail", undefined],
     "admission has its engines under it, so it is not one");
-  assert.deepEqual(admitted.map((c) => JSON.parse(c.span.attributes["gen_ai.input.messages"])[0].content), ["ls", "ls", "ls", "ls"],
+  assert.deepEqual(admitted.map((c) => JSON.parse(c.span.attributes["gen_ai.input.messages"])[0].content), ["ls", "ls", "ls"],
     "each check's input is the command it judged");
-  assert.deepEqual(admitted.map((c) => c.span.attributes["gas.policy.checked"]), ["ls", "ls", "ls", "ls"],
+  assert.deepEqual(admitted.map((c) => c.span.attributes["gas.policy.checked"]), ["ls", "ls", "ls"],
     "and so is gas.policy.checked, which Splunk shows for a control span, whose input it does not");
   assert.deepEqual(["gas.policy.engine", "gas.policy.stage", "gas.policy.decision", "gas.policy.version", "gas.policy.evaluation_id", "gas.policy.latency_ns", "gas.timing"]
     .map((k) => dcSpan.span.attributes[k]), ["defenseclaw", "command", "admit", "1.0.12", "ev-1", 25e6, "reconstructed"]);
   assert.equal(amdSpan.span.attributes["gas.policy.summary"], "AMD rules amd-deskside-default@1 admitted");
-  assert.deepEqual(["gas.policy.engine", "gas.policy.decision", "gas.policy.summary"].map((k) => run.span.attributes[k]),
-    ["axis", "enforced", "ran for 200 ms in firecracker, exit 0; AXIS enforced policy e22d2c0278ce"]);
   assert.deepEqual(decisionSpansOfRow(call()).map((c) => c.span.spanId), admitted.map((c) => c.span.spanId), "a resent row makes the same spans");
-  assert.equal(new Set(admitted.map((c) => c.span.spanId)).size, 4);
+  assert.equal(new Set([...admitted.map((c) => c.span.spanId), tool.spanId]).size, 4);
 
   const refusedRow = call({ decision: "block", outcome: "not_run", block_reason: "engine_refused", result: undefined,
     admission: { decision: "refuse", reason: "defenseclaw: block", engine: { name: "defenseclaw+amd-rules", verdict: "refuse", latency_ms: 40, engines: [
@@ -469,7 +482,7 @@ test("each policy check is a control span: admission and its engines under execu
   const refused = decisionSpansOfRow(refusedRow);
   assert.deepEqual(refused.map(view).map((v) => [v.name, v.start, v.end]), [
     ["apply_guardrail gas tool_call", ns(99.96), ns(100)], ["apply_guardrail defenseclaw tool_call", ns(99.96), ns(99.998)], ["apply_guardrail amd-rules tool_call", ns(99.96), ns(99.962)],
-  ], "nothing ran, so no run span, and admission ends at the row");
+  ], "nothing ran, so admission ends at the row");
   assert.deepEqual(refused.map((c) => [c.span.attributes["gas.policy.decision"], c.span.status]), [["refuse", null], ["refuse", null], ["refuse", null]],
     "a refusal is a decision, not an error");
   assert.equal(refused[1].span.attributes["gas.policy.summary"], "DefenseClaw 1.0.12 refused, severity CRITICAL, rules PATH-SSH-KEY");
@@ -477,8 +490,11 @@ test("each policy check is a control span: admission and its engines under execu
   assert.equal(refused[0].span.attributes["gen_ai.security.decision.reason"], "defenseclaw: block: PATH-SSH-KEY, AMD-CRED-PATH",
     "GAS's reason names the rules that matched");
   assert.deepEqual(refused.slice(1).map((c) => [c.span.attributes["agent_control.action"], c.span.attributes["agent_control.matched"]]), [["deny", true], ["deny", true]]);
-  assert.equal(spanOfRow(refusedRow).span.startNs, ns(99.96));
-  assert.equal(spanOfRow(refusedRow).span.status.code, STATUS_CODE.ERROR, "the blocked call is still an error");
+  const blocked = spanOfRow(refusedRow).span;
+  assert.deepEqual([blocked.parentSpanId, blocked.startNs, blocked.endNs], [refused[0].span.spanId, ns(100), ns(100)],
+    "a blocked call is still under its admission, with no length, as it did not run");
+  assert.equal(blocked.status.code, STATUS_CODE.ERROR, "the blocked call is still an error");
+  assert.equal(blocked.attributes["gas.axis.decision"], undefined, "and says nothing of a run");
 
   const down = decisionSpansOfRow(call({}, { engines: [dc, { name: "amd-rules", reachable: false, reason: "timeout", latency_ms: 30 }] }));
   assert.deepEqual([down[2].span.status.code, down[2].span.attributes["error.type"], down[1].span.status],
@@ -488,8 +504,7 @@ test("each policy check is a control span: admission and its engines under execu
 
   const unavailable = (row, why) => {
     const spans = decisionSpansOfRow(row);
-    const policy = spans.filter((c) => c.span.name !== "sandbox run");
-    assert.ok(policy.every((c) => c.span.startNs === ns(99.8) && c.span.endNs === ns(99.8)
+    assert.ok(spans.every((c) => c.span.startNs === ns(99.8) && c.span.endNs === ns(99.8)
       && c.span.attributes["gas.timing"] === "unavailable" && c.span.attributes["gas.timing.why"] === why), `${why}: no length made up`);
     assert.equal(spanOfRow(row).span.startNs, ns(99.8), `${why}: execute_tool is the run alone`);
     return spans;
@@ -506,10 +521,11 @@ test("each policy check is a control span: admission and its engines under execu
   assert.deepEqual(decisionSpansOfRow(call({ admission: { decision: "admit" } })), [], "no engine, no policy spans");
   assert.deepEqual(decisionSpansOfRow(call({ admission: undefined })), []);
   const single = decisionSpansOfRow(call({}, { name: "amd-rules", engines: undefined }));
-  assert.deepEqual(single.map((c) => c.span.name), ["apply_guardrail gas tool_call", "sandbox run"], "one engine is the admission itself");
-  assert.deepEqual([single[0].span.attributes["gen_ai.operation.name"], single[0].span.attributes["agent_control.control_name"]], ["control", "gas"],
-    "which has nothing under it, so is a control span");
-  assert.equal(single[1].span.attributes["galileo.span.kind"], undefined, "the run is not a check");
+  assert.deepEqual(single.map(view).map((v) => [v.name, v.parent]), [["apply_guardrail gas tool_call", TURN], ["apply_guardrail amd-rules tool_call", single[0].span.spanId]],
+    "one engine is still a check under admission, as execute_tool is under admission too");
+  assert.deepEqual([single[0].span.attributes["galileo.span.kind"], single[1].span.attributes["galileo.span.kind"]], [undefined, "control"],
+    "so the engine is the Splunk control span, admission is not");
+  assert.equal(spanOfRow(call({ admission: { decision: "admit" } })).span.parentSpanId, TURN, "a call with no checks stays under the turn");
 
   const classified = (consult, classify_ms = 120) => ({ id: 1, data: { event: "llm.turn_classified", time: 10, trace_id: T, span_id: "9".repeat(16),
     parent_span_id: TURN, identity: { session: "s" }, turn: 0, envelope: "ReadOnly", consult, classify_ms } });
@@ -771,6 +787,190 @@ test("a turn nothing closed ends where the session's next turn begins, or where 
     const roots = rx.spans().filter((s) => s.name === "invoke_agent").map((s) => [s.traceId, s.spanId, Number(s.end / 1_000_000n) / 1000]);
     assert.deepEqual(roots.sort(), [[A, RA, 102], [B, RB, 103], [C, RC, 106]].sort(),
       "the refused turn ends as the resent one begins, once; the last ends with the session");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("the turn's root names its agent, the harness of its session; a subagent's turns are in the delegating turn's trace, under the delegate call that started it", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  const SUB = "sess-sub";
+  const subIdentity = { ...identity, session: SUB };
+  const [P, Q] = ["1", "2"].map((d) => d.repeat(32));
+  const [RP, RQ] = ["3", "4"].map((d) => d.repeat(16));
+  const DELEGATE = "5".repeat(16);
+  const harness = { client: "claude-code", client_version: "2.1.121", release: { status: "pinned", harness: "claude-code", version: "2.1.121" } };
+  const chat = (who, trace, root, time, s, asked = []) => ({ event: "llm.request", time, identity: who, trace_id: trace, span_id: s, parent_span_id: root, harness,
+    attributes: { "gen_ai.provider.name": "anthropic" }, request: { seq: 0, model: "m" }, decision: "allow", result: { status: 200, tool_use_ids: asked } });
+  const rows = [
+    { event: "axis.session_start", time: 99, identity, trace_id: ST, span_id: "f".repeat(16), parent_span_id: null },
+    { event: "llm.turn_classified", time: 100, identity, trace_id: P, span_id: "a".repeat(16), parent_span_id: RP, turn: 0, envelope: "ExecuteLocal" },
+    chat(identity, P, RP, 101, "b".repeat(16), ["toolu_d1"]),
+    { event: "axis.subagent.start", time: 102, identity, trace_id: ST, span_id: DELEGATE, parent_span_id: null, lease_id: "L1",
+      links: [{ trace_id: P, span_id: "b".repeat(16), attributes: { "gas.link.type": "asked_by" } }],
+      subagent: { session: SUB, lease_id: "L2", parent_lease_id: "L1", tool_use_id: "toolu_d1", depth: 1, root_session: S } },
+    { event: "axis.session_start", time: 102.1, identity: subIdentity, trace_id: "6".repeat(32), span_id: "7".repeat(16), parent_span_id: null,
+      links: [{ trace_id: ST, span_id: DELEGATE, attributes: { "gas.link.type": "delegated_by" } }] },
+    { event: "llm.turn_classified", time: 102.2, identity: subIdentity, trace_id: Q, span_id: "8".repeat(16), parent_span_id: RQ, turn: 0, envelope: "ExecuteLocal" },
+    chat(subIdentity, Q, RQ, 102.5, "9".repeat(16), ["toolu_s1"]),
+    { event: "axis.toolcall", time: 103, identity: subIdentity, trace_id: Q, span_id: "c".repeat(16), parent_span_id: "9".repeat(16), lease_id: "L2",
+      attributes: { "tool.name": "run" }, command: { seq: 0, argv_redacted: ["pytest"] }, decision: "allow", outcome: "ok",
+      harness: { tool_use_id: "toolu_s1" }, result: { exit: 0, duration_ms: 200 } },
+    chat(subIdentity, Q, RQ, 104, "d".repeat(16)),
+    { event: "axis.subagent.end", time: 104.5, identity, trace_id: ST, span_id: "1".repeat(16), parent_span_id: null, lease_id: "L1",
+      subagent: { session: SUB, lease_id: "L2", tool_use_id: "toolu_d1", outcome: "answered" } },
+    chat(identity, P, RP, 105, "e".repeat(16)),
+  ].map((e) => ({ event_id: eid(), ...e }));
+  try {
+    commit(dbPath, rows);
+    await shipOtlp({ dbPath, otlp, spans: "all" });
+    const spans = rx.spans();
+    const roots = spans.filter((s) => s.attributes["gen_ai.operation.name"] === "invoke_agent");
+    const [parent, sub] = [RP, RQ].map((id) => roots.find((s) => s.spanId === id));
+    assert.deepEqual([parent.name, parent.attributes["gen_ai.agent.name"], parent.attributes["gen_ai.agent.id"], parent.attributes["gen_ai.agent.version"]],
+      ["invoke_agent claude-code", "claude-code", S, "2.1.121"], "named for the harness its model calls came from");
+    assert.deepEqual([parent.traceId, parent.parentSpanId], [P, null]);
+    assert.deepEqual([sub.name, sub.attributes["gen_ai.agent.name"], sub.attributes["gen_ai.agent.id"], sub.attributes["gas.session"]],
+      ["invoke_agent claude-code subagent", "claude-code subagent", SUB, SUB]);
+    assert.deepEqual([sub.traceId, sub.parentSpanId], [P, DELEGATE], "the subagent's turn under the delegate call, in the delegating turn's trace");
+    assert.deepEqual([sub.attributes["gas.trace.written"], sub.attributes["gas.agent.parent_session"], sub.attributes["gas.agent.depth"]], [Q, S, 1]);
+    const delegate = spans.find((s) => s.spanId === DELEGATE);
+    assert.deepEqual([delegate.name, delegate.traceId, delegate.parentSpanId], ["execute_tool delegate", P, RP]);
+    assert.equal(delegate.attributes["gen_ai.agent.name"], "claude-code", "the delegate call is the parent's");
+
+    const subs = spans.filter((s) => s.attributes["gas.session"] === SUB);
+    assert.ok(subs.length >= 5, subs.map((s) => s.name).join(", "));
+    assert.deepEqual([...new Set(subs.map((s) => s.traceId))], [P], "every span of the subagent is in the one trace");
+    assert.deepEqual([...new Set(subs.map((s) => s.attributes["gen_ai.conversation.id"]))], [S], "in the delegating session's conversation");
+    assert.deepEqual([...new Set(subs.map((s) => s.resource["splunk_ao.session.id"]))], [S]);
+    assert.deepEqual(spans.filter((s) => s.traceId === P && s.parentSpanId === null).map((s) => s.spanId), [RP], "the trace has one span with no parent");
+    const start = subs.find((s) => s.name === "axis.session_start");
+    assert.equal(start.parentSpanId, DELEGATE, "its session's own rows under the call too");
+    assert.deepEqual(start.links.map((l) => [l.traceId, l.spanId]), [[P, DELEGATE]]);
+    const ran = subs.find((s) => s.name === "execute_tool run");
+    assert.deepEqual([ran.parentSpanId, ran.attributes["gen_ai.agent.name"], ran.links.map((l) => l.traceId)], [RQ, "claude-code subagent", [P]],
+      "a subagent's call under its own turn, its caused_by link moved with it");
+    const chats = new Set(spans.filter((s) => s.name.startsWith("chat")).map((s) => s.spanId));
+    assert.ok(!spans.some((s) => chats.has(s.parentSpanId)), "no span is under a model call");
+    assert.equal(spans.find((s) => s.name === "axis.session_start" && s.attributes["gas.session"] === SUB).attributes["gen_ai.agent.name"], undefined,
+      "a workflow span gets no agent name, which would make it an agent");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("spans start in the order things happened: the turn from its classification, the prompt's check, then the model call; a delegate call lasts until its subagent ends", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  const P = "1".repeat(32);
+  const RP = "3".repeat(16);
+  const DELEGATE = "5".repeat(16);
+  const ns = (s) => BigInt(Math.round(s * 1e6)) * 1000n;
+  const consult = { producer: "defenseclaw", version: "1.0.12", class: "benign", verdict: "allow", severity: "NONE", rule_ids: [], latency_ms: 30 };
+  const rows = [
+    { event: "axis.session_start", time: 99, identity, trace_id: ST, span_id: "f".repeat(16), parent_span_id: null },
+    { event: "llm.turn_classified", time: 100, identity, trace_id: P, span_id: "a".repeat(16), parent_span_id: RP, turn: 0, envelope: "ExecuteLocal",
+      classify_ms: 40, consult },
+    { event: "llm.request", time: 102, identity, trace_id: P, span_id: "b".repeat(16), parent_span_id: RP, attributes: { "gen_ai.provider.name": "anthropic" },
+      request: { seq: 0, model: "m" }, decision: "allow", result: { status: 200, duration_ms: 2050, tool_use_ids: ["toolu_d1"] } },
+    { event: "axis.subagent.start", time: 102.5, identity, trace_id: ST, span_id: DELEGATE, parent_span_id: null, lease_id: "L1",
+      links: [{ trace_id: P, span_id: "b".repeat(16), attributes: { "gas.link.type": "asked_by" } }],
+      subagent: { session: "sess-sub", tool_use_id: "toolu_d1", depth: 1, root_session: S } },
+    { event: "axis.subagent.end", time: 108, identity, trace_id: ST, span_id: "6".repeat(16), parent_span_id: null,
+      subagent: { session: "sess-sub", tool_use_id: "toolu_d1", outcome: "answered", duration_ms: 5500 } },
+    { event: "llm.request", time: 109, identity, trace_id: P, span_id: "c".repeat(16), parent_span_id: RP, attributes: { "gen_ai.provider.name": "anthropic" },
+      request: { seq: 1, model: "m" }, decision: "allow", result: { status: 200, duration_ms: 900 } },
+  ].map((e) => ({ event_id: eid(), ...e }));
+  try {
+    commit(dbPath, rows);
+    await shipOtlp({ dbPath, otlp });
+    const spans = rx.spans().filter((s) => s.traceId === P);
+    const at = (pred) => spans.find(pred);
+    const root = at((s) => s.spanId === RP);
+    const check = at((s) => s.name === "apply_guardrail defenseclaw llm_input");
+    const [first, second] = ["b", "c"].map((d) => at((s) => s.spanId === d.repeat(16)));
+    const delegate = at((s) => s.spanId === DELEGATE);
+    assert.equal(root.start, ns(99.96), "the turn starts where its classification, and the prompt's check, began");
+    assert.deepEqual([check.parentSpanId, check.start, check.end], [RP, ns(99.96), ns(99.99)]);
+    assert.deepEqual([first.start, first.end], [ns(100), ns(102)], "the first model call went upstream once the turn was classified");
+    assert.deepEqual([second.start, second.end], [ns(108.1), ns(109)], "a later call keeps its own length");
+    assert.deepEqual([delegate.parentSpanId, delegate.start, delegate.end], [RP, ns(102.5), ns(108)], "the delegate call lasts until its subagent ends");
+    const byId = new Map(spans.map((s) => [s.spanId, s]));
+    for (const s of spans.filter((x) => byId.has(x.parentSpanId))) {
+      assert.ok(s.start >= byId.get(s.parentSpanId).start, `${s.name} starts inside ${byId.get(s.parentSpanId).name}`);
+    }
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a delegate call is sent once it has ended, with its length, as rows land one by one; a model call of the delegating session meanwhile does not end it, and with no end row its turn's end does", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  const SUB = "sess-sub";
+  const subIdentity = { ...identity, session: SUB };
+  const [P, Q] = ["1", "2"].map((d) => d.repeat(32));
+  const [RP, RQ] = ["3", "4"].map((d) => d.repeat(16));
+  const [D1, D2] = ["5", "6"].map((d) => d.repeat(16));
+  const ns = (s) => BigInt(Math.round(s * 1e6)) * 1000n;
+  const chat = (who, trace, root, time, s, asked = []) => ({ event: "llm.request", time, identity: who, trace_id: trace, span_id: s, parent_span_id: root,
+    attributes: { "gen_ai.provider.name": "anthropic" }, request: { seq: 0, model: "m" }, decision: "allow", result: { status: 200, tool_use_ids: asked } });
+  const start = (time, span, sub, call) => ({ event: "axis.subagent.start", time, identity, trace_id: ST, span_id: span, parent_span_id: null, lease_id: "L1",
+    subagent: { session: sub, tool_use_id: call, depth: 1, root_session: S } });
+  const rows = [
+    { event: "axis.session_start", time: 99, identity, trace_id: ST, span_id: "f".repeat(16), parent_span_id: null },
+    { event: "llm.turn_classified", time: 100, identity, trace_id: P, span_id: "a".repeat(16), parent_span_id: RP, turn: 0, envelope: "ExecuteLocal" },
+    chat(identity, P, RP, 101, "b".repeat(16), ["toolu_d1"]),
+    start(102, D1, SUB, "toolu_d1"),
+    { event: "llm.turn_classified", time: 102.2, identity: subIdentity, trace_id: Q, span_id: "8".repeat(16), parent_span_id: RQ, turn: 0, envelope: "ExecuteLocal" },
+    chat(subIdentity, Q, RQ, 103, "9".repeat(16)),
+    chat(identity, P, RP, 103.5, "c".repeat(16), ["toolu_side"]),
+    { event: "axis.subagent.end", time: 106, identity, trace_id: ST, span_id: "7".repeat(16), parent_span_id: null, lease_id: "L1",
+      subagent: { session: SUB, tool_use_id: "toolu_d1", outcome: "answered" } },
+    chat(identity, P, RP, 107, "d".repeat(16), ["toolu_d2"]),
+    start(108, D2, "sess-lost", "toolu_d2"),
+    { event: "axis.turn_end", time: 112, identity, trace_id: P, span_id: "e".repeat(16), parent_span_id: RP, turn_end: { turn: 0, reason: "next_turn" } },
+  ].map((e) => ({ event_id: eid(), ...e }));
+  try {
+    commit(dbPath, rows.slice(0, 7));
+    await shipOtlp({ dbPath, otlp, pageSize: 1 });
+    const early = rx.spans();
+    assert.ok(!early.some((s) => s.spanId === D1), "not sent while its subagent runs, nor ended by the delegating harness's other model call");
+    assert.ok(early.some((s) => s.spanId === RQ && s.parentSpanId === D1), "the subagent's spans go out under it before it does");
+
+    commit(dbPath, rows.slice(7));
+    await shipOtlp({ dbPath, otlp, pageSize: 1 });
+    const sent = (id) => rx.spans().filter((s) => s.spanId === id);
+    assert.equal(sent(D1).length, 1, "sent once");
+    assert.deepEqual([sent(D1)[0].traceId, sent(D1)[0].parentSpanId, sent(D1)[0].start, sent(D1)[0].end], [P, RP, ns(102), ns(106)],
+      "with its subagent's end");
+    assert.equal(sent(D2).length, 1);
+    assert.deepEqual([sent(D2)[0].start, sent(D2)[0].end], [ns(108), ns(112)], "a subagent that wrote no end: its call ends with the turn");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a session that makes no model call through GAS, as an MCP host, is named for the harness its rows name; once a model call names it, for that", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  const host = { ...identity, session: "mcp-host" };
+  const run = (time, span) => ({ event: "axis.toolcall", time, identity: host, trace_id: "7".repeat(32), span_id: span, parent_span_id: null,
+    campaign_id: "C1", lease_id: "L9", attributes: { "tool.name": "run" }, command: { seq: 0, argv_redacted: ["ls"] }, decision: "allow", outcome: "ok",
+    harness: { client: "cursor", client_version: "3.1", tool_use_id: `toolu_${span}` }, result: { exit: 0, duration_ms: 10 } });
+  const rows = [
+    run(100, "a".repeat(16)), run(101, "b".repeat(16)),
+    { event: "llm.request", time: 102, identity: host, trace_id: "8".repeat(32), span_id: "c".repeat(16), parent_span_id: null, campaign_id: "C1",
+      harness: { client: "cursor", release: { status: "pinned", harness: "claude-code", version: "2.1.121" } },
+      attributes: { "gen_ai.provider.name": "anthropic" }, request: { seq: 0, model: "m" }, decision: "allow", result: { status: 200, tool_use_ids: [] } },
+    run(103, "d".repeat(16)),
+  ].map((e) => ({ event_id: eid(), ...e }));
+  try {
+    commit(dbPath, rows.slice(0, 2));
+    await shipOtlp({ dbPath, otlp, pageSize: 1 });
+    commit(dbPath, rows.slice(2));
+    await shipOtlp({ dbPath, otlp, pageSize: 1 });
+    const named = (span) => rx.spans().find((s) => s.spanId === span).attributes;
+    assert.deepEqual(["a", "b"].map((d) => [named(d.repeat(16))["gen_ai.agent.name"], named(d.repeat(16))["gen_ai.agent.id"]]),
+      [["cursor", "mcp-host"], ["cursor", "mcp-host"]]);
+    assert.equal(named("d".repeat(16))["gen_ai.agent.name"], "claude-code", "a model call's pinned harness names it from then on");
   } finally {
     await cleanup();
   }

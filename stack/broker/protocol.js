@@ -17,6 +17,7 @@ export const GATEWAY_OPS = new Set([
   "emit",
   "device_sample",
   "lease.get",
+  "lease.stopped",
   "grant.get",
   "push.last",
   "turn_envelope",
@@ -35,6 +36,7 @@ export const GATEWAY_OPS = new Set([
   "authorityStatus",
   "currentAuthority",
   "outsideAuthority",
+  "takeOutsideTool",
   "webAuthority",
   "stagingAuthority",
   "recordLeaseDependencies",
@@ -54,7 +56,7 @@ export const HELPER_OPS = new Set(["health", "receipt.redeem", "harness.redeem",
 
 export const PROXY_OPS = new Set(["health", "ticket.check", "file.check", "sql.check", "mail.check", "person.check"]);
 
-export const APPROVER_OPS = new Set(["health", "approval.record"]);
+export const APPROVER_OPS = new Set(["health", "approval.record", "row.withdraw", "row.restore", "row.list"]);
 
 /** Events only the broker writes. An `emit` of one from the gateway is refused. */
 export const BROKER_EVENTS = new Set([
@@ -63,6 +65,10 @@ export const BROKER_EVENTS = new Set([
   "axis.approval.used",
   "axis.authority.changed",
   "axis.authority.carried",
+  "axis.row.withdrawn",
+  "axis.row.restored",
+  "axis.row.refused",
+  "axis.row.withdrawal_kept",
   "axis.staging.fence",
   "axis.lineage.campaign_mismatch",
   "axis.receipt.redeemed",

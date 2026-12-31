@@ -64,6 +64,7 @@ const PREFIX = [
   ["axis.staging.", "work"],
   ["axis.approval.", "authority"],
   ["axis.authority.", "authority"],
+  ["axis.row.", "authority"],
   ["axis.lineage.", "authority"],
   ["axis.policy", "authority"],
   ["axis.ledger.", "ledger"],

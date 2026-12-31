@@ -28,6 +28,8 @@ export const CONTROL_PROTOCOL_VERSION = 1;
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024;
 const ARCHIVE_TIMEOUT_MS = 330_000;
+// The runner kills a cancelled call at once; this covers its cleanup.
+const CANCEL_CONFIRM_MS = 15_000;
 
 /** `sha256:<hex>` of what a start_harness runs: argv, env, cwd and MCP config
  *  as `startHarness` sends them, whether it runs on a terminal (not the
@@ -190,13 +192,17 @@ function transferResult(body, kind) {
 
 /** Sends one control request and resolves with the response `body`. A
  *  `payload` (the tar of import_archive) follows the request line, and this
- *  side then ends its writing. */
-export function controlRequest(socketPath, op, { timeoutMs = 60_000, signal, payload = null } = {}) {
+ *  side then ends its writing. With `cancelOnAbort` (an exec), an abort once
+ *  the request is sent asks the helper to kill the call, and the response,
+ *  which comes once it is dead, still resolves; one that does not come in
+ *  `cancelConfirmMs` rejects as a timeout, the call perhaps still running. */
+export function controlRequest(socketPath, op, { timeoutMs = 60_000, signal, payload = null, cancelOnAbort = false, cancelConfirmMs = CANCEL_CONFIRM_MS } = {}) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(socketPath);
     const chunks = [];
     let size = 0;
     let settled = false;
+    let sent = false;
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
@@ -211,12 +217,22 @@ export function controlRequest(socketPath, op, { timeoutMs = 60_000, signal, pay
       socket.destroy();
       fn(value);
     };
-    const timer = setTimeout(
+    let timer = setTimeout(
       () => finish(reject, new SandboxError("timeout", `helper did not answer in ${timeoutMs} ms`)),
       timeoutMs,
     );
-    const onAbort = () =>
-      finish(reject, new SandboxError("killed", "lease expired; in-flight exec aborted"));
+    const onAbort = () => {
+      if (!cancelOnAbort || !sent || settled) {
+        finish(reject, new SandboxError("killed", "lease expired; in-flight exec aborted"));
+        return;
+      }
+      socket.write(JSON.stringify({ cancel: true }) + "\n");
+      clearTimeout(timer);
+      timer = setTimeout(
+        () => finish(reject, new SandboxError("timeout", `helper did not confirm the kill in ${cancelConfirmMs} ms; the command may still run`)),
+        cancelConfirmMs,
+      );
+    };
     if (signal) {
       if (signal.aborted) {
         onAbort();
@@ -226,6 +242,7 @@ export function controlRequest(socketPath, op, { timeoutMs = 60_000, signal, pay
     }
     socket.on("connect", () => {
       socket.write(JSON.stringify({ version: CONTROL_PROTOCOL_VERSION, op }) + "\n");
+      sent = true;
       if (payload) socket.end(payload);
     });
     socket.on("data", (chunk) => {
@@ -454,7 +471,7 @@ export class SessionSandbox {
           ...(stablePath ? { stable_path: true } : {}),
         },
       },
-      { timeoutMs: timeoutMs + 15_000, signal },
+      { timeoutMs: timeoutMs + 15_000, signal, cancelOnAbort: true },
     ).catch((error) => {
       if (error.kind === "protocol" || /lease poisoned/i.test(error.message)) this.#poisoned.add(leaseId);
       throw error;

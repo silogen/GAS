@@ -2,8 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Process-local in-flight AXIS/sandbox execs. M3 kill-on-expiry uses this.
-// Completing does not kill. Scoped by lease_id / campaign_id (the work root).
+// Process-local in-flight AXIS/sandbox execs, killed when their lease expires
+// or is stopped (startStopWatcher, an approver's stop, a withdrawal of its
+// catalog row). Completing, or ending
+// as work ends, does not kill. Scoped by lease_id / campaign_id (the work root).
 // Not a grant. Not a second authority store.
 
 const flights = new Set();
@@ -47,16 +49,25 @@ export function inFlightCount() {
 }
 
 /**
- * Persist EXPIRED for due rows, then kill matching in-flight execs.
- * Interval is unref'd so tests can exit. getAuth may return null after close.
+ * Each tick: persist EXPIRED for due rows where this process holds the ledger
+ * (expireDueAll), then kill the in-flight execs whose lease, or a lease above
+ * it, expired, was stopped or had its catalog row withdrawn (stoppedAmong,
+ * which the broker answers when it holds the ledger). A lease that ended as work ends is not stopped: its exec
+ * finishes, and its next effect is refused. Interval is unref'd so tests can
+ * exit. getAuth may return null after close.
  */
-export function startExpiryWatcher(getAuth, { intervalMs = 1000, kill = killInFlight } = {}) {
+export function startStopWatcher(getAuth, { intervalMs = 1000, kill = killInFlight } = {}) {
   const timer = setInterval(() => {
     try {
       const auth = typeof getAuth === "function" ? getAuth() : getAuth;
-      if (!auth || typeof auth.expireDueAll !== "function") return;
-      const ids = auth.expireDueAll();
-      if (ids?.length) kill(ids);
+      if (!auth) return;
+      if (typeof auth.expireDueAll === "function") {
+        const ids = auth.expireDueAll();
+        if (ids?.length) kill(ids);
+      }
+      if (!flights.size || typeof auth.stoppedAmong !== "function") return;
+      const stopped = auth.stoppedAmong([...new Set([...flights].map((rec) => rec.lease_id))]);
+      if (stopped?.length) kill(stopped);
     } catch {
       /* sink closed */
     }

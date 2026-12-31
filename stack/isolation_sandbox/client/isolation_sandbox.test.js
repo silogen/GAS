@@ -564,6 +564,67 @@ test("helper errors surface with their kind", async () => {
   }
 });
 
+/** A helper that reads lines and hands each to `onLine(line, socket, n)`. */
+function lineHelper(onLine) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sbx-cancel-"));
+  const socketPath = path.join(dir, "helper.sock");
+  const server = net.createServer((socket) => {
+    let buffered = "";
+    let n = 0;
+    socket.on("data", (chunk) => {
+      buffered += chunk;
+      for (let newline; (newline = buffered.indexOf("\n")) !== -1;) {
+        const line = JSON.parse(buffered.slice(0, newline));
+        buffered = buffered.slice(newline + 1);
+        onLine(line, socket, n++);
+      }
+    });
+  });
+  return new Promise((resolve) =>
+    server.listen(socketPath, () =>
+      resolve({ socketPath, close: () => { server.close(); fs.rmSync(dir, { recursive: true, force: true }); } }),
+    ),
+  );
+}
+
+test("an aborted exec asks the helper to kill it and resolves with the answer that comes once it is dead", async (t) => {
+  const ac = new AbortController();
+  const lines = [];
+  const helper = await lineHelper((line, socket, n) => {
+    lines.push(line);
+    if (n === 0) setImmediate(() => ac.abort());
+    else socket.end(JSON.stringify(ok({ kind: "executed", result: { timed_out: true, stderr: "request cancelled" } })) + "\n");
+  });
+  t.after(helper.close);
+  const body = await controlRequest(helper.socketPath, { operation: "exec" }, { signal: ac.signal, cancelOnAbort: true });
+  assert.deepEqual(lines.slice(1), [{ cancel: true }]);
+  assert.deepEqual(body.result, { timed_out: true, stderr: "request cancelled" });
+});
+
+test("an aborted exec the helper does not confirm is a timeout, not a kill", async (t) => {
+  const ac = new AbortController();
+  const helper = await lineHelper((line, socket, n) => {
+    if (n === 0) setImmediate(() => ac.abort());
+  });
+  t.after(helper.close);
+  await assert.rejects(
+    controlRequest(helper.socketPath, { operation: "exec" }, { signal: ac.signal, cancelOnAbort: true, cancelConfirmMs: 50 }),
+    (e) => e.kind === "timeout" && /may still run/.test(e.message),
+  );
+});
+
+test("an exec aborted before it is sent never reaches the helper", async (t) => {
+  const lines = [];
+  const helper = await lineHelper((line) => lines.push(line));
+  t.after(helper.close);
+  await assert.rejects(
+    controlRequest(helper.socketPath, { operation: "exec" }, { signal: AbortSignal.abort(), cancelOnAbort: true }),
+    (e) => e.kind === "killed",
+  );
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(lines, []);
+});
+
 test("missing helper is reported as unavailable", async () => {
   await assert.rejects(
     controlRequest("/nonexistent/helper.sock", { operation: "list" }),

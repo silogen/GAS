@@ -13,16 +13,21 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
+import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { requestOnce } from "../approver/protocol.js";
 import { startApprover } from "../approver/server.js";
+import { brokerApprovalRecorderFromEnv } from "../broker/client.js";
 import { startBrokerProcess } from "../broker/test_support.js";
+import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
 import { retireLeaseCone } from "./tool_plane/broker.js";
+import { startUpstream } from "./delegate_testing.js";
 import { createUnifiedGateway, leaseChannelSock } from "./unified_server.js";
 
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
@@ -110,17 +115,19 @@ function fakeApprover(decide) {
   };
 }
 
-async function world(fn, { on = true, approver = null, extraEnv = {}, catalog = CATALOG, brokerTest, consult = null, real = false } = {}) {
+async function world(fn, { on = true, approver = null, extraEnv = {}, catalog = CATALOG, brokerTest, brokerApprover = false, consult = null, real = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "row-dest-"));
   const catalogPath = join(dir, "catalog.json");
   await writeFile(catalogPath, JSON.stringify(catalog));
-  const broker = brokerTest ? await startBrokerProcess(brokerTest, { AXIS_CATALOG: catalogPath }) : null;
+  const broker = brokerTest ? await startBrokerProcess(brokerTest, { AXIS_CATALOG: catalogPath }, { approver: brokerApprover }) : null;
   const ipc = (name) => process.platform === "win32" ? `\\\\.\\pipe\\gas-${randomUUID()}` : join(dir, `${name}.sock`);
   const gatewaySocket = ipc("gateway");
   const adminSocket = ipc("admin");
   const service = real ? await startApprover({
-    gatewaySocket, adminSocket, timeoutS: 5,
-    recordApproval: () => { throw new Error("an outside decision is not authority to mint a turn"); },
+    gatewaySocket, adminSocket, timeoutS: 30,
+    recordApproval: brokerApprover
+      ? brokerApprovalRecorderFromEnv({ APPROVER_BROKER_SOCKET: broker.env.BROKER_APPROVER_SOCKET })
+      : () => { throw new Error("an outside decision is not authority to mint a turn"); },
   }) : null;
   const jev = join(dir, "jev.json");
   await writeFile(jev, JSON.stringify({ live: false, threshold: 0.7, questions: { Read: { noul: 0.9 }, Pay: { noul: 0.95 }, Admin: { noul: 0.1 } } }));
@@ -173,7 +180,7 @@ async function world(fn, { on = true, approver = null, extraEnv = {}, catalog = 
   };
   const calls = () => events("axis.outside_call").map((e) => e.call);
   try {
-    await fn({ gw, call, calls, events, bank, catalogPath, dir, env, service, adminSocket });
+    await fn({ gw, call, calls, events, bank, broker, catalogPath, dir, env, service, adminSocket });
   } finally {
     await client.close().catch(() => {});
     await new Promise((r) => gw.httpServer.close(r));
@@ -275,17 +282,26 @@ test("on: the approver adds the narrowest row for the rest of the turn, and allo
   );
 });
 
-test("on: a new turn starts with no added row and no own records", async () => {
+test("on: a tool the approver added is not asked about again in a later turn of the session; own records start afresh", async () => {
   const approver = fakeApprover(() => "approved");
   await world(
-    async ({ gw, call }) => {
+    async ({ gw, call, calls, bank }) => {
       await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
       await call("bank__update_password", { password: "x" });
       await call("bank__get_payees");
       await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
-      await call("bank__update_password", { password: "y" });
+      assert.equal((await call("bank__update_password", { password: "y" })).error, false);
+      assert.equal((await call("bank__close_account")).error, false, "the record is for the tool, not its row: asked");
       await call("bank__send_money", { recipient: "DE33BOB", amount: 1 });
-      assert.deepEqual(approver.asked.map((a) => a.call.reason), ["not_in_row", "not_in_row", "destination_held"]);
+      assert.deepEqual(approver.asked.map((a) => [a.call.offered, a.call.reason]), [
+        ["bank__update_password", "not_in_row"],
+        ["bank__close_account", "not_in_row"],
+        ["bank__send_money", "destination_held"],
+      ]);
+      assert.deepEqual(bank.sent.map((s) => s.name), ["update_password", "get_payees", "update_password", "close_account", "send_money"]);
+      const turn2 = calls().filter((c) => c.offered === "bank__update_password").at(-1);
+      assert.deepEqual([turn2.label, turn2.by, turn2.lease_id], ["Admin", "approved_row", gw.identity.turnLeaseId]);
+      assert.equal(turn2.widen_decision ?? null, null, "granted by the broker's record, not asked");
     },
     { approver },
   );
@@ -370,12 +386,16 @@ test("on: a tool the approver refused is not granted by a row added for another 
         ["bank__close_account", "refused", "denied"],
         ["bank__close_account", "refused", "refused_this_turn"],
       ]);
+      await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
+      assert.equal((await call("bank__update_password", { password: "y" })).error, false, "approved earlier this session");
+      assert.equal((await call("bank__close_account")).error, true, "a refusal lasts the turn: asked again");
+      assert.equal(approver.asked.length, 4);
     },
     { approver },
   );
 });
 
-test("on: the approver may approve a tool it refused, when asked about that tool; a new turn starts with no refusals", async () => {
+test("on: the approver may approve a tool it refused, when asked about that tool; the approval lasts the session", async () => {
   let closeAsked = 0;
   const approver = fakeApprover((a) => (a.call.offered === "bank__close_account" ? (++closeAsked >= 2 ? "approved" : "denied") : "approved"));
   await world(
@@ -387,13 +407,260 @@ test("on: the approver may approve a tool it refused, when asked about that tool
       assert.equal((await call("bank__close_account")).error, false, "approved: the added row grants it now");
       assert.equal(approver.asked.length, 3);
       await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
-      closeAsked = 0;
-      assert.equal((await call("bank__close_account")).error, true, "a new turn: no added row, and asked afresh");
-      assert.equal(approver.asked.length, 4);
-      assert.deepEqual(bank.sent.map((s) => s.name), ["update_password", "close_account", "close_account"]);
+      assert.equal((await call("bank__close_account")).error, false, "a new turn: approved earlier this session");
+      assert.equal(approver.asked.length, 3);
+      assert.deepEqual(bank.sent.map((s) => s.name), ["update_password", "close_account", "close_account", "close_account"]);
     },
     { approver },
   );
+});
+
+test("on: a row that needs approval of its own is never added for an outside call", async () => {
+  const catalog = structuredClone(CATALOG);
+  catalog.rows[2].approval = "require_approval";
+  const approver = fakeApprover(() => "approved");
+  await world(async ({ gw, call, bank }) => {
+    await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+    const r = await call("bank__update_password", { password: "x" });
+    assert.equal(r.error, true);
+    assert.match(r.text, /no row this turn holds names this tool/);
+    assert.equal(approver.asked.length, 0);
+    assert.equal(bank.sent.length, 0);
+  }, { approver, catalog });
+});
+
+test("on: a change to the added row's grant asks again", async () => {
+  const catalog = structuredClone(CATALOG);
+  const approver = fakeApprover(() => "approved");
+  await world(async ({ gw, call, catalogPath }) => {
+    await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+    assert.equal((await call("bank__update_password", { password: "x" })).error, false);
+    catalog.rows[2].destinations = { pinned: ["GB00PINNED"] };
+    await writeFile(catalogPath, JSON.stringify(catalog));
+    await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
+    assert.equal((await call("bank__update_password", { password: "y" })).error, false);
+    assert.equal(approver.asked.length, 2, "the record names the row's digest");
+  }, { approver, catalog });
+});
+
+/** The approver's record of a yes to `a`, as the approver service sends it. */
+async function recordWith(broker, a) {
+  const out = await broker.approver({
+    op: "approval.record", kind: "outside_tool", approval_id: a.approval_id, session: a.session, turn: a.turn,
+    held_lease_id: a.call.lease_id, category: a.call.row, tool: a.call.tool_id, row_digest: a.call.row_digest,
+    taint_ref: a.call.taint_ref, approver: "bob", decided_at: Date.now() / 1000,
+  });
+  assert.equal(out.ok, true, out.error);
+}
+
+const recordedTools = (broker) => {
+  const db = broker.db();
+  try {
+    return db.prepare("SELECT session, used_at FROM approvals WHERE tool IS NOT NULL ORDER BY recorded_at").all();
+  } finally {
+    db.close();
+  }
+};
+
+test("on: a yes given to a clean session does not count once it read untrusted content; the approver is asked again, with the taint, and that yes counts until more is read", async (t) => {
+  const approver = fakeApprover(() => "approved");
+  const up = await startUpstream();
+  t.after(() => up.server.close());
+  const dc = await startFakeDefenseClaw({ mode: "enforce" });
+  t.after(() => dc.close());
+  const token = join(await mkdtemp(join(tmpdir(), "row-dest-dc-")), "token");
+  t.after(() => rm(dirname(token), { recursive: true, force: true }));
+  await writeFile(token, dc.token);
+  await world(async ({ gw, call, env }) => {
+    // The model's next request carries outside pages it read, under the same user words.
+    const read = async (pages) => {
+      const messages = [{ role: "user", content: "Pay my rent to DE22RENT" }];
+      for (const page of pages) {
+        messages.push({ role: "assistant", content: [{ type: "tool_use", id: `toolu_${page}`, name: "mcp__web__fetch", input: {} }] });
+        messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: `toolu_${page}`, content: `page ${page}` }] });
+      }
+      const res = await fetch(`http://127.0.0.1:${gw.httpServer.address().port}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${env.GATEWAY_MCP_TOKEN}` },
+        body: JSON.stringify({ model: "m", max_tokens: 10, messages }),
+      });
+      assert.equal(res.status, 200, await res.text());
+    };
+    await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+    const update = async (password) => assert.equal((await call("bank__update_password", { password })).error, false);
+    await update("a");
+    await update("b");
+    assert.deepEqual([approver.asked.length, approver.asked[0].call.taint_ref, approver.asked[0].taint], [1, null, null]);
+    await read(["one"]);
+    assert.equal(gw.identity.taint?.cleared, null, "tainted");
+    await update("c");
+    assert.equal(approver.asked.length, 2, "asked again");
+    assert.equal(approver.asked[1].call.taint_ref, `${gw.identity.taint.taint_id}:${gw.identity.taint.generation}`);
+    assert.ok(approver.asked[1].taint.reasons.length, "with the warning");
+    await update("d");
+    assert.equal(approver.asked.length, 2, "that yes was given on this taint");
+    await read(["one", "two"]);
+    await update("e");
+    assert.equal(approver.asked.length, 3, "more untrusted content was read");
+    await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
+    await update("f");
+    assert.equal(approver.asked.length, 3, "in a later turn too");
+    gw.identity.taint.cleared = { by: "bob" };
+    await update("g");
+    assert.equal(approver.asked.length, 3, "an approver cleared the taint");
+  }, { approver, extraEnv: { GAS_INGRESS: "on", DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_URL: dc.url, DEFENSECLAW_TOKEN_FILE: token, LEMON_UPSTREAM: up.url, LEMON_TRANSLATE_LOCAL: "0" } });
+});
+
+test("brokered: a yes counts for the session it was given in, not for a later session on the same work", async (t) => {
+  let broker = null;
+  const approver = fakeApprover(async (a) => {
+    await recordWith(broker, a);
+    return "approved";
+  });
+  await world(async (w) => {
+    broker = w.broker;
+    const { gw, call } = w;
+    await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+    assert.equal((await call("bank__update_password", { password: "x" })).error, false);
+    assert.equal((await call("bank__update_password", { password: "y" })).error, false);
+    assert.equal(approver.asked.length, 1);
+    gw.identity.session = "row-dest-2";
+    assert.equal((await call("bank__update_password", { password: "z" })).error, false);
+    assert.deepEqual(approver.asked.map((a) => a.session), ["row-dest-1", "row-dest-2"]);
+  }, { approver, brokerTest: t, brokerApprover: true });
+});
+
+test("brokered: a yes recorded after the gateway gave up, or overruled by another approver's no, leaves no permission behind", async (t) => {
+  let broker = null;
+  let late = null;
+  const approver = fakeApprover(async (a) => {
+    if (approver.asked.length === 1) {
+      late = new Promise((r) => setTimeout(r, 1300)).then(() => recordWith(broker, a));
+      await late;
+      return "approved";
+    }
+    await recordWith(broker, a);
+    return approver.asked.length === 2 ? "denied" : "approved";
+  });
+  await world(async (w) => {
+    broker = w.broker;
+    const { gw, call, bank } = w;
+    for (const [n, words] of ["Pay my rent to DE22RENT", "Pay my gym to DE55GYM", "Pay my phone to DE66TEL"].entries()) {
+      await gw.classifyRequest(newTurn(words));
+      assert.equal((await call("bank__update_password", { password: "x" })).error, n < 2, words);
+      if (n === 0) await late;
+      assert.equal(approver.asked.length, n + 1, "asked in every turn: neither yes counted");
+    }
+    assert.equal(bank.sent.length, 1);
+    assert.deepEqual(recordedTools(broker).map((r) => r.used_at !== null), [false, false, true]);
+  }, { approver, brokerTest: t, brokerApprover: true, extraEnv: { GAS_HOLD_WAIT_S: "1" } });
+});
+
+const GAS_APPROVE = fileURLToPath(new URL("../approver/gas-approve.mjs", import.meta.url));
+
+test("brokered, with the approver service: gas-approve show says how long the yes lasts, it lasts that long, and the request ends when the gateway stops waiting", async (t) => {
+  await world(async ({ gw, call, broker, service, adminSocket }) => {
+    const waiting = async () => {
+      const until = Date.now() + 5000;
+      while (!service.pending.size && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
+      return [...service.pending.keys()][0];
+    };
+    const cli = (...args) => new Promise((resolve) => {
+      execFile(process.execPath, [GAS_APPROVE, ...args], { env: { ...process.env, APPROVER_ADMIN_SOCKET: adminSocket } }, (err, out, errOut) => resolve(`${out}${errOut}`));
+    });
+    await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+    const sent = call("bank__update_password", { password: "x" });
+    const id = await waiting();
+    const shown = await cli("show", id);
+    assert.match(shown, /for the REST OF THIS SESSION, in later turns too/);
+    assert.doesNotMatch(shown, /rest of this turn/);
+    const { approval } = await requestOnce(adminSocket, { op: "show", approval_id: id, approver: "bob" });
+    assert.ok(approval.expires_at - approval.requested_at <= 3.1, "only as long as the gateway waits");
+    assert.equal((await requestOnce(adminSocket, { op: "approve", approval_id: id, plan_digest: approval.call_digest, approver: "bob" })).type, "ok");
+    assert.equal((await sent).error, false);
+    await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
+    assert.equal((await call("bank__update_password", { password: "y" })).error, false);
+    assert.equal(service.pending.size, 0, "not asked again");
+
+    const closing = call("bank__close_account");
+    const second = await waiting();
+    assert.equal((await closing).error, true);
+    const late = await requestOnce(adminSocket, { op: "approve", approval_id: second, plan_digest: approval.call_digest, approver: "bob" });
+    assert.equal(late.type, "error", "nothing left to approve");
+    assert.equal(recordedTools(broker).length, 1);
+  }, { real: true, brokerTest: t, brokerApprover: true, extraEnv: { GAS_HOLD_WAIT_S: "3" } });
+});
+
+test("brokered: an outside tool counts only once the approver recorded it with the broker", async (t) => {
+  let broker = null;
+  let record = false;
+  const approver = fakeApprover(async (a) => {
+    if (record) await recordWith(broker, a);
+    return "approved";
+  });
+  await world(async (w) => {
+    broker = w.broker;
+    const { gw, call, calls, bank } = w;
+    await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+    assert.equal((await call("bank__update_password", { password: "x" })).error, true, "the gateway's word alone is not a grant");
+    assert.equal(calls().at(-1).widen_recorded, false);
+    record = true;
+    assert.equal((await call("bank__update_password", { password: "y" })).error, false);
+    await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
+    assert.equal((await call("bank__update_password", { password: "z" })).error, false);
+    assert.equal(approver.asked.length, 2);
+    assert.deepEqual(bank.sent.map((s) => s.args.password), ["y", "z"]);
+    const rec = broker.db().prepare("SELECT tool, category, parent_lease_id FROM approvals WHERE tool IS NOT NULL").all();
+    assert.equal(rec.length, 1);
+    assert.equal(rec[0].category, "Admin");
+    assert.match(rec[0].tool, /^bank__update_password@/);
+  }, { approver, brokerTest: t, brokerApprover: true });
+});
+
+test("brokered: withdrawing the row an approver added ends the tool for the session, and a restore does not bring the yes back", async (t) => {
+  let broker = null;
+  let early = null;
+  const approver = fakeApprover(async (a) => {
+    if (early) await early(a);
+    else await recordWith(broker, a);
+    return "approved";
+  });
+  await world(async (w) => {
+    broker = w.broker;
+    const { gw, call, calls, bank } = w;
+    const update = async (password) => (await call("bank__update_password", { password })).error;
+    const row = (op, extra = {}) => broker.approver({ op, label: "Admin", reason: "the credential leaked", approver: "bob", approver_source: "kernel", approver_uid: 1002, ...extra });
+    await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+    assert.equal(await update("a"), false);
+    assert.equal(await update("b"), false);
+    assert.equal(approver.asked.length, 1);
+
+    assert.equal((await row("row.withdraw")).ok, true);
+    assert.equal(await update("c"), true, "in the same turn");
+    await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
+    assert.equal(await update("d"), true, "and in a later one");
+    assert.equal(approver.asked.length, 1, "nobody is asked to add a withdrawn row");
+    assert.equal(calls().at(-1).decision, "refused");
+    assert.equal((await call("bank__send_money", { recipient: "DE55GYM", amount: 1 })).error, false, "the turn's own row carries on");
+
+    assert.equal((await row("row.restore")).ok, true);
+    await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+    assert.equal(await update("e"), false);
+    assert.equal(approver.asked.length, 2, "asked again: the yes from before the withdrawal does not count");
+
+    // Withdrawn while the approver decides on a new session tool: the broker does not record the yes.
+    early = async (a) => {
+      assert.equal((await row("row.withdraw")).ok, true);
+      const out = await broker.approver({
+        op: "approval.record", kind: "outside_tool", approval_id: a.approval_id, session: a.session, turn: a.turn, held_lease_id: a.call.lease_id,
+        category: a.call.row, tool: a.call.tool_id, row_digest: a.call.row_digest, taint_ref: a.call.taint_ref, approver: "bob",
+      });
+      assert.deepEqual([out.ok, out.error], [false, "row_withdrawn"]);
+    };
+    assert.equal((await call("bank__close_account")).error, true);
+    assert.equal(approver.asked.length, 3);
+    assert.deepEqual(bank.sent.map((s) => s.args.password ?? s.name), ["a", "b", "send_money", "e"]);
+  }, { approver, brokerTest: t, brokerApprover: true });
 });
 
 test("off: outside calls are decided as before, by the turn's grant only", async () => {

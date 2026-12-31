@@ -20,6 +20,9 @@ export function outsideCallDigest({ approval_id, session, turn, call }) {
   if (!text(approval_id) || approval_id.length > 128 || !text(session) || session.length > 256 || !Number.isSafeInteger(turn) ||
       !text(call?.server) || !text(call.tool) || call.offered !== `${call.server}__${call.tool}` ||
       !text(call.row) || !text(call.lease_id) || !sha(call.tool_digest) || !sha(call.catalog_digest) ||
+      (call.tool_id !== undefined && !(text(call.tool_id) && call.tool_id.startsWith(`${call.offered}@`))) ||
+      (call.row_digest !== undefined && !sha(call.row_digest)) ||
+      (call.taint_ref !== undefined && call.taint_ref !== null && !(text(call.taint_ref) && call.taint_ref.length <= 128)) ||
       !call.args || typeof call.args !== "object" || Array.isArray(call.args) ||
       !["not_in_row", "destination_held"].includes(call.reason) ||
       !Array.isArray(call.destinations) || (call.reason === "destination_held" && !call.destinations.length) ||
