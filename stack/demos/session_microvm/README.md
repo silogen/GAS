@@ -133,8 +133,9 @@ ARTIFACTS=… GW_ENV=<file exporting ANTHROPIC_BASE_URL, ANTHROPIC_CUSTOM_HEADER
 ```
 
 Turn 1 classifies as ReadOnly and its write to `audit.txt` is contained;
-turn 2 classifies as ExecuteLocal and writes `results.txt`, which stays in
-the VM until the gateway stops and syncs the session back.
+turn 2 classifies as ExecuteLocal and writes `results.txt`, which is synced
+back to the host after the call. With `GAS_TURN_STAGING=off`, or
+`PLANE=stdio`, it stays in the VM until the session ends.
 `verify_claude_session_microvm.mjs` checks the leases, that every call names
 a Firecracker sandbox (one for the session with `PLANE=unified`, one per
 tool-plane process with `PLANE=stdio`), the host files, the

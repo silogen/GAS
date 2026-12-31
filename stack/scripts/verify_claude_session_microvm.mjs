@@ -53,6 +53,14 @@ const notSynced = db
   )
   .all()
   .map((r) => r.l);
+// Each turn's own lease, as its catalog admit names it. The stdio plane admits none.
+const turnLeases = new Set(
+  db
+    .prepare("SELECT json_extract(data,'$.turn_lease_id') AS l FROM events WHERE event='axis.catalog.admit'")
+    .all()
+    .map((r) => r.l)
+    .filter(Boolean),
+);
 db.close();
 
 const short = (s) => (s || "-").slice(0, 8);
@@ -67,6 +75,8 @@ for (const r of releases) console.log(`  lease=${short(r.l)} reason=${r.r} sandb
 // A turn's calls run under its child lease, a sibling its catalog admit
 // minted beside it (another child of the root), or a lease below either; each
 // call counts for the child lease it descends from, under that one's envelope.
+// Whether a turn did its part is read from its own lease only: a sibling's call
+// may be another turn's, or a run that named no row, which staging sends there.
 const turnOf = (id) => {
   for (let l = id, seen = new Set(); l && !seen.has(l); seen.add(l), l = parentOf.get(l)) {
     if (parentOf.get(l) === root) return l;
@@ -76,9 +86,10 @@ const turnOf = (id) => {
 const ro = children.filter((c) => c.envelope === "ReadOnly");
 const el = children.filter((c) => c.envelope === "ExecuteLocal");
 const callsUnder = (leases) => toolcalls.filter((t) => leases.some((c) => c.lease_id === turnOf(t.l)));
-const roCalls = callsUnder(ro);
-const elCalls = callsUnder(el);
-const governed = [...roCalls, ...elCalls];
+const own = (leases) => (turnLeases.size ? leases.filter((c) => turnLeases.has(c.lease_id)) : leases);
+const roCalls = callsUnder(own(ro));
+const elCalls = callsUnder(own(el));
+const governed = callsUnder([...ro, ...el]);
 const sandboxes = new Set(governed.map((t) => t.sid));
 const callLeases = (calls) => [...new Set(calls.map((t) => t.l))];
 const released = (calls) => calls.length > 0 && callLeases(calls).every((l) => releases.some((r) => r.l === l));
@@ -94,16 +105,16 @@ console.log("\nchecks:");
 ck(classified.length >= 2, "the gateway classified >= 2 user turns");
 ck(ro.length > 0 && el.length > 0, "a ReadOnly and an ExecuteLocal child lease");
 ck(ro.length > 0 && el.length > 0 && ro.every((r) => el.every((e) => r.policy_digest !== e.policy_digest)), "the two envelopes' leases have different policy digests");
-ck(roCalls.length > 0 && elCalls.length > 0, "both turns made tool calls");
+ck(roCalls.length > 0 && elCalls.length > 0, "both turns made tool calls on their own lease");
 ck(governed.every((t) => t.sid && backends.includes(t.backend) && t.assurance === "high"), `every call ran in a microVM (${backends.join("/")}, assurance high)`);
 if (plane === "unified") ck(sandboxes.size === 1, `one microVM for the whole session (${[...sandboxes].join(",")})`);
 else ck(new Set(roCalls.map((t) => t.sid)).size === 1 && new Set(elCalls.map((t) => t.sid)).size === 1, "each tool-plane process kept one microVM");
-ck(roCalls.length > 0 && !inState(roCalls, "audit.txt"), "ReadOnly turn: audit.txt write CONTAINED (absent on the host)");
+ck(roCalls.length > 0 && !inState(toolcalls, "audit.txt"), "ReadOnly turn: audit.txt write CONTAINED (absent on the host, under every lease that ran a call)");
 if (plane === "unified" && staged) {
   ck(process.env.E2E_RESULTS_BEFORE_END === "present" && !callLeases(elCalls).some((l) => notSynced.includes(l)), "ExecuteLocal turn: results.txt synced back after its call (turn staging)");
 } else if (plane === "unified") ck(process.env.E2E_RESULTS_BEFORE_END !== "present", "ExecuteLocal turn: results.txt was only in the VM before session end");
 ck(inState(elCalls, "results.txt"), "ExecuteLocal turn: results.txt on the host after sync-back");
-ck(released(roCalls) && released(elCalls), "every lease that ran a call has an axis.sandbox_release row");
+ck(released(governed), "every lease that ran a call has an axis.sandbox_release row");
 ck(syncedFiles(elCalls) >= 1, "the ExecuteLocal release synced files back");
 ck(process.env.E2E_LIVE_SANDBOXES === "0", "no microVM left after session end");
 
