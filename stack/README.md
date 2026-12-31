@@ -98,6 +98,20 @@ developer discards the staging that holds the stopped work, and the next
 message starts from what was released. Work that links more than 1024 leases
 is refused as `dependency_limit`.
 
+A command already running when its lease ends is killed only when the lease,
+or one above it, was stopped (an approver's stop, `scripts/revoke_lease.mjs`,
+with the broker or without) or expired: while a `run` or native Bash command
+runs, the gateway asks the ledger each second (`shared/in_flight.js`, the
+broker's `lease.stopped` when `GAS_BROKER_SOCKET` is set) and kills it within
+about a second. A lease that ends as work ends (with its turn, replaced,
+withdrawn, its authority changed, a subagent that answered) kills nothing:
+the command finishes within its timeout (at most 120 s for `run` and native
+Bash), and its lease's next effect is refused, since the broker is asked
+before each one. A killed command's half-written files stay in its lease's
+copy, and a stopped work's staging cannot be released. An outside MCP call
+(60 s) or a web fetch (its row's `timeout_ms`) already sent is not killed;
+the next one is refused.
+
 ### Reusing a single plane standalone (two-process)
 
 The plane modules are plain libraries, so each plane also ships a standalone

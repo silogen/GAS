@@ -40,11 +40,13 @@ import {
   freezePublishExport,
   listResumableWork,
   retireLeaseCone,
+  retireTurnCone,
 } from "../gateway/tool_plane/broker.js";
 import { parseStamp, toolId } from "../shared/authority_epoch.js";
 import { execArgv, execDigest, harnessDigest, serviceDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
 import { digestFile } from "../shared/policy_digest.js";
+import { inFlightCount, registerInFlight, resetInFlight, startStopWatcher } from "../shared/in_flight.js";
 import { SqliteSink } from "../shared/sqlite_sink.js";
 
 const READONLY = digestFile(policyPathForEnvelope(ENVELOPE.ReadOnly, {}));
@@ -405,6 +407,30 @@ test("a receipt is refused for another session, another lease, an unentitled pol
   assert.ok(r2);
   assert.deepEqual(retireLeaseCone(sink, root).sort(), [root, child.lease.lease_id].sort());
   assert.equal((await ask(r2)).error, "lease_not_active");
+});
+
+test("a stop the broker records kills the gateway's running call; a turn's end does not", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-stop-watch");
+  assert.equal(commitLineageStart(sink, { identity, env: {} }).ok, true);
+  const turn = () => commitTurnChild(sink, { identity, envelope: ENVELOPE.ExecuteLocal, category: "Build", egress: [], env: {} }).lease.lease_id;
+  const ended = turn();
+  const stopped = turn();
+  assert.deepEqual(sink.leases().stoppedAmong([ended, stopped]), []);
+
+  const killed = [];
+  t.after(resetInFlight);
+  for (const lease_id of [ended, stopped]) registerInFlight({ lease_id, kill: () => killed.push(lease_id) });
+  const stop = startStopWatcher(() => sink.leases(), { intervalMs: 20 });
+  t.after(stop);
+  retireTurnCone(sink, ended, []);
+  // As scripts/revoke_lease.mjs does: the gateway is not told.
+  const operator = b.ledger();
+  assert.deepEqual(retireLeaseCone(operator, stopped), [stopped]);
+  for (let i = 0; i < 100 && !killed.length; i += 1) await new Promise((done) => setTimeout(done, 20));
+  assert.deepEqual(killed, [stopped]);
+  assert.equal(inFlightCount(), 1, "the call whose turn ended runs on");
 });
 
 test("a native Bash call's receipt names its tool_use_id and command, and redeems only for exactly that argv", async (t) => {

@@ -151,7 +151,7 @@ import {
 import { liveLease } from "../broker/checks.js";
 import { LEASE_CODE, LEASE_END } from "../shared/lease_authority.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
-import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
+import { killInFlight, startStopWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
 import {
@@ -410,7 +410,7 @@ export function createUnifiedGateway({
     throw new Error(sink.health().lastError);
   }
   const fallback = new JsonlFallbackSink({ filePath: defaultFallbackPath(cfg.auditDb) });
-  const stopExpiryWatcher = startExpiryWatcher(() => sink.leases());
+  const stopWatching = startStopWatcher(() => sink.leases());
   const turnState = new TurnEnvelopeState();
   const log = createDebugLog({ path: debugLogPath(cfg.auditDb, env), prefix: "[gateway]", session: identity.session });
   if (cfg.fileTools && !exec && !fileToolsRunnable(env)) {
@@ -5115,7 +5115,7 @@ export function createUnifiedGateway({
     for (const stop of delegations.keys()) stop.abort("session_end");
     await Promise.allSettled([...delegations.values()]);
     modelAuthRefusals.close();
-    stopExpiryWatcher();
+    stopWatching();
     // What retireTurnLease kept ACTIVE for an export ends with the session,
     // as do the current turn's siblings, a set-aside grant with its siblings,
     // and every other set-aside lease. The work root stays, to resume.

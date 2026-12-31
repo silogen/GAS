@@ -1278,6 +1278,43 @@ export class LeaseAuthority {
     ).all(lease_id, by).every((o) => normal(o.command_id, Number.MAX_SAFE_INTEGER));
   }
 
+  /**
+   * Of `lease_ids`, those whose running calls a stop ends now: the lease, or a
+   * lease above it, is past its deadline or was stopped (revoked, and not
+   * endedNormally). A lease that ended as work ends, completed, or that the
+   * ledger does not hold is left to finish: its next effect asks again.
+   */
+  stoppedAmong(lease_ids) {
+    const now = this.#now();
+    const verdict = new Map();
+    const live = [LEASE_STATE.ACTIVE, LEASE_STATE.COMPLETING];
+    const stopped = (row) =>
+      row.state === LEASE_STATE.EXPIRED ||
+      (live.includes(row.state) && row.expiry != null && now >= row.expiry) ||
+      ([LEASE_STATE.DRAINING, LEASE_STATE.REVOKED].includes(row.state) && !this.endedNormally(row.lease_id));
+    const walk = (lease_id) => {
+      const path = [];
+      let hit = false;
+      let at = this.getVerified(lease_id);
+      for (let depth = 0; at && depth <= MAX_DEPENDENCY_CHAIN; depth += 1) {
+        if (verdict.has(at.lease_id)) {
+          hit = verdict.get(at.lease_id);
+          break;
+        }
+        path.push(at.lease_id);
+        if (stopped(at)) {
+          hit = true;
+          break;
+        }
+        at = at.parent_lease_id ? this.getVerified(at.parent_lease_id) : null;
+      }
+      for (const id of path) verdict.set(id, hit);
+      return hit;
+    };
+    const ids = Array.isArray(lease_ids) ? lease_ids.filter((id) => typeof id === "string" && id) : [];
+    return [...new Set(ids)].filter(walk);
+  }
+
   /** The leases whose work `lease_id` received, as the log records them
    *  (recordDependencyNested); null when the log cannot be read. */
   dependenciesOf(lease_id) {

@@ -389,7 +389,14 @@ export class RemoteLedger {
   }
 
   leases() {
-    return { get: (lease_id) => (lease_id ? this.call("lease.get", { lease_id })?.result ?? null : null) };
+    return {
+      get: (lease_id) => (lease_id ? this.call("lease.get", { lease_id })?.result ?? null : null),
+      stoppedAmong: (lease_ids) => {
+        if (!lease_ids?.length) return [];
+        const stopped = this.call("lease.stopped", { lease_ids })?.result;
+        return Array.isArray(stopped) ? stopped : [];
+      },
+    };
   }
 
   publishGrant(command_id) {
