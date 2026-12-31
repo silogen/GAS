@@ -294,7 +294,11 @@ with `witness/witness-admin.mjs enroll`; then start the writer with
 `LEDGER_TPM_PUBKEY_FILE`, `LEDGER_WITNESS_URL` and `LEDGER_WITNESS_PUBKEY_FILE`,
 the witness's key that its cosignatures are checked against (production
 requires it, and refuses to start while the witness cannot vouch for the
-ledger). The installed services put these in `/etc/gas/broker.env`.
+ledger). The installed services put these in `/etc/gas/broker.env`. After a
+restore from backup, or while the desk cannot reach the witness, production
+starts again only once IT recovers the ledger on the witness host
+(`witness-admin recover`, "Recovering a ledger" in the witness README); it
+refuses `LEDGER_ROLLBACK_OVERRIDE`.
 
 **Protected services (`GAS_LAYOUT`).** By default a gateway refuses to start
 unless it runs as the installed services: its own system account, code and

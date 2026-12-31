@@ -344,13 +344,13 @@ test("an --env setting the broker enforces reaches broker.env too; the gateway's
       "GAS_DELEGATE_MAX_CHILDREN=2",
       "GAS_DELEGATE_MAX_LIVE=3",
       "AXIS_LEASE_TTL_SEC=600",
-      "LEDGER_ROLLBACK_OVERRIDE=witness-down",
+      "LEDGER_RECOVERY_FILE=/etc/gas/ledger-recovery.json",
       "GAS_HARNESS_TOOLS=none",
     ],
   });
   assert.deepEqual(subagentLimits(broker), { depth: 1, children: 2, live: 3 });
   assert.equal(broker.AXIS_LEASE_TTL_SEC, "600");
-  assert.equal(broker.LEDGER_ROLLBACK_OVERRIDE, "witness-down");
+  assert.equal(broker.LEDGER_RECOVERY_FILE, "/etc/gas/ledger-recovery.json");
   assert.equal(broker.GAS_HARNESS_TOOLS, undefined);
   assert.equal(gateway.GAS_DELEGATE_DEPTH, "1", "the gateway offers delegate by the same depth");
   assert.equal(gateway.GAS_HARNESS_TOOLS, "none");

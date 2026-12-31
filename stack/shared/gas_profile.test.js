@@ -186,6 +186,9 @@ test("the broker needs TPM-signed checkpoints and a witness in production; the g
   const unpinned = brokerProductionGuard({ ...base, ...LEDGER, LEDGER_WITNESS_PUBKEY_FILE: "" });
   assert.deepEqual(unpinned.reasons, ["LEDGER_WITNESS_PUBKEY_FILE missing"]);
   assert.equal(brokerProductionGuard({ ...base, ...LEDGER }).ok, true);
+  const override = brokerProductionGuard({ ...base, ...LEDGER, LEDGER_ROLLBACK_OVERRIDE: "witness down" });
+  assert.deepEqual(override.reasons, ["LEDGER_ROLLBACK_OVERRIDE (IT recovers a ledger with witness-admin recover; LEDGER_RECOVERY_FILE)"]);
+  assert.equal(brokerProductionGuard({ LEDGER_ROLLBACK_OVERRIDE: "witness down" }).ok, true, "outside production it is only recorded");
   const user = brokerProductionGuard({ ...base, ...LEDGER, GAS_LAYOUT: "user" });
   assert.ok(user.reasons.includes("GAS_LAYOUT=user (production runs the installed services)"));
   const gateway = productionGuard({ ...base, SANDBOX_SOCKET: "/run/s.sock", AXIS_SELECTOR_MODEL: "m", ...CONSULT });

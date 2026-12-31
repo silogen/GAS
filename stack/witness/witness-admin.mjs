@@ -13,14 +13,16 @@
 //   witness-admin show --ledger <id>
 //   witness-admin alarms [--since <unix s>] [--ledger <id>]
 //   witness-admin check-silence [--max-silence <s>]
+//   witness-admin recover --ledger <id> --seq <n> [--body-hash <sha256>] --by <you> --reason <text>
+//                         [--valid-for <s>] [--out <file>]
 //
 // State directory: --dir <path> or WITNESS_STATE_DIR.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 
 import { WitnessStore } from "./store.js";
-import { checkSilence, enroll, revokeKey } from "./core.js";
+import { checkSilence, enroll, recover, revokeKey } from "./core.js";
 
 const { values: opts, positionals } = parseArgs({
   allowPositionals: true,
@@ -35,6 +37,10 @@ const { values: opts, positionals } = parseArgs({
     owner: { type: "string" },
     since: { type: "string" },
     "max-silence": { type: "string" },
+    seq: { type: "string" },
+    "body-hash": { type: "string" },
+    "valid-for": { type: "string" },
+    out: { type: "string" },
   },
 });
 
@@ -106,8 +112,27 @@ try {
       say(found);
       break;
     }
+    case "recover": {
+      const out = recover(store, {
+        ledgerId: need("ledger"),
+        seq: Number(need("seq")),
+        bodyHash: opts["body-hash"] ?? null,
+        by: need("by"),
+        reason: need("reason"),
+        validForS: Number(opts["valid-for"] || 3600),
+      });
+      const text = `${JSON.stringify({ statement: out.statement, signature: out.signature }, null, 2)}\n`;
+      if (opts.out) writeFileSync(opts.out, text, { mode: 0o644 });
+      else process.stdout.write(text);
+      process.stderr.write(
+        `recovery ${out.statement.recovery_id} for ${opts.ledger} at checkpoint ${opts.seq}, valid until ${new Date(out.statement.expires_at * 1000).toISOString()}` +
+          (out.rewound ? `; checkpoints ${out.rewound.to + 1}..${out.rewound.from} set aside` : "") +
+          "\n",
+      );
+      break;
+    }
     default:
-      process.stderr.write("usage: witness-admin init|enroll|revoke-key|list|show|alarms|check-silence (see header)\n");
+      process.stderr.write("usage: witness-admin init|enroll|revoke-key|list|show|alarms|check-silence|recover (see header)\n");
       process.exit(64);
   }
 } catch (e) {

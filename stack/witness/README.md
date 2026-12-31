@@ -87,6 +87,32 @@ node witness/witness-admin.mjs revoke-key --ledger <id> --key <key_id> --by <you
 
 A cleared TPM or reimaged desk has a new key: enroll it, revoke the old one.
 
+### Recovering a ledger
+
+A production writer refuses to start on a rollback or fork, and while the
+witness cannot vouch for its ledger. The refusal names the command, with the
+checkpoint the desk's ledger now ends at:
+
+```bash
+node witness/witness-admin.mjs recover --ledger <id> --seq <n> --body-hash <sha256> \
+  --by <you> --reason "restored from backup after disk loss" [--valid-for 3600] [--out recovery.json]
+```
+
+Run it only once you know why: a restore you made, or a desk that cannot
+reach this host. The witness's history of that ledger goes back to the last
+checkpoint it holds at or before `<n>`, so it accepts the restored ledger's
+next checkpoints instead of refusing them as a fork; the checkpoints set aside
+stay in its file. A different checkpoint `<n>` held here is a fork, not a
+restore, and is refused. After a rewind the writer starts as it is, with
+nothing on the desk. The command also writes a statement signed with the
+witness key (stdout, or `--out`), valid for `--valid-for` seconds (at most a
+day): for a desk that still cannot start (the witness unreachable from it, or
+a problem in the ledger itself), give it to the writer as
+`LEDGER_RECOVERY_FILE`. The writer checks it with the pinned witness key, and
+uses it only on that ledger as it ends at checkpoint `<n>`, once. Each
+recovery is a `recovery` alarm naming who and why. `LEDGER_ROLLBACK_OVERRIDE`
+is refused in production: whoever sets the writer's environment could name one.
+
 ## Desk
 
 ```bash
@@ -108,8 +134,9 @@ URL and the witness's key (`LEDGER_WITNESS_PUBKEY_FILE`), refuses a ledger
 whose STATE disagrees with its authority log, refuses a ledger older than what
 the witness holds, and refuses to start while the witness cannot vouch for the
 ledger: it does not answer, its answer is not cosigned by that key, or it holds
-nothing for a ledger it has acknowledged (`LEDGER_ROLLBACK_OVERRIDE=<reason>`
-starts it anyway and records the reason). A gateway that reaches the ledger
+nothing for a ledger it has acknowledged, until IT recovers it ("Recovering
+a ledger"; `LEDGER_ROLLBACK_OVERRIDE` only records a reason outside production,
+and production refuses it). A gateway that reaches the ledger
 through the broker (`GAS_BROKER_SOCKET`) checkpoints nothing and ignores
 `LEDGER_*`. Before a laptop sleeps, `kill -USR2 <writer pid>` writes a
 suspend checkpoint so the silence that follows is expected; a systemd sleep
@@ -139,6 +166,7 @@ changing its id, and so does an install over one whose gateway still held it.
 | `bad_signature` / `malformed` | Not a valid checkpoint | Someone other than the desk is talking to the witness |
 | `not_enrolled` | A ledger IT has not enrolled | Enroll it, or ignore a test ledger |
 | `silence` | No checkpoint for `WITNESS_MAX_SILENCE_S`, last one not stop/suspend | The ledger's writer killed, box off the network, or checkpointing stopped |
+| `recovery` | IT ran `witness-admin recover`: `by`, `detail` (the reason), `rewound_from`/`rewound_to` when checkpoints were set aside | Confirm it was yours |
 
 ## Protocol
 

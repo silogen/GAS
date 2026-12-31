@@ -10,8 +10,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { WitnessStore } from "./store.js";
-import { acceptCheckpoint, enroll, revokeKey } from "./core.js";
-import { CHECKPOINT_KIND, checkpointBytes, checkpointHash } from "../shared/ledger_checkpoint.js";
+import { acceptCheckpoint, enroll, recover, revokeKey } from "./core.js";
+import { CHECKPOINT_KIND, checkpointBytes, checkpointHash, recoveryProblem } from "../shared/ledger_checkpoint.js";
 import { SoftwareSigner, writeSoftwareKey } from "../shared/ledger_signer.js";
 import { consistencyProof, leafHash, memoryTiles, treeRoot } from "../shared/merkle.js";
 
@@ -100,5 +100,45 @@ test("growth needs a proof from the witnessed head; shrink, stale base and broke
     assert.equal(store.latest("LEDGER-1").seq, 2);
     const replay = await submit(store, signer, grow(2, h1, [3, 9, 0]), proofs(1, [3, 9, 0]));
     assert.equal(replay.json.replay, true);
+  });
+});
+
+test("a recovery is IT's: named and bounded, a fork refused; it rewinds to a checkpoint held, and the next one follows it", async () => {
+  await withStore(async ({ store, signer, publicKeyPem, dir }) => {
+    const base = { ledgerId: "LEDGER-1", by: "it", reason: "restored from backup" };
+    assert.throws(() => recover(store, { ...base, seq: 0 }), /not enrolled/);
+    enroll(store, { ledgerId: "LEDGER-1", publicKeyPem, by: "it" });
+    const b1 = body(signer, { seq: 1, sizes: [2, 0, 0] });
+    assert.equal((await submit(store, signer, b1, {})).status, 200);
+    const h1 = checkpointHash(b1);
+    const b2 = body(signer, { seq: 2, prev: h1, sizes: [3, 0, 0] });
+    const p2 = { from_seq: 1, logs: { authority: consistencyProof(tree(3).tile, 2, 3).map(hex), events: [], device_samples: [] } };
+    assert.equal((await submit(store, signer, b2, p2)).status, 200);
+
+    assert.throws(() => recover(store, { ...base, seq: 1, bodyHash: h1, by: "" }), /--by and --reason/);
+    assert.throws(() => recover(store, { ...base, seq: 1 }), /--body-hash must be/);
+    assert.throws(() => recover(store, { ...base, seq: 0, bodyHash: h1 }), /checkpoint 0 has no --body-hash/);
+    assert.throws(() => recover(store, { ...base, seq: 1, bodyHash: h1, validForS: 86_401 }), /--valid-for/);
+    assert.throws(() => recover(store, { ...base, seq: 1, bodyHash: "e".repeat(64) }), /a fork, not a restore/);
+    assert.equal(store.latest("LEDGER-1").seq, 2, "a refused recovery rewinds nothing");
+
+    const out = recover(store, { ...base, seq: 1, bodyHash: h1, now: 5000 });
+    assert.deepEqual(out.rewound, { from: 2, to: 1 });
+    assert.equal(out.statement.expires_at, 8600);
+    const pem = store.witnessKey().publicKeyPem;
+    assert.equal(recoveryProblem(pem, out, { ledger_id: "LEDGER-1", seq: 1, body_hash: h1, now: 6000 }), null);
+    assert.equal(store.latest("LEDGER-1").seq, 1);
+
+    // The restored desk's own checkpoint 2 follows 1: accepted, where before it was a fork.
+    const other = body(signer, { seq: 2, prev: h1, sizes: [4, 0, 0] });
+    const p4 = { from_seq: 1, logs: { authority: consistencyProof(tree(4).tile, 2, 4).map(hex), events: [], device_samples: [] } };
+    assert.equal((await submit(store, signer, other, p4)).status, 200);
+    const reread = new WitnessStore(dir);
+    assert.equal(reread.latest("LEDGER-1").body_hash, checkpointHash(other));
+    assert.equal(reread.at("LEDGER-1", 2).body_hash, checkpointHash(other));
+    assert.deepEqual(
+      store.alarms({ ledgerId: "LEDGER-1" }).filter((a) => a.alarm === "recovery").map((a) => [a.by, a.rewound_from, a.rewound_to]),
+      [["it", 2, 1]],
+    );
   });
 });
