@@ -125,6 +125,29 @@ test("llm.request stamps harness join and fallback_reason", () => {
   assert.equal(e.result.total_tokens, 3);
 });
 
+test("llm.request carries prompt-cache tokens only when they were reported", () => {
+  const base = {
+    identity: id(),
+    seq: 0,
+    model: "claude-sonnet-5",
+    endpoint: "/v1/messages",
+    stream: true,
+    messages: 1,
+    promptChars: 4,
+    decision: "allow",
+  };
+  const cached = buildLlmRequest({
+    ...base,
+    result: { status: 200, durationMs: 10, promptTokens: 3, completionTokens: 5, cacheReadTokens: 9000, cacheCreationTokens: 0 },
+  });
+  assert.equal(cached.result.cache_read_tokens, 9000);
+  assert.equal(cached.result.cache_creation_tokens, 0);
+  assert.equal(cached.result.prompt_tokens, 3);
+  const plain = buildLlmRequest({ ...base, result: { status: 200, durationMs: 10, promptTokens: 3, completionTokens: 5 } });
+  assert.equal("cache_read_tokens" in plain.result, false);
+  assert.equal("cache_creation_tokens" in plain.result, false);
+});
+
 test("llm.request tokens_measured is false when usage is missing", () => {
   const e = buildLlmRequest({
     identity: id(),

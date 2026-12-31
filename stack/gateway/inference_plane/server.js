@@ -1093,6 +1093,7 @@ export function createInferenceProxy({
       result: {
         status: upstream.status, durationMs,
         promptTokens: parsed.promptTokens, completionTokens: parsed.completionTokens,
+        cacheReadTokens: parsed.cacheReadTokens, cacheCreationTokens: parsed.cacheCreationTokens,
         completionChars: parsed.completionText.length, stopReason: parsed.stopReason,
         toolUseIds: parsed.toolUseIds,
       },

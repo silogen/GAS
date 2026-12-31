@@ -226,14 +226,17 @@ export function extractResponseJson(body) {
       toolUseIds: idsOf(Array.isArray(msg.tool_calls) ? msg.tool_calls : []),
     };
   }
-  // Anthropic Messages shape.
-  return {
+  // Anthropic Messages shape. input_tokens leaves out the prompt-cache reads and
+  // writes, which are billed at their own rates.
+  const out = {
     completionText: contentToText(body?.content),
     promptTokens: numOrNull(body?.usage?.input_tokens),
     completionTokens: numOrNull(body?.usage?.output_tokens),
     stopReason: typeof body?.stop_reason === "string" ? body.stop_reason : null,
     toolUseIds: idsOf(Array.isArray(body?.content) ? body.content.filter((b) => b?.type === "tool_use") : []),
   };
+  if (body?.usage) cacheUsage(out, body.usage);
+  return out;
 }
 
 /** Accumulate completion text + token usage from a raw Anthropic SSE stream.
@@ -297,6 +300,7 @@ export function parseAnthropicSSE(raw) {
         if (u) {
           out.promptTokens = numOrNull(u.input_tokens) ?? out.promptTokens;
           out.completionTokens = numOrNull(u.output_tokens) ?? out.completionTokens;
+          cacheUsage(out, u);
         }
         break;
       }
@@ -310,8 +314,12 @@ export function parseAnthropicSSE(raw) {
         break;
       }
       case "message_delta": {
+        // The final usage, cumulative: input grows past message_start's when
+        // the model used a server tool.
         if (evt.usage) {
+          out.promptTokens = numOrNull(evt.usage.input_tokens) ?? out.promptTokens;
           out.completionTokens = numOrNull(evt.usage.output_tokens) ?? out.completionTokens;
+          cacheUsage(out, evt.usage);
         }
         if (evt.delta?.stop_reason) out.stopReason = evt.delta.stop_reason;
         break;
@@ -326,6 +334,14 @@ export function parseAnthropicSSE(raw) {
 
 function numOrNull(v) {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+/** Anthropic prompt-cache usage, set only when the provider reports it. */
+function cacheUsage(out, u) {
+  const read = numOrNull(u.cache_read_input_tokens);
+  const created = numOrNull(u.cache_creation_input_tokens);
+  if (read !== null) out.cacheReadTokens = read;
+  if (created !== null) out.cacheCreationTokens = created;
 }
 
 /** A Responses API response object: its output text, usage, status, and the

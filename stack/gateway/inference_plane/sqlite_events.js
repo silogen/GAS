@@ -455,6 +455,8 @@ export function buildLlmRequest({
           completion_chars: result.completionChars ?? null,
           stop_reason: result.stopReason ?? null,
           tokens_measured: tokensMeasured,
+          ...(result.cacheReadTokens != null ? { cache_read_tokens: result.cacheReadTokens } : {}),
+          ...(result.cacheCreationTokens != null ? { cache_creation_tokens: result.cacheCreationTokens } : {}),
           tool_use_ids: toolUseIdList(result.toolUseIds),
           ...(providerRefusal ? { provider_refusal: providerRefusal } : {}),
         }

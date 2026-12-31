@@ -254,6 +254,33 @@ test("streaming SSE: tees text back and records token usage", async () => {
   });
 });
 
+test("Anthropic prompt-cache usage reaches the llm.request row, streamed or not", async () => {
+  const usage = { input_tokens: 3, cache_read_input_tokens: 9000, cache_creation_input_tokens: 400 };
+  const json = JSON.stringify({ content: [{ type: "text", text: "OK" }], usage: { ...usage, output_tokens: 5 }, stop_reason: "end_turn" });
+  const sse = [
+    `data: ${JSON.stringify({ type: "message_start", message: { usage: { ...usage, output_tokens: 0 } } })}`,
+    "",
+    `data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { ...usage, output_tokens: 5 } })}`,
+    "",
+  ].join("\n");
+  for (const stream of [false, true]) {
+    await withProxy({
+      upstreamHandler: (req, res) => {
+        res.writeHead(200, { "content-type": stream ? "text/event-stream" : "application/json" });
+        res.end(stream ? sse : json);
+      },
+      run: async ({ port, readEvents }) => {
+        await postJson(port, "/v1/messages", { model: "Qwen3-8B-GGUF", stream, messages: [{ role: "user", content: "hi" }] });
+        await new Promise((r) => setTimeout(r, 200));
+        const call = (await readEvents()).find((e) => e.event === "llm.request");
+        assert.equal(call.result.prompt_tokens, 3);
+        assert.equal(call.result.cache_read_tokens, 9000);
+        assert.equal(call.result.cache_creation_tokens, 400);
+      },
+    });
+  }
+});
+
 const PING = 'event: ping\ndata: {"type": "ping"}\n\n';
 
 test("a silent stream gets pings between events, never inside one, and none are recorded", async () => {
