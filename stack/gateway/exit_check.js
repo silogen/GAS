@@ -12,7 +12,9 @@
 //   the publish scan (shared/publish_scan.js), deterministic: a secret's
 //     shape or a secret file's name;
 //   DefenseClaw's review of what the changes add (work_changes.js
-//     screenChanges), the advice an approver is shown.
+//     screenChanges), every rule for every file: the approver's advice
+//     counts only content rules outside scripts, but a Makefile or a
+//     package.json runs what it says.
 // Fails closed: no DefenseClaw, no answer, a file it could not read as text,
 // or more than it reads (GAS_INGRESS_SCAN_CHARS) passes nothing.
 //
@@ -49,7 +51,7 @@ export async function checkExit(added, { consult, env = {} }) {
   const scan = scanPublish(list.filter((f) => f.text !== null).map((f) => ({ path: f.path, bytes: Buffer.from(f.text, "utf8") })));
   let advice = null;
   try {
-    advice = await screenChanges(list, { consult, env });
+    advice = await screenChanges(list, { consult, env, allRules: true });
   } catch {
     advice = { class: "unreachable", reachable: false };
   }

@@ -1130,8 +1130,12 @@ started with, at most 200, `unlisted` counting the rest.
   door alone (then there is no `axis.approval.pending`; never under a hold,
   which only an approver decides). When the catalog's automatic check ran
   and did not pass, it and its `axis.approval.pending` carry `auto_check` as
-  above, with `pass: false` and `why` (which names no rule and no path). Its
-  decision is applied when it comes: an `axis.staging.release` as above, or
+  above, with `pass: false` and `why` (which names no rule and no path).
+  While releases the automatic check let through are on the head, what a
+  person is shown, and `changes_digest`, run from the generation a person
+  last approved (the pending row's `changes.base_generation`), not from the
+  head; an approval of less than the head holds when it lands clears no
+  taint. Its decision is applied when it comes: an `axis.staging.release` as above, or
   an `axis.staging.release_refused`.
 - `axis.staging.release_refused`: `staging_id`, `by`, `reason` (`conflict`,
   `missing_content`, `lease_revoked` with `not_live`: `turn` when the agent's

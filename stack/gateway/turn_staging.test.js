@@ -891,6 +891,16 @@ test("tainted_exits release auto_check: a tainted release DefenseClaw and the pu
       assert.match(await call("release"), /^awaiting_approval:/);
       assert.equal(headFile("b.txt"), null);
       assert.equal(events("axis.staging.release_held").at(-1).auto_check?.pass, false);
+
+      // The developer is shown a.txt too: no person saw it reach the head.
+      const door = gw.projectDoor.staging;
+      const id = door.status().stagings.find((s) => s.files.includes("b.txt")).id;
+      const shown = door.showRelease(id);
+      assert.deepEqual([shown.files, shown.base_generation], [["a.txt", "b.txt"], 0]);
+      assert.match(shown.text, /since generation 0, the head as a person last approved it/);
+      const r = door.decideRelease(id, { decision: "approved", digest: shown.digest, by: "alice" });
+      assert.deepEqual([r.outcome, r.cleared_taint], ["released", true]);
+      assert.equal(gw.pullTainted(), null, "approved having seen both, the developer can pull them");
     }, {
       sandbox: false,
       catalog: { ...CATALOG, tainted_exits: { release: "auto_check" } },

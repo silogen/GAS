@@ -41,7 +41,8 @@
 // still holds exactly that (else approval_stale). If the head moved on
 // meanwhile, the approved changes land on the head as it is now, unless one
 // of its paths changed there too (conflict). An approved landing clears the
-// mark.
+// mark. The head keeps the generation a person last saw (unseen_since) while
+// releases GAS's own checks approved are on it (release, below).
 //
 // Hold: an approver may put the work's releases on hold (hold.json). It is
 // written under the release lock, so once hold returns, every release takes
@@ -822,8 +823,14 @@ export function createStagingStore({ root, work, now = Date.now }) {
    * it needs while the work is on hold. Released, it also gives
    * `attribution`, each file's commit. `authorize` must synchronously
    * accept the locked snapshot, for review (next null) or publication.
+   *
+   * Unseen: a release GAS's own checks approved (`checked`) leaves on the
+   * head the generation a person last saw (`unseen_since`). A person's
+   * approval of what the head held at generation `seenThrough` lifts it; a
+   * person's approval shown less than the head holds now keeps it, and says
+   * so (`unseen_since`). A release that needed no approval lifts it.
    */
-  function release(id, { taint = null, approved = null, approvedUnder = null, authorize } = {}) {
+  function release(id, { taint = null, approved = null, approvedUnder = null, checked = false, seenThrough = null, authorize } = {}) {
     return withLock(() => {
       const h = head();
       const state = readJson(turnPath(id));
@@ -881,13 +888,17 @@ export function createStagingStore({ root, work, now = Date.now }) {
         if (repaired !== old) save(repaired);
       }
       const generation = h.generation + 1;
+      const wasUnseen = Number.isSafeInteger(h.unseen_since) ? h.unseen_since : null;
+      const unseen = checked ? (wasUnseen ?? h.generation) : approved && seenThrough !== h.generation ? wasUnseen : null;
+      const { unseen_since: _was, ...rest } = h;
       const next = {
-        ...h,
+        ...rest,
         generation,
         files,
         wrote: headWrote,
         at: now(),
         released: { staging_id: id, staging_digest: stagingDigest(state), session: state.session, turn: state.turn, ...(approved ? { approved: true } : {}) },
+        ...(unseen !== null ? { unseen_since: unseen } : {}),
       };
       const landed = releasedState(state, next);
       const result = {
@@ -896,6 +907,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
         files: changed,
         attribution: changed.map((rel) => ({ path: rel, commit: headWrote[rel] })),
         ...(approved ? { cleared_mark: Boolean(state.tainted) } : {}),
+        ...(unseen !== null && !checked ? { unseen_since: unseen } : {}),
       };
       const refused = publish(next, guard);
       return refused ?? saveAfterCommit(landed, result);

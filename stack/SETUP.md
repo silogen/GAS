@@ -712,7 +712,9 @@ publish scan finds nothing in what the changes add and DefenseClaw
 (`DEFENSECLAW_CONSULT=enforce`) answers, reads every added file and calls it
 clean. Anything else still goes to a person: what does not pass, a release
 under an approver's hold, or one whose rows say `approver: approvers`. A pass
-clears no taint. The checks do not find an encoded, split or short secret,
+clears no taint, and until a person approves a release the head is shown
+from the generation a person last approved, with what passed since, so what
+passed is in what they approve. The checks do not find an encoded, split or short secret,
 or code that does harm without a known shape, and do not read deletions: set
 `pull` to `auto_check` only where an unattended tainted change in the
 developer's checkout is acceptable. Each release
