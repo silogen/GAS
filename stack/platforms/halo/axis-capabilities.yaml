@@ -7,6 +7,8 @@
 # policies (axis-capabilities.digest). A capability may add read-only paths
 # and, outside ReadOnly, device nodes under /dev. It cannot add writable paths,
 # denies, syscalls, limits or network: those belong to the envelope.
+# public: true says its read-only paths hold nothing private, so a row's output
+# is not kept from the model for reading them (shared/output_flow.js).
 # No gpu yet: the ROCm runtime needs sched_setaffinity, which AXIS's native
 # seccomp allowlist refuses.
 version: 1
@@ -15,3 +17,4 @@ capabilities:
     description: The ROCm runtime and tools under /opt/rocm, read-only.
     read_only:
       - /opt/rocm
+    public: true

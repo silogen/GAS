@@ -17,6 +17,7 @@ import {
   sandboxEnvAllowlist,
   stripAxisLogs,
   formatToolResult,
+  withheldNote,
   sha256Text,
   redactCommand,
 } from "../axis.js";
@@ -86,6 +87,29 @@ test("formatToolResult without bodies is hashes and exit, not output", () => {
   assert.match(txt, /\[duration_ms 9\]/);
   assert.match(txt, new RegExp(`stdout_sha256 ${sha256Text("out")}`));
   assert.match(txt, new RegExp(`stderr_sha256 ${sha256Text("err")}`));
+});
+
+test("a result without output says why and what to do, in a text that is the same whatever the output", () => {
+  const note = withheldNote({ row: "Testing", turnRow: "Investigation", turnEnvelope: "ReadOnly" });
+  assert.equal(
+    note,
+    '[output hidden: this ran under row "Testing", not this turn\'s own row "Investigation", and its output may carry what "Investigation" cannot see. ' +
+      'To see a command\'s output, run it again with authority "Investigation" (ReadOnly: only a command that does not write can run there). ' +
+      'A command that only "Testing" may run needs "Testing", whose output is never shown here: running it again under "Testing" will not show it.]',
+  );
+  const a = formatToolResult({ code: 0, stdout: "secret one", stderr: "", durationMs: 3 }, { bodies: false, note });
+  const b = formatToolResult({ code: 0, stdout: "another secret", stderr: "", durationMs: 3 }, { bodies: false, note });
+  assert.equal(a.split("\n").at(-1), note);
+  assert.equal(b.split("\n").at(-1), note);
+  assert.doesNotMatch(a, /secret/);
+  assert.equal(formatToolResult({ code: 0, stdout: "out" }, { note }), "out\n[exit 0]", "a result with its output has no note");
+
+  assert.match(withheldNote({ row: "Testing", turnRow: "Development", turnEnvelope: "ExecuteLocal" }),
+    /run it again with authority "Development" if that row can run it\. A command that only "Testing" may run needs "Testing", whose output is never shown here/);
+  for (const turnRow of [null, "Testing"]) {
+    assert.equal(withheldNote({ row: "Testing", turnRow }),
+      '[output hidden: this ran under row "Testing", whose output may carry what this conversation may not see. Running it again under "Testing" will not show it.]');
+  }
 });
 
 test("formatToolResult flags timeout", () => {

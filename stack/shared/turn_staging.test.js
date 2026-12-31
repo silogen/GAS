@@ -657,6 +657,58 @@ test("a hold: every release needs an approver, only an approval under that hold 
   assert.equal(store.release(st2.id).outcome, "released", "lifted, a release is decided as before");
 });
 
+test("unseen: the head keeps the generation a person last saw while checked releases are on it, until a person approves what it holds", async (t) => {
+  const { lease, store } = world(t);
+  store.initHead(lease("l0", { "a.txt": "a\n" }));
+  const taint = { reason: "web_fetch" };
+  let n = 0;
+  const staged = async (rel, text) => {
+    const st = store.open({ session: "s", turn: ++n });
+    const l = lease(`l${n}`);
+    store.applyTo(l, store.bringUpPlan(st, {}));
+    const have = await scanSelected(l);
+    write(l, rel, text);
+    store.commit(st.id, { lease: `l${n}`, dir: l, have, now: await scanSelected(l), taint });
+    assert.equal(store.release(st.id, { taint }).outcome, "needs_approval");
+    return { id: st.id, shown: store.releaseChanges(store.get(st.id)), seenThrough: store.head().generation };
+  };
+
+  const one = await staged("b.txt", "b\n");
+  const r1 = store.release(one.id, { taint, approved: one.shown, checked: true });
+  assert.deepEqual([r1.outcome, r1.unseen_since, store.head().unseen_since], ["released", undefined, 0]);
+  const two = await staged("c.txt", "c\n");
+  store.release(two.id, { taint, approved: two.shown, checked: true });
+  assert.equal(store.head().unseen_since, 0, "a second pass keeps the first generation no person saw past");
+
+  // A person shown the head as it was before a later pass: it lands, and the head stays unseen.
+  const three = await staged("d.txt", "d\n");
+  const four = await staged("e.txt", "e\n");
+  store.release(four.id, { taint, approved: four.shown, checked: true });
+  const r3 = store.release(three.id, { taint, approved: three.shown, seenThrough: three.seenThrough });
+  assert.deepEqual([r3.outcome, r3.unseen_since, store.head().unseen_since], ["released", 0, 0]);
+
+  // A person shown everything the head holds lifts it.
+  const five = await staged("f.txt", "f\n");
+  const r5 = store.release(five.id, { taint, approved: five.shown, seenThrough: five.seenThrough });
+  assert.deepEqual([r5.outcome, r5.unseen_since, store.head().unseen_since], ["released", undefined, undefined]);
+
+  // A release that needed no approval keeps it: nobody saw g.txt for it.
+  const six = await staged("g.txt", "g\n");
+  store.release(six.id, { taint, approved: six.shown, checked: true });
+  assert.equal(store.head().unseen_since, 5);
+  const st = store.open({ session: "s", turn: 99 });
+  const l = lease("l99");
+  store.applyTo(l, store.bringUpPlan(st, {}));
+  const have = await scanSelected(l);
+  write(l, "h.txt", "h\n");
+  store.commit(st.id, { lease: "l99", dir: l, have, now: await scanSelected(l) });
+  const r7 = store.release(st.id);
+  assert.deepEqual([r7.outcome, r7.unseen_since, store.head().unseen_since], ["released", undefined, 5]);
+  const eight = await staged("i.txt", "i\n");
+  store.release(eight.id, { taint, approved: eight.shown, seenThrough: eight.seenThrough });
+  assert.equal(store.head().unseen_since, undefined);
+});
+
 test("an approved release after the head moved lands on the head as it is now, unless a path changed there too", async (t) => {
   const { lease, store } = world(t);
   const base = { "a.txt": "a\n", "b.txt": "b\n" };

@@ -433,6 +433,7 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   issueTicket?: (handle: string) => Promise<{ok: boolean, ticket?: string, reason?: string}>,
  *   syncLease?: (leaseId: string) => Promise<object>,
  *   resultBodies?: boolean,
+ *   resultNote?: string | null,
  *   argvRedacted?: string[] | null,
  *   toolName?: string,
  *   shell?: string | null,
@@ -442,7 +443,8 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   timeoutMs?: number | null,
  *   installTool?: string | null,
  * }} args
- *   resultBodies false returns exit and hashes to the agent, not the output.
+ *   resultBodies false returns exit and hashes to the agent, not the output,
+ *   and resultNote (axis.js withheldNote), which says why.
  *   A file tool call (file_tools.js) brings the argv the ledger records for it
  *   (its tool and arguments, contents as digests), its tool's name, and its
  *   shell form, where its paths are written out; a run call records its
@@ -495,6 +497,7 @@ export async function handleRun({
   issueTicket = null,
   syncLease = null,
   resultBodies = true,
+  resultNote = null,
   argvRedacted: recordedArgv = null,
   toolName = "run",
   shell = null,
@@ -1028,7 +1031,7 @@ export async function handleRun({
       result,
       durable,
       receipt,
-      mcpText: formatToolResult(result, { bodies: resultBodies }),
+      mcpText: formatToolResult(result, { bodies: resultBodies, note: resultNote }),
     };
   }
 
@@ -1228,7 +1231,7 @@ export async function handleRun({
       receipt,
       // The commit GAS built and pushed, not the workspace's HEAD: open_pull_request takes this one.
       mcpText:
-        formatToolResult(result, { bodies: resultBodies }) +
+        formatToolResult(result, { bodies: resultBodies, note: resultNote }) +
         (result.code === 0 ? `\n[GAS pushed commit ${grant.commit_sha} to ${grant.ref} on ${grant.repo}.]` : ""),
     };
   }
@@ -1298,6 +1301,6 @@ export async function handleRun({
     durable,
     receipt,
     outside,
-    mcpText: failedRunText(formatToolResult(result, { bodies: resultBodies }), result, { ...ranUnder, installTool }, outside),
+    mcpText: failedRunText(formatToolResult(result, { bodies: resultBodies, note: resultNote }), result, { ...ranUnder, installTool }, outside),
   };
 }

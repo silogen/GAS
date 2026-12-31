@@ -10,8 +10,9 @@
 //   llm.request          `chat <model>`, kind CLIENT, its gen_ai.* attributes,
 //                        from `time - result.duration_ms` to `time`
 //   axis.toolcall        `execute_tool <tool.name>`, with gen_ai.tool.call.id;
-//   outside, fetch,      the arguments are the redacted argv the ledger holds
-//   search, subagent
+//   outside, fetch,      the arguments are the redacted argv the ledger holds;
+//   search, subagent     a subagent's `execute_tool delegate` lasts until its
+//                        subagent ended, and the shipper sends it only then
 //   the row that closes  the turn's root span, `invoke_agent`, which no row
 //   a turn               holds: every row of a turn is under `root_span_id`.
 //                        Its `llm.turn_classified` gives its start, prompt and
@@ -29,18 +30,26 @@
 //                        lease's trace, and a span from its event_id
 //   a row's policy       control spans no row holds (decisionSpansOfRow),
 //   checks               `apply_guardrail <guardian> <target>` as the GenAI
-//                        draft names them: admission and each engine, and the sandbox run,
-//                        under a tool call; DefenseClaw on the prompt under
-//                        the turn's root, timed from the row's latencies
+//                        draft names them: admission, with each engine and
+//                        then the tool call's `execute_tool` under it, as the
+//                        call ran only once admitted; DefenseClaw on the
+//                        prompt under the turn's root, timed from the row's
+//                        latencies
 //   any other row        a workflow span named after its event, at its time,
 //                        its input and output naming the row
+//
+// The shipper then names each span's agent (asAgent): the turn's root is
+// `invoke_agent <harness>`, and a subagent's spans go under the delegate call
+// that started it, in that call's trace.
 //
 // Splunk Agent Observability names the span types it takes (agent, LLM, tool,
 // retriever, workflow) and what each must hold. `genai` spans are the first
 // three and the control spans; the other rows (results, turn ends, sessions)
 // are sent only with the span set `all`.
 //
-// Every span of a turn is a child of the turn's root. The ledger's parents are
+// Every span of a turn is a child of the turn's root, but for a tool call GAS
+// checked: its admission takes its place and the execute_tool goes under it,
+// so the tree reads in the order things happened. The ledger's parents are
 // causal (a tool call under the model request that asked for it, its result
 // under the call), but Splunk Agent Observability gives a model call's span no
 // children, as the GenAI conventions put chat and execute_tool side by side
@@ -203,13 +212,14 @@ function decisionOf(e) {
   const gas = e.decision === "block"
     ? `GAS blocked it (${e.block_reason ?? a.reason ?? "?"})`
     : `GAS ${verdictWord(a.decision)} it${a.reason ? ` (${a.reason})` : ""}`;
+  const axis = axisDecision(e);
   const line = [
     `${gas}${e.envelope ? ` under ${e.envelope}` : ""}${under ? `, ${under}` : ""}`,
     dc.line, amd.line,
     !axisPolicy ? null
       : e.outcome === "not_run" ? `not run, so AXIS policy ${short(axisPolicy)} was not reached`
-        : `AXIS ${e.axis_enforced === false ? "did not enforce" : "enforced"} policy ${short(axisPolicy)}${e.sandbox?.backend ? ` in ${e.sandbox.backend}` : ""}` +
-          `${Array.isArray(e.axis_degraded) && e.axis_degraded.length ? ` (degraded: ${e.axis_degraded.join(", ")})` : ""}`,
+        : `AXIS ${AXIS_SAID[axis]} policy ${short(axisPolicy)}${e.sandbox?.backend ? ` in ${e.sandbox.backend}` : ""}` +
+          `${axis === "degraded" ? ` (degraded: ${e.axis_degraded.join(", ")})` : ""}`,
   ].filter(Boolean).join("; ");
   return {
     attributes: {
@@ -235,6 +245,15 @@ function decisionOf(e) {
   };
 }
 
+/** What AXIS did with its policy in a run: enforced, degraded, not_enforced or unknown. */
+function axisDecision(e) {
+  if (Array.isArray(e.axis_degraded) && e.axis_degraded.length) return "degraded";
+  return e.axis_enforced === true ? "enforced" : e.axis_enforced === false ? "not_enforced" : "unknown";
+}
+// The decision summary says what gas.axis.decision says: only an enforced run
+// reads as contained.
+const AXIS_SAID = { enforced: "enforced", unknown: "enforcement unknown for", not_enforced: "did not enforce", degraded: "did not enforce" };
+
 function tool(e, [toolName, callId]) {
   const run = e.event === "axis.toolcall";
   const failed = e.decision === "block"
@@ -246,8 +265,13 @@ function tool(e, [toolName, callId]) {
     name: `execute_tool ${toolName}`,
     kind: SPAN_KIND.INTERNAL,
     duration: e.result?.duration_ms,
-    startAt: t?.timing === "reconstructed" ? t.admitStart : undefined,
     attributes: {
+      ...(run && e.outcome && e.outcome !== "not_run" ? {
+        "gas.axis.decision": axisDecision(e),
+        "gas.axis.mode": e.axis_mode_effective ?? null,
+        "gas.run.exit": e.result?.exit ?? null,
+        "gas.run.outcome": e.outcome,
+      } : {}),
       "gas.run.duration_ns": nanosOf(t ? t.runMs : e.result?.duration_ms),
       "gas.admission.duration_ns": nanosOf(t?.total),
       "gas.admission.timing": t?.timing ?? null,
@@ -276,10 +300,13 @@ function turnRoot(e, { end, answer, closedBy, refused }) {
   const failed = refused ? error(refused) : null;
   const consult = e.consult && typeof e.consult === "object" ? e.consult : null;
   const prompt = engineOf("defenseclaw.prompt", consult);
+  // From where the classification, and the prompt's check beside it, began.
+  const classified = latency(e.classify_ms);
   return {
     spanId: e.parent_span_id,
     name: "invoke_agent",
     kind: SPAN_KIND.INTERNAL,
+    startAt: classified != null && classified >= 0 ? Number(e.time) - classified / 1000 : undefined,
     end,
     attributes: {
       "gen_ai.operation.name": "invoke_agent",
@@ -457,15 +484,19 @@ export function closesTurnKind(e) {
  * The span of one ledger row, or null when the row has no trace and span.
  *
  * @param {{ id: number, data: object }} row
- * @param {{ turnRoot?: (traceId: string) => string|null, toolName?: (toolUseId: string) => string|null }} ctx
+ * @param {{ turnRoot?: (traceId: string) => string|null, toolName?: (toolUseId: string) => string|null,
+ *           turnBegun?: (traceId: string) => number|null, subagentEnd?: (session: string) => number|null }} ctx
  *   `turnRoot`: the root span of a trace's turn, which every span of the turn
  *   is under (the parent as written when unknown); `toolName`: the tool a call
- *   id ran, named in a model call's output
+ *   id ran, named in a model call's output; `turnBegun`: when a trace's turn
+ *   was classified, before which none of its model calls went upstream;
+ *   `subagentEnd`: when a subagent's delegate call ended, which it lasts
+ *   until; the shipper sends that span only then
  * @returns {{ genai: boolean, resource: object, span: object }|null}
  *   `genai`: an agent, model-call, tool or control span, not a workflow span
  */
 export function spanOfRow(row, ctx = {}) {
-  return toSpan(row, ctx, null);
+  return toSpan(row, ctx, null)?.converted ?? null;
 }
 
 /**
@@ -490,7 +521,7 @@ export function turnRootOfRow({ id, data: e }, { turnOpener = () => null, closes
   if (ENDS_OPEN_TURN.has(e?.event)) {
     const open = typeof e.identity?.session === "string" ? openTurnBefore(id, e.identity.session) : null;
     if (!open || !SPAN.test(open.data?.parent_span_id ?? "") || !TRACE.test(open.data?.trace_id ?? "")) return null;
-    return toSpan(open, {}, { end: Number(e.time), answer: turnAnswer(open.data.trace_id), closedBy: id, refused: null });
+    return toSpan(open, {}, { end: Number(e.time), answer: turnAnswer(open.data.trace_id), closedBy: id, refused: null })?.converted ?? null;
   }
   if (!closesTurnKind(e) || !TRACE.test(e.trace_id ?? "") || !closesTurn(e.trace_id, id)) return null;
   const open = turnOpener(e.trace_id);
@@ -498,10 +529,10 @@ export function turnRootOfRow({ id, data: e }, { turnOpener = () => null, closes
   const refused = e.event === "llm.request" ? refusalOf(e) : null;
   const answer = refused ? { text: `[refused by GAS: ${refused}]` }
     : e.event === "llm.request" && answerOf(e) ? answerOf(e) : turnAnswer(e.trace_id);
-  return toSpan(open, {}, { end: Number(e.time), answer, closedBy: id, refused });
+  return toSpan(open, {}, { end: Number(e.time), answer, closedBy: id, refused })?.converted ?? null;
 }
 
-function toSpan({ id, data: e }, { turnRoot: rootOf = () => null, toolName = () => null, turnAt = () => null }, closing) {
+function toSpan({ id, data: e }, { turnRoot: rootOf = () => null, toolName = () => null, turnAt = () => null, turnBegun = () => null, subagentEnd = () => null }, closing) {
   const root = closing !== null;
   const authority = layerOf(e?.event) === "authority";
   const made = authority ? controlIds(e) : null;
@@ -523,16 +554,24 @@ function toSpan({ id, data: e }, { turnRoot: rootOf = () => null, toolName = () 
         : authority ? { ...control(e), workflow: housekeeping(e) }
           : workflow(e);
   const turn = root || into ? into?.rootSpanId ?? null : ownTrace ? rootOf(traceId) : null;
-  const parentSpanId = root ? null : SPAN.test(turn ?? "") && turn !== spanId ? turn : written;
-  const causedBy = !root && written && written !== parentSpanId
+  const under = root ? null : SPAN.test(turn ?? "") && turn !== spanId ? turn : written;
+  const parentSpanId = !root && toolRow && policyChecked(e) ? childSpanId(spanId, "admission") : under;
+  const causedBy = !root && written && written !== under
     ? [{ traceId, spanId: written, attributes: { "gas.link.type": "caused_by" } }]
     : [];
   const session = e.identity?.session ?? null;
   const time = Number(e.time);
-  const start = Number.isFinite(shape.startAt) ? shape.startAt
+  const from = Number.isFinite(shape.startAt) ? shape.startAt
     : Number.isFinite(shape.duration) && shape.duration > 0 ? time - shape.duration / 1000 : time;
-  const end = Math.max(time, Number(shape.end) || time);
-  return {
+  // A model call's duration counts from when the harness's request came in,
+  // before the prompt was checked and the turn classified; it went upstream
+  // after them.
+  const begun = e.event === "llm.request" && ownTrace ? Number(turnBegun(e.trace_id)) : NaN;
+  const start = Number.isFinite(begun) && begun > from && begun < time ? begun : from;
+  // A delegate call lasts until its subagent ends.
+  const ended = e.event === "axis.subagent.start" ? Number(subagentEnd(e.subagent?.session)) : NaN;
+  const end = Math.max(time, Number(shape.end) || time, Number.isFinite(ended) ? ended : time);
+  return { under, converted: {
     genai: !shape.workflow,
     resource: { ...e.resource, ...(session ? { "splunk_ao.session.id": session } : {}) },
     span: {
@@ -562,7 +601,7 @@ function toSpan({ id, data: e }, { turnRoot: rootOf = () => null, toolName = () 
       events: (shape.events ?? []).map((ev) => ({ ...ev, timeNs: nanos(time) })),
       status: shape.status ?? null,
     },
-  };
+  } };
 }
 
 // Latencies are written rounded; an engine may read up to this much longer
@@ -605,8 +644,10 @@ function admissionTiming(e) {
   };
 }
 
-/** An admission from one engine is that engine's check, with no span under it. */
-const singleEngine = (t) => t.engines.length === 1 && t.engines[0] === t.engine;
+/** Whether a tool call's row has policy checks to send, which its execute_tool goes under. */
+function policyChecked(e) {
+  return Boolean(admissionTiming(e)?.engine);
+}
 
 const ENGINE_LABEL = { defenseclaw: "defenseclaw", "amd-rules": "amd_rules" };
 const engineLabel = (name) => ENGINE_LABEL[name] ?? String(name ?? "engine").replace(/[^A-Za-z0-9_.-]/g, "_");
@@ -727,7 +768,6 @@ function admissionShape(e, t) {
     guard: guardrail({ guardian: "gas", stage: "command", verdict: a.decision, reason: withRules(a.reason ?? null, rules), policy: a.policy_digest ?? g?.policy_digest ?? null }),
     policyEvent: "gas.admission",
     input: checkedCommand(e),
-    leaf: singleEngine(t) ? { name: "gas", stage: "command", verdict: a.decision, unreachable: g?.reachable === false ? String(g?.reason ?? "no verdict") : null } : null,
     summary,
     failed: g?.reachable === false ? error("engine_unreachable", `${g.name ?? "engine"} gave no verdict: ${g.reason ?? "?"}`) : null,
     attributes: {
@@ -746,37 +786,6 @@ function admissionShape(e, t) {
       "gas.authority.label": a.authority?.label ?? null,
       "gas.timing": t.timing,
       "gas.timing.why": t.why,
-    },
-  });
-}
-
-/** The command's run in the sandbox, and whether AXIS enforced its policy there. */
-function runShape(e, t) {
-  const policy = e.policy_digest ?? t.admission.evidence?.find?.((x) => x?.kind === "policy")?.digest ?? null;
-  const degraded = Array.isArray(e.axis_degraded) ? e.axis_degraded.map(String) : [];
-  const decision = degraded.length ? "degraded" : e.axis_enforced === true ? "enforced" : e.axis_enforced === false ? "not_enforced" : "unknown";
-  const summary = `ran for ${t.runMs} ms${e.sandbox?.backend ? ` in ${e.sandbox.backend}` : ""}, exit ${e.result?.exit ?? "?"}; ` +
-    `AXIS ${decision === "enforced" ? "enforced" : decision === "unknown" ? "enforcement unknown for" : "did not enforce"} policy ${short(policy)}` +
-    `${degraded.length ? ` (degraded: ${degraded.join(", ")})` : ""}`;
-  return controlShape({
-    name: "sandbox run",
-    policyEvent: "axis.run",
-    input: checkedCommand(e),
-    summary,
-    attributes: {
-      "gas.policy.engine": "axis",
-      "gas.policy.stage": "run",
-      "gas.policy.decision": decision,
-      "gas.policy.policy_digest": policy,
-      "gas.axis.enforced": e.axis_enforced ?? null,
-      "gas.axis.mode": e.axis_mode_effective ?? null,
-      "gas.axis.degraded": degraded,
-      "gas.axis.degraded_lines": Array.isArray(e.axis_degraded_lines) ? e.axis_degraded_lines.map(String) : [],
-      "gas.sandbox.backend": e.sandbox?.backend ?? null,
-      "gas.run.duration_ns": nanosOf(t.runMs),
-      "gas.run.exit": e.result?.exit ?? null,
-      "gas.run.outcome": e.outcome ?? null,
-      "gas.timing": "reconstructed",
     },
   });
 }
@@ -808,12 +817,12 @@ function childOf(base, label, parentSpanId, startS, endS, shape) {
 /**
  * The control spans a row's policy checks make, which no row of their own
  * holds: for a tool call, `apply_guardrail gas tool_call` (the combined
- * verdict) with `apply_guardrail <engine> tool_call` under it for each engine,
- * and `sandbox run` when the command ran, all under its `execute_tool`; for
- * `llm.turn_classified`, `apply_guardrail defenseclaw llm_input` under the
- * turn's root when DefenseClaw checked
- * the prompt. Their ids come from the row's span, so a resent row makes the
- * same spans. Rows with none give [].
+ * verdict) where its `execute_tool` would be, with `apply_guardrail <engine>
+ * tool_call` under it for each engine and the `execute_tool` after them, as
+ * the call was decided before it ran; for `llm.turn_classified`,
+ * `apply_guardrail defenseclaw llm_input` under the turn's root when
+ * DefenseClaw checked the prompt. Their ids come from the row's span, so a
+ * resent row makes the same spans. Rows with none give [].
  *
  * @param {{ id: number, data: object }} row
  * @param {object} ctx as spanOfRow
@@ -822,22 +831,20 @@ function childOf(base, label, parentSpanId, startS, endS, shape) {
 export function decisionSpansOfRow(row, ctx = {}) {
   const e = row?.data;
   if (e?.event === "llm.turn_classified") return promptCheckSpans(row, ctx);
-  if (!TOOL_ROWS[e?.event]) return [];
+  if (!TOOL_ROWS[e?.event] || !policyChecked(e)) return [];
   const t = admissionTiming(e);
-  if (!t || !t.engine) return [];
-  const base = spanOfRow(row, ctx);
-  if (!base) return [];
+  const made = toSpan(row, ctx, null);
+  if (!made) return [];
+  const base = made.converted;
   const known = t.timing === "reconstructed";
-  const admission = childOf(base, "admission", base.span.spanId, t.admitStart, known ? t.admitEnd : t.admitStart, admissionShape(e, t));
-  const engines = singleEngine(t) ? [] : t.engines;
+  const admission = childOf(base, "admission", made.under, t.admitStart, known ? t.admitEnd : t.admitStart, admissionShape(e, t));
   return [
     admission,
-    ...engines.map((g, i) => {
+    ...t.engines.map((g, i) => {
       const start = t.admitStart;
       const end = known ? start + Number(g.latency_ms) / 1000 : start;
       return childOf(base, `engine:${i}:${g?.name ?? "?"}`, admission.span.spanId, start, end, engineShape(g, "command", t.timing, t.why, checkedCommand(e)));
     }),
-    ...(t.ran ? [childOf(base, "run", base.span.spanId, t.runStart, t.runEnd, runShape(e, t))] : []),
   ];
 }
 
@@ -861,6 +868,57 @@ function promptCheckSpans(row, ctx) {
   const shape = engineShape({ name: c.producer ?? "defenseclaw", ...c }, "prompt", why ? "unavailable" : "reconstructed", why, checkedPrompt(e));
   shape.attributes["gas.policy.class"] = c.class ?? null;
   return [childOf(base, "prompt", base.span.parentSpanId ?? base.span.spanId, start, end, shape)];
+}
+
+// The spans an agent's name and id go on. A span with no operation of these
+// and an agent name is typed an agent by Splunk Agent Observability, so
+// workflow and control spans do not get them.
+const AGENT_OPERATIONS = new Set(["invoke_agent", "chat", "execute_tool"]);
+
+/**
+ * A span as the agent whose session it is. The turn's root is
+ * `invoke_agent <name>`, and it, its model calls and its tool calls carry
+ * gen_ai.agent.name and gen_ai.agent.id (the session), which Splunk Agent
+ * Observability lists agents by. A subagent's spans go into the trace of the
+ * turn that delegated it, whatever has no parent there under the
+ * `execute_tool delegate` span that started it, so one trace holds the agent
+ * and what it delegated: the receiver nests by parent, and does not draw the
+ * `delegated_by` link. They keep their session in `gas.session` and the trace
+ * the ledger gave them in `gas.trace.written`, and are in the delegating
+ * session's conversation.
+ *
+ * @param {{ genai: boolean, resource: object, span: object }} converted
+ * @param {{ agentOf?: (session: string) => { name: string|null, id: string, version: string|null,
+ *           depth: number, parentSession: string|null, conversation: string,
+ *           under: { traceId: string, spanId: string }|null }|null,
+ *           traceOf?: (traceId: string) => string }} ctx
+ *   `agentOf`: the agent of a session, null when not known; `under`, for a
+ *   subagent, the span that started it, in the trace it is sent in;
+ *   `traceOf`: the trace a ledger trace's spans are sent in
+ */
+export function asAgent(converted, { agentOf = () => null, traceOf = (t) => t } = {}) {
+  const session = converted.span.attributes["gas.session"];
+  const agent = typeof session === "string" && session ? agentOf(session) : null;
+  if (!agent) return converted;
+  const op = converted.span.attributes["gen_ai.operation.name"];
+  const span = { ...converted.span, attributes: { ...converted.span.attributes } };
+  if (AGENT_OPERATIONS.has(op)) {
+    span.attributes["gen_ai.agent.name"] = agent.name ?? null;
+    span.attributes["gen_ai.agent.id"] = agent.id;
+  }
+  if (op === "invoke_agent") {
+    if (agent.name) span.name = `invoke_agent ${agent.name}`;
+    span.attributes["gen_ai.agent.version"] = agent.version ?? null;
+  }
+  if (!agent.under) return { ...converted, span };
+  span.attributes["gas.trace.written"] ??= span.traceId;
+  span.attributes["gas.agent.parent_session"] = agent.parentSession;
+  span.attributes["gas.agent.depth"] = agent.depth;
+  span.attributes["gen_ai.conversation.id"] = agent.conversation;
+  span.traceId = agent.under.traceId;
+  span.parentSpanId ??= agent.under.spanId;
+  span.links = span.links.map((l) => ({ ...l, traceId: l.spanId === agent.under.spanId ? agent.under.traceId : traceOf(l.traceId) }));
+  return { ...converted, resource: { ...converted.resource, "splunk_ao.session.id": agent.conversation }, span };
 }
 
 /** Spans grouped by resource, as encodeExportTraceRequest takes them. */
