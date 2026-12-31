@@ -182,6 +182,9 @@ pub enum ControlOperation {
     Create {
         spec: CreateSpec,
     },
+    /// While it waits, the caller may write one `ExecCancel` on the
+    /// connection; the exec then ends as at its deadline, its processes
+    /// killed, and answers as usual.
     Exec {
         spec: ExecSpec,
     },
@@ -310,6 +313,13 @@ pub enum ControlOperation {
 pub struct ControlRequest {
     pub version: u16,
     pub op: ControlOperation,
+}
+
+/// `{"cancel":true}`, after an `Exec` on its connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecCancel {
+    pub cancel: bool,
 }
 
 /// Content digests of what booted, so audit can prove which sandbox ran.

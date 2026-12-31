@@ -71,7 +71,7 @@ import {
   redeemReceipt,
   redeemService,
 } from "./checks.js";
-import { approvalRecordFromWire, checkTurnApproval, childApproved } from "./approvals.js";
+import { approvalRecordFromWire, checkTurnApproval, childApproved, takeOutsideTool } from "./approvals.js";
 import { identityFromWire, identityPatch } from "./identity_wire.js";
 import { APPROVER_OPS, BROKER_EVENTS, GATEWAY_OPS, HELPER_OPS, PROXY_OPS, readLines, send } from "./protocol.js";
 
@@ -94,6 +94,9 @@ function callEnv(own, claimed) {
   for (const key of COMMAND_ID_OVERRIDES) delete out[key];
   return out;
 }
+
+/** The most leases one lease.stopped asks about: a gateway's running calls. */
+const MAX_STOPPED_ASK = 256;
 
 function str(v) {
   return typeof v === "string" && v ? v : null;
@@ -250,6 +253,10 @@ export async function startBroker({
     },
     device_sample: ({ sample }) => ({ ok: true, result: sink.recordDeviceSample(sample ?? null) }),
     "lease.get": ({ lease_id }) => ({ ok: true, result: str(lease_id) ? sink.leases()?.get(lease_id) ?? null : null }),
+    "lease.stopped": ({ lease_ids }) => ({
+      ok: true,
+      result: Array.isArray(lease_ids) ? sink.leases()?.stoppedAmong(lease_ids.slice(0, MAX_STOPPED_ASK).filter(str)) ?? [] : [],
+    }),
     "grant.get": ({ command_id }) => ({ ok: true, result: sink.publishGrant(str(command_id)) }),
     "push.last": ({ campaign_id, repo, ref }) => ({
       ok: true,
@@ -389,8 +396,13 @@ export async function startBroker({
       ok: true,
       result: writers.outsideAuthority(sink, {
         turn_id: str(args.turn_id), siblings: Array.isArray(args.siblings) ? args.siblings.filter(str) : [],
-        offered: str(args.offered), tool: str(args.tool), tools: Array.isArray(args.tools) ? args.tools : [], env,
+        offered: str(args.offered), tool: str(args.tool), tools: Array.isArray(args.tools) ? args.tools : [],
+        session: str(args.session), taint_ref: args.taint_ref === null ? null : (str(args.taint_ref) ?? ""), env,
       }),
+    }),
+    takeOutsideTool: ({ args = {} }) => ({
+      ok: true,
+      result: takeOutsideTool(sink, { approval_id: str(args.approval_id), session: str(args.session), lease_id: str(args.lease_id) }),
     }),
     webAuthority: ({ args = {} }) => ({
       ok: true,
@@ -530,7 +542,7 @@ export async function startBroker({
       time: Date.now() / 1000,
       check_id: `chk_${randomBytes(12).toString("hex")}`,
       kind,
-      stage: msg.stage === "effect" || kind === "file" || kind === "sql" || kind === "mail" ? "effect" : "issue",
+      stage: kind === "mail" && msg.stage === "hold" ? "hold" : msg.stage === "effect" || kind === "file" || kind === "sql" || kind === "mail" ? "effect" : "issue",
       purpose: str(msg.purpose),
       command_id: str(msg.command_id),
       grant_id: str(msg.grant_id),
@@ -553,7 +565,7 @@ export async function startBroker({
       log(`${kind} ${str(msg.purpose) ?? str(msg.server) ?? ""} ${what} refused: ${out.reason}`);
       return { ok: false, error: out.reason, check_id: row.check_id };
     }
-    return { ok: true, check_id: row.check_id, checked_at: row.time };
+    return { ok: true, check_id: row.check_id, checked_at: row.time, stage: row.stage };
   };
 
   const proxy = {

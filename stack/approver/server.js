@@ -23,8 +23,12 @@
 // the approval on the approver's own broker socket: the broker mints the
 // approved turn lease (a plan's under the envelope it needs) and its
 // approval-needing catalog children against that record, not against what
-// the gateway says (broker/approvals.js). A record the broker refuses fails
-// the approve and the request stays pending.
+// the gateway says (broker/approvals.js). An outside call held because no row
+// of its turn grants the tool is recorded the same way, with the row and the
+// taint it was asked under: once the gateway that asked takes the yes, the
+// broker grants that tool under the session's turn leases. It is asked for
+// only as long as the gateway waits (wait_s). A record the broker refuses
+// fails the approve and the request stays pending.
 //
 // Gateway protocol (JSON lines):
 //   -> {op:"request", approval:{approval_id, session, turn, envelope, category, labels, held_lease_id, ...}}
@@ -416,7 +420,10 @@ const MIN_CLEAR_REASON = 8;
 // plan, whatever it needs: the broker asks for an approver whenever the
 // turn's catalog row needs approval, even for an ExecuteLocal plan.
 // A pull request too: the credential proxy opens it only on that record.
-const brokerAuthorizes = (a) => a?.kind === "turn" || a?.kind === "plan" || a?.kind === "pull_request";
+// An outside call held because no row of its turn grants the tool adds the
+// tool for the session, so the broker records it; a held destination does not.
+const brokerAuthorizes = (a) =>
+  a?.kind === "turn" || a?.kind === "plan" || a?.kind === "pull_request" || (a?.kind === "outside_call" && a.call?.reason === "not_in_row");
 
 // What approving a plan, a pull request or a held release takes (plan_digest
 // on the wire): the digest of all of it, which only show gives; a release's
@@ -787,7 +794,22 @@ export async function startApprover({
     p.recording = true;
     let out;
     try {
-      out = await recordApproval({
+      out = await recordApproval(p.approval.kind === "outside_call" ? {
+        approval_id: id,
+        kind: "outside_tool",
+        session: p.approval.session,
+        turn: p.approval.turn,
+        held_lease_id: p.approval.call.lease_id,
+        category: p.approval.call.row,
+        tool: p.approval.call.tool_id,
+        row_digest: p.approval.call.row_digest ?? null,
+        taint_ref: p.approval.call.taint_ref ?? null,
+        approver: who.name,
+        approver_uid: who.uid,
+        approver_source: who.source,
+        approver_role: who.role ?? "approver",
+        decided_at: now() / 1000,
+      } : {
         approval_id: id,
         kind: p.approval.kind,
         session: p.approval.session,
@@ -934,6 +956,11 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: "an outside approval needs its complete action and digest" });
       return;
     }
+    // A yes that is to count in a tainted session is given on the taint shown.
+    if (kind === "outside_call" && a.call.taint_ref && !taintOf(a.taint)) {
+      send(socket, { type: "error", approval_id: id, error: "an outside approval in a tainted session needs its taint" });
+      return;
+    }
     if (kind === "command" && !(typeof a.command === "string" && a.command)) {
       send(socket, { type: "error", approval_id: id, error: "a held command needs its command" });
       return;
@@ -1000,6 +1027,8 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: `a service approval needs its id, its whole command (at most ${COMMAND_CHARS} characters) and its env whole` });
       return;
     }
+    // An outside call's gateway gives up after wait_s: an answer after that would count for nothing.
+    const waitS = kind === "outside_call" && Number.isFinite(a.wait_s) && a.wait_s > 0 ? Math.min(timeoutS, a.wait_s) : timeoutS;
     const approval = {
       approval_id: id,
       kind,
@@ -1083,9 +1112,9 @@ export async function startApprover({
           }
         : {}),
       requested_at: now() / 1000,
-      expires_at: now() / 1000 + timeoutS,
+      expires_at: now() / 1000 + waitS,
     };
-    const timer = setTimeout(() => decide(id, "expired", null, "timeout"), timeoutS * 1000);
+    const timer = setTimeout(() => decide(id, "expired", null, "timeout"), waitS * 1000);
     timer.unref?.();
     pending.set(id, { approval, socket, timer, pages: new Map(), pagedBytes: 0, pagesDropped: 0 });
     // The log keeps digests: never a plan's text, a question or its options.

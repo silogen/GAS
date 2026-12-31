@@ -761,16 +761,32 @@ arguments or the result.
 
 With `GAS_ROW_DESTINATIONS=on` and a catalog whose rows name `tools`, two more
 reasons refuse a call: `not_in_row` (no lease of the turn has rows that all
-name the tool, and no approver added one) and `destination_held` (a
+name the tool, and no approver added it) and `destination_held` (a
 destination was held and not approved, or the destination was malformed).
-Adding a row grants only the reviewed tool. After two refusals to add the same tool in a turn, its call
+An approver adds only the reviewed tool, under a row that grants it and is not
+`require_approval` (such a row is never offered): the approval is recorded
+with the broker (`axis.approval.recorded` with `tool`, §3.12), which then
+grants that tool under each turn lease of the session, `by` `approved_row`,
+without asking again, while the row's grant is unchanged, the session's work
+root is live and the record is under 24 hours old. It counts only for the
+session it was given in, not for a later one on the same work. A yes given
+before the session read untrusted content does not count while it is tainted:
+the approver is asked again and shown the taint, and that yes counts until
+more untrusted content is read. No lease is minted for it. The yes counts once
+the gateway that asked takes it (`axis.approval.used`, `use` `outside_tool`):
+one that comes after the gateway stopped waiting (`GAS_HOLD_WAIT_S`, when the
+request also ends at the approver), or that another approver's no overruled,
+grants nothing. A yes the broker did not record is refused, with
+`widen_recorded` `false`.
+After two refusals to add the same tool in a turn, its call
 is refused without asking, with `widen_decision` `refused_this_turn` and no
 `widen_approval_id`. A held destination the approver approved passes for the
 rest of the turn on that tool, row and lease under the same policy and taint.
 The row then also carries `turn` (at admission),
 `lease_id`, `label` (its row) and `by` (`turn`, `sibling` or `approved_row`)
 for the lease that admitted it; `widen_row`, `widen_approval_id` and
-`widen_decision` when it was put to the approver for a row; and, when a
+`widen_decision` when it was put to the approver for a row (`widen_recorded`
+`false` when the broker had no record of the yes); and, when a
 destination was held, `held` (`arg`, the argument; `reason`:
 `destination_not_from_user` for a destination argument,
 `embedded_destination_not_from_user` for an e-mail address or URL in another
@@ -1135,7 +1151,8 @@ started with, at most 200, `unlisted` counting the rest.
   person is shown, and `changes_digest`, run from the generation a person
   last approved (the pending row's `changes.base_generation`), not from the
   head; an approval of less than the head holds when it lands clears no
-  taint. Its decision is applied when it comes: an `axis.staging.release` as above, or
+  taint, and a release that needed no approval does not move that
+  generation. Its decision is applied when it comes: an `axis.staging.release` as above, or
   an `axis.staging.release_refused`.
 - `axis.staging.release_refused`: `staging_id`, `by`, `reason` (`conflict`,
   `missing_content`, `lease_revoked` with `not_live`: `turn` when the agent's
@@ -1323,12 +1340,15 @@ both are the desk user on the requester socket, and nothing records which.
   With `kind` `outside_call` (`GAS_ROW_DESTINATIONS=on`, §3.7): an outside
   MCP call held for an approver, with `call` (`offered`, `reason`
   `not_in_row` \| `destination_held`, `row`, the one it asks for or the
-  one whose destination it held, `lease_id`, `args_digest`, `destination_count`, and `held`: `arg`, `reason`
+  one whose destination it held, `lease_id`, `tool_id` (the tool as the turn
+  lease's stamp names it), `args_digest`, `destination_count`, and `held`: `arg`, `reason`
   as on `axis.outside_call`, `value_digest`), `requester` and `taint`. The
   approver is shown all arguments and all held values by `gas-approve show`;
   this row keeps only digests. `call_digest` binds the whole request and is
   required to approve. Its `decided` row adds `offered`, `reason`, `row`
-  and `call_digest`. It does not mint a turn or clear taint.
+  and `call_digest`. It does not mint a turn or clear taint. An approved
+  `not_in_row` call is recorded with the broker first (below), as `kind`
+  `outside_tool`.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`, or `unavailable` when the approver
   could not be reached or refused the request, `reason` saying why),
@@ -1401,14 +1421,22 @@ gateway hears of it, in the broker's own rows (§3.14):
   it names (`requester_publish`), for a row that says `approvers`, a held turn whose
   row says nothing, or a plan a `require_approval` row covers without
   `approver: self` (`requester_not_allowed`), or with no catalog
-  (`requester_no_catalog`); the approval is then not recorded. A pull
+  (`requester_no_catalog`); the approval is then not recorded. An outside
+  tool's approval (`kind` `outside_tool`, §3.7) adds `tool`, `row_digest`,
+  `parent_lease_id` (the session's work root) and `taint_ref` (the taint the
+  approver was shown, null for none); it is refused when the row is not the one
+  the approver was shown (`approval_grant_changed`), and is an approver's only
+  (`requester_not_allowed`), for a tool the held turn lease was offered
+  (`tool_not_offered`), under a row that grants it (`row_does_not_grant_tool`)
+  and is not `require_approval` (`row_needs_turn_approval`), and is never a
+  turn's or a child's approval. A pull
   request's approval (§3.9.5) adds `pull_request` (`repo`, `base`, `head`,
   `digest`); one without them is `invalid_pull_request`, and a `requester`
   one stands only on a row that says `self` and names its repository
   (`requester_publish`). It never mints a turn (`approval_other_kind`).
 - **`axis.approval.used`:** `approval_id`, `lease_id` (the lease it minted,
-  or for a pull request the lease it was asked under), `use` (`turn` \|
-  `catalog_child` \| `pull_request`), and the `label` of a catalog child.
+  or for a pull request or an outside tool the lease it was asked under), `use`
+  (`turn` \| `catalog_child` \| `pull_request` \| `outside_tool`), and the `label` of a catalog child.
 
 A turn lease asked for with an approval the broker does not hold, or holds
 for another session, category, parent, or a narrower envelope, or that has
@@ -1440,7 +1468,11 @@ Written by the broker process itself, in the transaction they record:
   `lease_id` (the session's work-root), `server`, and `uid`, its owner as the
   kernel named them, when it is live.
   Every row carries `check_id` (`chk_` and 24 hex digits) and `stage`: `issue` when a
-  ticket is issued, `effect` when the service asks right before the effect.
+  ticket is issued, `effect` when the service asks right before the effect,
+  `hold` when the mail applier asks before it reserves a hold. A yes names
+  its `stage` too, and the mail applier reserves a hold only on one that says
+  `hold`: a broker that judged the question as a send did not ask whether
+  the grant is spent or expired (`broker_too_old`).
   The service writes the `check_id` into its own record of the effect: the
   SQL and mail appliers into their journals, and the credential proxy into
   its log, on a line right before each send to the git host and each pull
@@ -1455,8 +1487,10 @@ Written by the broker process itself, in the transaction they record:
   database is free, and again when another connection took it in between
   (one apply can then have several rows), but not when the database already
   holds the receipt of this very apply, which it reports as applied; the mail
-  applier asks (kind `mail`, `grant_id`) right before it hands a confirmed
-  hold to SMTP. Kinds `file`, `sql` and `mail` are always stage `effect`.
+  applier asks (kind `mail`, `grant_id`) twice: before it reserves a hold
+  (stage `hold`), and again right before it hands a confirmed hold to SMTP
+  (stage `effect`), since a lease can stop between the two. Kinds `file` and
+  `sql` are always stage `effect`.
   `lease_id`, and `writer_lease_id` for an export, name the leases checked
   when the answer reached them; a refusal names the lease that stopped it
   (`lease_not_active`, `parent_not_active`, `writer_lease_not_active`,
@@ -1465,8 +1499,12 @@ Written by the broker process itself, in the transaction they record:
   the clock at each check and then marks `EXPIRED`). Kind `sql` also refuses `not_a_sql_grant`,
   `grant_mismatch` (slot, resource, precondition or the digest of slot,
   resource and body), `grant_spent` and `grant_expired`; kind `mail` refuses
-  `not_a_mail_grant` and `grant_mismatch` (slot or message digest), its grant
-  having been spent when the hold was made. Both refuse `dest_mismatch` when
+  `not_a_mail_grant`, `grant_mismatch` (slot, the digest of slot, subject and
+  body, or a `valid_until` that is not the whole seconds of the grant's own),
+  `valid_until_missing` and `unknown_stage` (neither `hold` nor `send`). At
+  stage `hold` it also refuses `grant_spent` and `grant_expired`; at the send
+  the grant was spent when the hold was made, and confirm judged the
+  deadline. Both refuse `dest_mismatch` when
   what the slot stands for differs from what the publish lease holds, and
   `dest_missing` when the applier did not say: it sends a digest of the
   database, statement and parameters it is about to run, or of the hold's own
@@ -1475,15 +1513,24 @@ Written by the broker process itself, in the transaction they record:
   uses another. The row is written before the answer is
   sent; when it cannot be, the answer is `decision_not_recorded` and the
   service does nothing. A service that gets no answer does nothing either
-  (`broker_unavailable`, `broker_timeout`); the mail applier then leaves
+  (`broker_unavailable`, `broker_timeout`, or, with `GAS_BROKER_UID` set,
+  `broker_no_socket`, `broker_socket_owner` and the like when the socket is
+  missing or not the broker's). Before a
+  hold, any refusal or no answer reserves nothing: the applier answers the
+  caller with the reason (and the `check_id` when the broker recorded one)
+  and journals `hold_refused`; a hold it does reserve journals the yes's
+  `check_id` on its `held` entry. A request that repeats one for a mail the
+  grant already holds (an answer lost to a restart) reserves nothing and is
+  not asked about: it gets that hold back as it is now, `conflict` when it
+  is another message. At the send, the mail applier leaves
   the hold confirmed for a later drain. A recorded refusal that will not
   change (a lease stopped or expired, or one whose work it received,
   `dependency_not_active`; `not_a_mail_grant`, `grant_mismatch`,
   `dest_mismatch`: a hold keeps the recipient it was made with)
   moves it to canceled with a `refused` journal entry naming the `check_id`;
   after any other, such as `unknown_grant`, it waits as well.
-  For kind `mail` alone, a lease that ended only because its turn was over
-  still counts, and the row names it in `turn_over`: its revoke is
+  For kind `mail` at the send alone (not at the hold), a lease that ended
+  only because its turn was over still counts, and the row names it in `turn_over`: its revoke is
   `turn-over:<lease_id>` and no other revoke of it succeeded, before or
   since, it is inside its `expiry`, its parent and every lease above are
   ACTIVE, the catalog in force still grants what it held, and the work it
@@ -3220,7 +3267,8 @@ A failed renew uses the existing refuse: `admission.decision=refuse`,
   A refused renew's `lease_commands` row carries the state and epoch of the lease
   that asked, not of the stopped one.
 - `revoke(L2)` → L2 `DRAINING`; L3 next renew refuses; new mint under L2 refuses;
-  sibling L4 continues; in-flight AXIS call N is not killed.
+  sibling L4 continues. The ledger kills no in-flight AXIS call N; the
+  gateway's watcher does, when the revoke is a stop (Running calls, below).
 - `complete_drain` is explicit `DRAINING` → `REVOKED`. D3 does not infer AXIS exit.
 - Same `command_id` returns the first result. Same `command_id`, different parent
   → fail-closed. Same `lease_id`, different `command_id` is not mint idempotency.
@@ -3244,6 +3292,16 @@ is a stop: `retire:<id>` (`scripts/revoke_lease.mjs`, an approver's stop, a
 sibling dropped from the plan) and any other command id. So is an expiry
 before the end, and a stop issued after a normal end, which is a command of
 its own.
+
+**Running calls.** While a gateway has a `run` or native Bash command running,
+it asks each second which of their leases is stopped (`stoppedAmong`; the
+broker's `lease.stopped`, which only reads, when the broker holds the ledger):
+a lease, or a lease above it, that is `EXPIRED`, `ACTIVE` or `COMPLETING`
+past its expiry, or revoked by a stop. It kills those commands, which end
+`timed_out`; in the session sandbox only once the runner has killed their
+processes (`request cancelled`), or as a refused `timeout` with
+`executionUnknown` when the helper does not confirm that in 15 s. A lease that completed or ended as work ends is not stopped: its
+command finishes within its timeout, and the lease's next check refuses.
 
 **Dependencies.** When one lease receives another lease's output through a
 handoff the gateway controls (a staging bring-up, §3.9.6; a seed from another

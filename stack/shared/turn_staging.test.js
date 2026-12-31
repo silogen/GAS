@@ -692,7 +692,7 @@ test("unseen: the head keeps the generation a person last saw while checked rele
   const r5 = store.release(five.id, { taint, approved: five.shown, seenThrough: five.seenThrough });
   assert.deepEqual([r5.outcome, r5.unseen_since, store.head().unseen_since], ["released", undefined, undefined]);
 
-  // So does a release that needed no approval.
+  // A release that needed no approval keeps it: nobody saw g.txt for it.
   const six = await staged("g.txt", "g\n");
   store.release(six.id, { taint, approved: six.shown, checked: true });
   assert.equal(store.head().unseen_since, 5);
@@ -702,7 +702,10 @@ test("unseen: the head keeps the generation a person last saw while checked rele
   const have = await scanSelected(l);
   write(l, "h.txt", "h\n");
   store.commit(st.id, { lease: "l99", dir: l, have, now: await scanSelected(l) });
-  assert.equal(store.release(st.id).outcome, "released");
+  const r7 = store.release(st.id);
+  assert.deepEqual([r7.outcome, r7.unseen_since, store.head().unseen_since], ["released", undefined, 5]);
+  const eight = await staged("i.txt", "i\n");
+  store.release(eight.id, { taint, approved: eight.shown, seenThrough: eight.seenThrough });
   assert.equal(store.head().unseen_since, undefined);
 });
 

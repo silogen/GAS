@@ -101,6 +101,9 @@ pub struct Launched {
     /// The terminal port a harness on a `tty` is relayed on; `None` where
     /// the backend has none (a container, the snapshot template).
     pub terminal: Option<UnixListener>,
+    /// The harness relay, which must end with the sandbox; `None` where the
+    /// request set no `harness_http_unix` or the backend has no relay.
+    pub(crate) harness_relay: Option<crate::harness_forward::HarnessRelay>,
     /// What became of the request's developer skill set: its digest on the
     /// drive, or why it is not there. `None` where the backend takes none.
     pub developer_skills: Option<Result<String, String>>,
@@ -370,9 +373,10 @@ async fn boot_firecracker(
     )?;
     let sockets = SocketDir::open(dir)?;
     let (listener, listener_path) = runner_listener(&sockets, dir)?;
-    if let Some(http) = request.harness_http_unix {
-        crate::harness_forward::start(&sockets, http)?;
-    }
+    let harness_relay = request
+        .harness_http_unix
+        .map(|http| crate::harness_forward::start(&sockets, http))
+        .transpose()?;
     let mut command = firecracker_command(config, dir, id, None)?;
     command.arg("--config-file").arg("vm.json");
     let process = command
@@ -380,6 +384,7 @@ async fn boot_firecracker(
         .map_err(|error| HelperError::Unavailable(format!("spawn firecracker: {error}")))?;
     let mut launched =
         accept_runner(listener, &listener_path, process, request.boot_timeout, dir).await?;
+    launched.harness_relay = harness_relay;
     launched.developer_skills = developer_skills;
     Ok(launched)
 }
@@ -397,9 +402,10 @@ async fn restore_firecracker(
     let developer_skills = prepare_drives(config, request).await?;
     let sockets = SocketDir::open(dir)?;
     let (listener, listener_path) = runner_listener(&sockets, dir)?;
-    if let Some(http) = request.harness_http_unix {
-        crate::harness_forward::start(&sockets, http)?;
-    }
+    let harness_relay = request
+        .harness_http_unix
+        .map(|http| crate::harness_forward::start(&sockets, http))
+        .transpose()?;
     let terminal = terminal_listener(&sockets)?;
     let template_dir = template.snapshot.parent().unwrap_or(Path::new("/"));
     let mut process = firecracker_command(config, dir, request.sandbox_id, Some(template_dir))?
@@ -439,6 +445,7 @@ async fn restore_firecracker(
         .max(Duration::from_secs(1));
     let mut launched = accept_runner(listener, &listener_path, process, remaining, dir).await?;
     launched.terminal = Some(terminal);
+    launched.harness_relay = harness_relay;
     launched.developer_skills = developer_skills;
     Ok(launched)
 }
@@ -1329,6 +1336,7 @@ pub(crate) async fn accept_runner(
             process,
             stream,
             terminal: None,
+            harness_relay: None,
             developer_skills: None,
         }),
         Ok(Err(error)) => {

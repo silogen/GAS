@@ -26,8 +26,9 @@ the Rust `sandbox-helper`, see [MULTIPLATFORM.md](MULTIPLATFORM.md)):
 
 - `guest/`: boots the VM under OpenVMM, checks the runner's hello (token,
   `per_call` mode, AXIS probed, canary blocked, nothing degraded) and speaks
-  runner protocol v3 over OpenVMM's hybrid vsock (an AF_UNIX socket on Windows).
-  Use a matching helper and guest; there is no v2 fallback. Leave
+  runner protocol v4 over OpenVMM's hybrid vsock (an AF_UNIX socket on Windows).
+  Use a matching helper and guest; there is no v3 fallback. A cancelled exec
+  is killed in the guest before it answers, as with the Rust helper. Leave
   `GAS_EXPERIMENTAL_AXIS_MODE` unset. OpenVMM cannot run the Firecracker-only
   `per_lease` and `none` experiments. Each
   VM gets a sparse copy of the workspace template and runs inside a
