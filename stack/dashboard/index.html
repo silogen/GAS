@@ -1,0 +1,36 @@
+<!doctype html>
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GAS: your sessions</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <h1>GAS</h1>
+  <span id="who"></span>
+  <span id="fresh"></span>
+</header>
+<section id="waiting" hidden>
+  <h2>Waiting for a person</h2>
+  <ul id="pending"></ul>
+</section>
+<main>
+  <nav>
+    <h2>Sessions</h2>
+    <ul id="sessions"></ul>
+  </nav>
+  <article id="story">
+    <p class="hint">Pick a session to see it turn by turn.</p>
+  </article>
+</main>
+<footer>Read-only. Approve with <code>gas ask</code> (yours) or <code>gas approve</code> (approvers).</footer>
+<script src="app.js"></script>
+</body>
+</html>

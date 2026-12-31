@@ -26,7 +26,7 @@ test("gas help: every command in a sentence, on stdout, and nothing else after i
   for (const args of [["help"], ["--help"], ["-h"]]) {
     const r = gas(args);
     assert.equal(r.code, 0, args.join(" "));
-    for (const cmd of ["gas claude", "gas claude --project DIR", "gas claude --resume LEASE", "gas status", "gas ask", "gas ask watch", "gas log", "gas approve"]) {
+    for (const cmd of ["gas claude", "gas claude --project DIR", "gas claude --resume LEASE", "gas status", "gas ask", "gas ask watch", "gas log", "gas dashboard", "gas approve"]) {
       assert.match(r.out, new RegExp(`^  ${cmd}( |$)`, "m"), `${args.join(" ")} lists ${cmd}`);
     }
   }
@@ -36,10 +36,12 @@ test("gas help: every command in a sentence, on stdout, and nothing else after i
   assert.match(extra.err, /usage: gas claude/);
 });
 
-test("gas log: refused, and says why, where GAS is not installed", { skip }, () => {
-  const r = gas(["log"]);
-  assert.equal(r.code, 2);
-  assert.match(r.err, /no GAS in .*: install it with install_service_accounts\.sh/);
+test("gas log and gas dashboard: refused, and say why, where GAS is not installed", { skip }, () => {
+  for (const cmd of ["log", "dashboard"]) {
+    const r = gas([cmd]);
+    assert.equal(r.code, 2, cmd);
+    assert.match(r.err, /no GAS in .*: install it with install_service_accounts\.sh/, cmd);
+  }
 });
 
 const notRoot = skip || (process.getuid?.() === 0 ? "root can read any file" : false);
@@ -77,7 +79,7 @@ test("gas: no command, or one it does not know, prints its usage", { skip }, () 
     assert.equal(r.code, 2, args.join(" "));
     assert.match(r.err, /usage: gas claude \[--new-work \| --resume LEASE\] \[--project DIR\] \| gas status \| gas work \| gas approve/, args.join(" "));
     assert.match(r.err, /\| gas ask \[list \| show ID \| answer ID TEXT \| approve ID \[DIGEST\] \| deny ID \| watch\]/, args.join(" "));
-    assert.match(r.err, /\| gas log \[SESSION \| --last\] \[--all\] \[--json\] \| gas help$/m, args.join(" "));
+    assert.match(r.err, /\| gas log \[SESSION \| --last\] \[--all\] \[--json\] \| gas dashboard \[--port N\] \[--all\] \| gas help$/m, args.join(" "));
   }
 });
 
