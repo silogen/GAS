@@ -70,6 +70,7 @@ import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
 import { createLandingNotes } from "./landing_notes.js";
 import { createProjectDoor } from "./project_door.js";
 import { changesPages, listedFiles, screenChanges } from "./work_changes.js";
+import { AUTO_CHECK, checkExit } from "./exit_check.js";
 import { createDoorTerminal } from "./door_terminal.js";
 import {
   PLAN_NEEDS,
@@ -115,7 +116,7 @@ import { SEARCH_AUDIENCE, SEARCH_LIMITS, WEB_SEARCH_TOOL, queryRefusal, searchLi
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { APPROVAL_LABELS, ASKED_CHARS, labelsWhole, outsideCallDigest } from "../approver/protocol.js";
-import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
+import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist, withheldNote } from "./tool_plane/axis.js";
 import { describeClassification, describeHold, handleRun, shortOfEnvelope } from "./tool_plane/run_handler.js";
 import { PYTHON, alsoNamed, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable, nativeAdmission } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
@@ -149,6 +150,7 @@ import {
   sweepAuthority,
   webAuthority,
 } from "./tool_plane/broker.js";
+import { approvalRecordFromWire, takeOutsideTool } from "../broker/approvals.js";
 import { liveLease } from "../broker/checks.js";
 import { LEASE_CODE, LEASE_END } from "../shared/lease_authority.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
@@ -200,7 +202,7 @@ import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { AUTHORITY_MISMATCH_REASON, catalogSessionView, claimedRow } from "../shared/run_authority.js";
 import { leastPrivileged } from "../shared/route.js";
-import { approverRuleFor, catalogRoleHelp, catalogScopesTools, rowApprover, rowEnvelopeFor, stagingCatalogRefusal } from "../shared/catalog.js";
+import { approverRuleFor, catalogRoleHelp, catalogScopesTools, rowApprover, rowEnvelopeFor, stagingCatalogRefusal, taintedExit } from "../shared/catalog.js";
 import { destinationCheck, destinationKey, embeddedDestinationsOn, ownRecordValues } from "../shared/destinations.js";
 import { capMintForPlan, capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
 import { workTaint } from "../shared/work_taint.js";
@@ -222,6 +224,7 @@ import { applySessionDefault, consultConfig, consultFromVerdict, consultSummary,
 import { chainRuleIds, createDefenseClawSession } from "../shared/admission/session.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
 import { ENVELOPE, assertCatalogCapabilitiesFromEnv, normalizeEnvelope, selectPolicyForLease } from "../shared/envelope_policy.js";
+import { outputFlow } from "../shared/output_flow.js";
 import { authorityCatalog, leaseRows, parseStamp, toolId } from "../shared/authority_epoch.js";
 import { policyTracker, rulesDigest, rulesPathFromEnv } from "../shared/policy_versions.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
@@ -469,6 +472,8 @@ export function createUnifiedGateway({
   // Every turn, session admit, and run in this process uses this one copy.
   const gatewayCatalog = loadPinnedCatalog(env, { log });
   const catalogPath = catalogPathFromEnv(env);
+  // The catalog's tainted_exits, by exit (gateway/exit_check.js).
+  const autoExit = (exit) => taintedExit(gatewayCatalog, exit) === AUTO_CHECK;
   // Without a broker this process is the ledger's writer: it grants under the
   // catalog it verified, narrowed by any later edit of the file, and checks
   // the leases it finds against it first (shared/authority_epoch.js).
@@ -598,6 +603,7 @@ export function createUnifiedGateway({
           // Under dev the session's developer is its release's approver too,
           // at the session door, with an approver service or without one.
           developerDecides: !isProduction(env),
+          autoCheck: (ask) => (autoExit("release") ? checkExit(ask.changes.added, { consult: changesConsult, env }) : null),
           // Under dev, a release approved by its changes' digest is the
           // review --clear-taint stands for, so the developer can pull it.
           onApproved: (e) =>
@@ -715,6 +721,12 @@ export function createUnifiedGateway({
   const REFUSALS_BEFORE_QUIET = 2;
   let outsideTurn = null;
 
+  // The taint an outside call is asked under, null when untainted: each
+  // result that taints makes it another one.
+  function taintRef() {
+    return isTainted() ? `${identity.taint.taint_id}:${identity.taint.generation ?? 0}` : null;
+  }
+
   // The same synchronous read at admission, before sending, and on result.
   // No startup-catalog fallback when the writer or the lease chain is gone.
   function outsideSnapshot(offered, entry, channelLeaseId) {
@@ -724,7 +736,7 @@ export function createUnifiedGateway({
     if (!tools.includes(tool)) return null;
     const siblings = siblingsOf(identity.catalogAdmit).map((a) => a.lease_id);
     if (channelLeaseId && !siblings.includes(channelLeaseId)) return null;
-    const now = outsideAuthority(sink, { turn_id: identity.turnLeaseId, siblings, offered, tool, tools, env });
+    const now = outsideAuthority(sink, { turn_id: identity.turnLeaseId, siblings, offered, tool, tools, session: identity.session, taint_ref: taintRef(), env });
     if (!now || (!now.scoped && catalogScopesTools(gatewayCatalog))) return null;
     const cap = planCap(now.turn);
     const within = (row) => !row || siblingDecisions([{ ...row, mint: true }], { cap })[0].mint;
@@ -741,6 +753,7 @@ export function createUnifiedGateway({
     if (!approver) return { decision: "unavailable", reason: "no_approver" };
     const { label, lease_id } = grant;
     const held = destinations[0] ?? null;
+    const waitMs = holdWaitMs || 120_000;
     const approval = {
       approval_id: randomUUID(),
       kind: "outside_call",
@@ -751,14 +764,17 @@ export function createUnifiedGateway({
         server: entry.server,
         tool: entry.name,
         tool_digest: entry.digest,
+        tool_id: toolId(offered, entry),
         catalog_digest: digest,
         lease_id,
         args,
         reason,
         row: label,
+        ...(reason === "not_in_row" ? { row_digest: grant.row.row_digest, taint_ref: taintRef() } : {}),
         destinations,
         held,
       },
+      wait_s: waitMs / 1000,
       requester: requester(),
       taint: isTainted() ? taintSummary(identity.taint) : null,
       requested_at: Date.now() / 1000,
@@ -782,7 +798,7 @@ export function createUnifiedGateway({
     log(`turn ${currentTurn}: ${offered} held (${reason}${label ? `, row ${label}` : ""}): approval ${approval.approval_id} requested`);
     let timer;
     const late = new Promise((resolve) => {
-      timer = setTimeout(() => resolve({ decision: "unavailable", reason: "no_answer_in_time" }), holdWaitMs || 120_000);
+      timer = setTimeout(() => resolve({ decision: "unavailable", reason: "no_answer_in_time" }), waitMs);
     });
     let d = await Promise.race([approver.request(approval), late]).finally(() => clearTimeout(timer));
     if (d?.decision === "approved" && (d.type !== "decision" || d.approval_id !== approval.approval_id ||
@@ -807,6 +823,38 @@ export function createUnifiedGateway({
     log(`turn ${currentTurn}: ${offered} approval ${approval.approval_id} ${d.decision}`);
     return { ...d, approval_id: approval.approval_id };
   }
+  // The approver's yes to a tool no row of the turn grants counts once the
+  // broker holds its record, which the approver writes on its own broker
+  // socket, and this gateway, still waiting, takes it. Without a broker
+  // process the gateway is the writer and records it itself, as a development
+  // broker takes the gateway's word.
+  function takeApprovedTool(d, { lease_id, label, tool, turn, row_digest, taint_ref }) {
+    const ask = { approval_id: d.approval_id, session: identity.session, lease_id };
+    if (sink?.brokerRemote) {
+      const took = sink.brokerRemote.takeOutsideTool(ask);
+      if (!took.ok) log(`outside tool ${tool}: approval ${d.approval_id} not taken (${took.reason})`);
+      return;
+    }
+    const parsed = approvalRecordFromWire(sink, {
+      kind: "outside_tool",
+      approval_id: d.approval_id,
+      session: identity.session,
+      turn,
+      held_lease_id: lease_id,
+      category: label,
+      tool,
+      row_digest,
+      taint_ref,
+      approver: d.approver ?? null,
+      approver_uid: d.approver_uid ?? null,
+      approver_source: d.approver_source ?? null,
+      approver_role: d.approver_role ?? null,
+      decided_at: d.decided_at ?? null,
+    }, { catalog: sink.authorityCatalog?.current?.()?.catalog ?? null });
+    let out = parsed.ok ? sink.recordApproval(parsed.row) : parsed;
+    if (out.ok) out = takeOutsideTool(sink, ask);
+    if (!out.ok) log(`outside tool ${tool}: approval ${d.approval_id} not recorded (${out.reason})`);
+  }
   async function admitOutsideCall(offered, entry, args, channelLeaseId) {
     const refused = { ok: false, why: "not_granted" };
     const turn = currentTurn;
@@ -816,7 +864,7 @@ export function createUnifiedGateway({
     const start = snapshot();
     if (!start) return refused;
     if (outsideTurn?.key !== start.key) {
-      outsideTurn = { key: start.key, sources: new Map(), approved: new Map(), widened: new Map(), refused: new Map() };
+      outsideTurn = { key: start.key, sources: new Map(), approved: new Map(), refused: new Map() };
     }
     const st = outsideTurn;
     const words = ownWordsByTurn.get(currentTurn) ?? "";
@@ -829,8 +877,10 @@ export function createUnifiedGateway({
       const row = start.extensions[0];
       if (!row) return { ok: false, why: "not_in_row", fields: { widen_row: null } };
       if (refusals >= REFUSALS_BEFORE_QUIET) return { ok: false, why: "not_in_row", fields: { widen_row: row.label, widen_decision: "refused_this_turn" } };
-      widen = st.widened.get(tool) !== row.label;
-      grants.push({ lease_id: identity.turnLeaseId, label: row.label, row, by: "approved_row" });
+      widen = true;
+      // Asked about under the turn's lease; granted only once the broker
+      // holds the approver's record of it (approved_row).
+      grants.push({ lease_id: identity.turnLeaseId, label: row.label, row, by: "approved_row", asked: true });
     }
     // Prefer a grant that needs no exception. Evidence never moves between
     // rows, even if another lease could also have fetched the same result.
@@ -849,11 +899,12 @@ export function createUnifiedGateway({
       if (result.ok) break;
     }
     const { g, sourceKey, policyKey, approved, check, result } = chosen;
+    let asked = g.asked === true;
     const current = () => {
       if (outsideTurn !== st || pendingChecks.size || tool !== `${offered}@${entry.digest}`) return false;
       const live = snapshot();
       if (!live || live.key !== st.key) return false;
-      if (g.by === "approved_row") return live.extensions.some((r) => r.label === g.label);
+      if (asked) return live.extensions.some((r) => r.label === g.label);
       return live.grants.some((a) => a.lease_id === g.lease_id && a.label === g.label && a.by === g.by);
     };
     if (result.invalid) return { ok: false, why: "destination_held", fields };
@@ -866,6 +917,7 @@ export function createUnifiedGateway({
     }
     if (widen || destinations.length) {
       const reason = widen ? "not_in_row" : "destination_held";
+      const taint_ref = taintRef();
       const d = await askOutsideCall({ offered, entry, args, reason, grant: g, digest: start.digest, destinations });
       if (!current()) return refused;
       if (widen) Object.assign(fields, { widen_row: g.label, widen_approval_id: d.approval_id ?? null, widen_decision: d.decision });
@@ -876,6 +928,11 @@ export function createUnifiedGateway({
       }
       for (const { value } of destinations) approved.add(destinationKey(value));
       if (!check().ok) return refused;
+      if (widen) {
+        takeApprovedTool(d, { lease_id: g.lease_id, label: g.label, tool: toolId(offered, entry), turn, row_digest: g.row.row_digest, taint_ref });
+        asked = false;
+        if (!current()) return { ok: false, why: "not_in_row", fields: { ...fields, widen_recorded: false } };
+      }
     }
     return {
       ok: true,
@@ -884,10 +941,7 @@ export function createUnifiedGateway({
       // authorized when actually dispatching, never a partial approval.
       recheck() {
         if (!current()) return false;
-        if (widen) {
-          st.refused.delete(tool);
-          st.widened.set(tool, g.label);
-        }
+        if (widen) st.refused.delete(tool);
         if (destinations.length) {
           const saved = st.approved.get(policyKey) ?? new Set();
           for (const v of approved) saved.add(v);
@@ -2634,7 +2688,8 @@ export function createUnifiedGateway({
   const CLEAR_HINT =
     (staging && !isProduction(env) ? "approving this session's held release clears it (session_door.mjs project show ID, then project approve ID DIGEST); or, " : "") +
     "to clear it, ask this session for a change that needs more than ExecuteLocal (to edit or write the work's files): " +
-    "while tainted that turn is held for an approver, who reviews it with gas-approve list and clears it with --clear-taint";
+    "while tainted that turn is held for an approver, who reviews it with gas-approve list and clears it with --clear-taint" +
+    (staging && autoExit("review") ? "; to read it meanwhile, session_door.mjs project review --into DIR writes it into a new, empty directory once GAS's checks of it pass" : "");
   // The taints that keep the work's files tainted: this session's own once it
   // wrote, and earlier sessions' carried by files (null when the work's taint
   // cannot be read, which counts as all of them).
@@ -2721,6 +2776,25 @@ export function createUnifiedGateway({
     }
   }
 
+  // tainted_exits auto_check for `exit` (pull or review): GAS's own check
+  // (gateway/exit_check.js) of what staged head `generation` brings since the
+  // head generation the taint's changes began on (changesGeneration), the
+  // same changes an approver would be shown. Null when the catalog leaves
+  // that exit to an approver.
+  async function pullCheck(work, generation, exit) {
+    if (!autoExit(exit) || !staging) return null;
+    const failed = (why) => ({ pass: false, why, record: { pass: false, why } });
+    const taint = filesTaint();
+    if (!taint.sources) return failed("the work's taint could not be read from the ledger");
+    const g = changesGeneration(taint);
+    if (g === null) return failed("the head generation the tainted changes began on is not recorded");
+    const c = await staging.headChanges(work, g);
+    if (!c || c.head_generation !== generation) return failed("the work's head moved during the check");
+    const r = await checkExit(c.added, { consult: changesConsult, env });
+    log(`project: automatic ${exit} check of generation ${generation} since ${g}: ${r.pass ? "passed" : `did not pass (${r.why})`}`);
+    return { ...r, record: { ...r.record, base_generation: g } };
+  }
+
   // The ledger keeps what the approver was shown of the changes by digest and
   // counts, never names or content: the lease directories, or the staged
   // head's generations, it names hold them.
@@ -2742,7 +2816,8 @@ export function createUnifiedGateway({
     };
 
   // A held release (staging_plane.js askRelease): its approver is shown the
-  // staging's changes to the head it started from, each file's whole diff as
+  // staging's changes to the head it started from, or to the head a person
+  // last saw while automatic releases are on it, each file's whole diff as
   // pages, with DefenseClaw's advice, and approves them by their digest
   // (approver/server.js). The decision is applied when it comes (`apply`)
   // and recorded with what came of it. Null without an approver.
@@ -2776,7 +2851,7 @@ export function createUnifiedGateway({
       changes: { ...shown, files: listedFiles(entries, advice), files_total: entries.length, advice: advice ? overall : null },
       requested_at: Date.now() / 1000,
     };
-    emitApproval("pending", { ...approval, changes: ledgerChanges(approval.changes) });
+    emitApproval("pending", { ...approval, changes: ledgerChanges(approval.changes), ...(ask.auto_check ? { auto_check: ask.auto_check } : {}) });
     log(`staging ${ask.staging_id}: release approval ${approval.approval_id} requested (${entries.length} file(s), by ${ask.by})`);
     const settled = approver
       .request(approval, { pages: changesPages(entries, advice) })
@@ -3355,6 +3430,7 @@ export function createUnifiedGateway({
         log,
         env,
         outTainted: pullTainted,
+        outChecked: pullCheck,
         onReceived: (work, dir) => sessionRegistryTool?.pinStart(work, dir),
         onOffered: (files) => landing.offered(files),
         onKept: (kept) => {
@@ -4013,6 +4089,10 @@ export function createUnifiedGateway({
       };
     }
     const call = identity.forCall();
+    const turnRow = channelLeaseId ? null : (turnState.get(identity.session, currentTurn)?.category ?? null);
+    const turnEnvelope = call.lineage.envelope ?? null;
+    const turnLineage = { envelope: turnEnvelope, axis: [...(call.lineage.axis ?? [])] };
+    const catalogRow = (named) => (named == null || named === "" ? null : (claimedRow(gatewayCatalog, named).row ?? null));
     const out = await withCatalogBind(
       {
         identity: call,
@@ -4095,6 +4175,11 @@ export function createUnifiedGateway({
                 }),
             }));
         const callCwd = admissionCwd(stateRoot, call);
+        // Another row's lease: its output comes back only when it carries
+        // nothing the turn's own lease could not read (shared/output_flow.js).
+        if (bound && resolved.reason === "catalog_allow") {
+          call.output = outputFlow({ turnLineage, rowLineage: call.lineage }, env);
+        }
         const judged = await admission.judge({
           command: spec.admission?.command ?? command,
           tool: spec.admission?.tool,
@@ -4133,7 +4218,11 @@ export function createUnifiedGateway({
           syncLease: sandboxing.executor
             ? (leaseId) => sandboxing.executor.syncLease(leaseId)
             : null,
-          resultBodies: !(bound && resolved.reason === "catalog_allow"),
+          resultBodies: call.output?.to_model !== "hidden",
+          resultNote:
+            call.output?.to_model === "hidden"
+              ? withheldNote({ row: catalogRow(claim.claimedRaw)?.label ?? null, turnRow, turnEnvelope })
+              : null,
           authorityTools: authorityTools(),
           rulesDigest: gatewayRulesDigest,
           installTool: sessionRegistryTool && !channelLeaseId && !spec.argvRedacted ? "install_packages" : null,

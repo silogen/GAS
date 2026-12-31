@@ -50,7 +50,7 @@ pub(crate) struct Terminal {
     accept: Mutex<Option<AbortOnDrop>>,
 }
 
-struct AbortOnDrop(JoinHandle<()>);
+pub(crate) struct AbortOnDrop(pub(crate) JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

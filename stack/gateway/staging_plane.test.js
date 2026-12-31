@@ -11,7 +11,7 @@ import test from "node:test";
 import { createStagingPlane } from "./staging_plane.js";
 import { fileFacts, planPull } from "../shared/project_tree.js";
 
-function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }), approver = false, onApproved, approverRule, developerDecides = false, parents = {}, depend = null } = {}) {
+function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }), approver = false, onApproved, approverRule, developerDecides = false, autoCheck = null, parents = {}, depend = null } = {}) {
   const roots = Object.fromEntries(Object.values(parents).map((p) => [p, true]));
   const dir = mkdtempSync(join(tmpdir(), "gas-plane-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -80,6 +80,7 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
       : null,
     ...(onApproved ? { onApproved } : {}),
     developerDecides,
+    autoCheck,
     leaseLive,
     parentOf,
     record: (kind, fields) => events.push([kind, fields]),
@@ -539,6 +540,53 @@ test("a marked staging's release waits for the approver, shown its diff; approve
   const told = w.plane.tell("result");
   assert.match(told, /^result\n\[staging\] the approver alice approved release [0-9a-f-]+: 1 file\(s\) are now the work's head \(generation 1\)/);
   assert.equal(w.plane.tell("next"), "next", "told once");
+});
+
+test("tainted_exits release auto_check: a pass lands the release in the call, recorded, and clears no taint", async (t) => {
+  const seen = [];
+  const cleared = [];
+  const w = await markedWorld(t, {
+    autoCheck: async (ask) => (seen.push(ask), { pass: true, record: { pass: true, files: 1, scan_findings: 0, advice_class: "clean" } }),
+    onApproved: (e) => (cleared.push(e.approval_id), { cleared: true }),
+  });
+  assert.match(await w.plane.release("D"), /^released: 1 file\(s\) are now the work's head \(generation 1\)/);
+  assert.equal(headText(w.plane.head("w1"), "a.txt"), "dev\n");
+  assert.equal(w.asked.length, 0, "no person was asked");
+  assert.deepEqual([seen.length, seen[0].by, seen[0].changes.counts.modified], [1, "agent", 1], "the check read the release's changes");
+  assert.deepEqual(cleared, [], "a pass clears no taint");
+  const rel = w.events.filter(([k]) => k === "release").at(-1)[1];
+  assert.deepEqual(
+    [rel.approved_by, rel.approved_role, rel.auto_check, rel.cleared_taint],
+    ["auto_check", "auto_check", { pass: true, files: 1, scan_findings: 0, advice_class: "clean" }, undefined],
+  );
+  assert.equal(w.events.some(([k]) => k === "release_held"), false);
+  assert.equal(w.plane.tell("next"), "next", "the release call itself answered: no note follows");
+});
+
+test("tainted_exits release auto_check: what does not pass, a check that fails, an approver's hold and a row kept for approvers go to a person", async (t) => {
+  const why = "DefenseClaw flagged what the changes add";
+  const failed = await markedWorld(t, { autoCheck: async () => ({ pass: false, why, record: { pass: false, why } }) });
+  assert.match(await failed.plane.release("D"), /^awaiting_approval: /);
+  assert.equal(failed.asked.length, 1);
+  assert.deepEqual(failed.asked[0].ask.auto_check, { pass: false, why }, "the approver is told why it came to them");
+  assert.deepEqual(failed.events.find(([k]) => k === "release_held")[1].auto_check, { pass: false, why });
+  assert.equal(failed.plane.head("w1").generation, 0);
+
+  const broken = await markedWorld(t, { autoCheck: async () => { throw new Error("boom"); } });
+  assert.match(await broken.plane.release("D"), /^awaiting_approval: /);
+  assert.deepEqual(broken.asked[0].ask.auto_check, { pass: false, why: "the automatic check failed" });
+
+  let calls = 0;
+  const pass = async () => (calls += 1, { pass: true, record: { pass: true } });
+  const ruled = await markedWorld(t, { autoCheck: pass, approverRule: () => "approvers" });
+  assert.match(await ruled.plane.release("D"), /^awaiting_approval: /);
+  assert.equal(calls, 0, "a row that keeps its approvals to approvers is never checked in their place");
+
+  const held = await markedWorld(t, { autoCheck: pass });
+  held.plane.holdReleases({ hold_id: "h1", by: "rev", reason: "suspected" });
+  assert.match(await held.plane.release("D"), /^awaiting_approval: an approver put this work's releases on hold/);
+  assert.equal(calls, 0, "under an approver's hold only an approver decides");
+  assert.equal(held.asked[0].ask.auto_check, null);
 });
 
 test("a held release the developer approves lands, and the agent is told it was the developer", async (t) => {

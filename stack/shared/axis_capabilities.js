@@ -10,6 +10,9 @@
 // names it was granted, and its policy is its envelope's policy plus those.
 // The file may also list capabilities every lease gets (every_lease: GAS's
 // pinned skill set, shared/skills.js); those add read-only paths only.
+// `public: true` says a capability's read-only paths hold nothing private
+// (installed software): a row's output is not kept from the model for reading
+// them (shared/output_flow.js). Its devices never are.
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -19,7 +22,7 @@ import { authorityDigest } from "./authority_manifest.js";
 import { normalizeAxis } from "./catalog.js";
 import { digestFile, pinnedDigest, productionAbortIfDigestMismatch } from "./policy_digest.js";
 
-const DEFINITION_KEYS = new Set(["description", "read_only", "devices"]);
+const DEFINITION_KEYS = new Set(["description", "read_only", "devices", "public"]);
 
 export function capabilitiesPath(dir) {
   return join(dir, "axis-capabilities.yaml");
@@ -34,7 +37,7 @@ function plainAbsolute(path) {
   );
 }
 
-/** Validate a parsed axis-capabilities.yaml; name -> { read_only, devices }. Throws. */
+/** Validate a parsed axis-capabilities.yaml; name -> { read_only, devices, public }. Throws. */
 export function capabilityDefinitions(doc) {
   if (doc?.version !== 1 || !doc.capabilities || typeof doc.capabilities !== "object" || Array.isArray(doc.capabilities)) {
     throw new Error("axis-capabilities: version 1 and a capabilities map are required");
@@ -47,7 +50,7 @@ export function capabilityDefinitions(doc) {
     }
     for (const key of Object.keys(def)) {
       if (!DEFINITION_KEYS.has(key)) {
-        throw new Error(`axis-capabilities ${name}: ${key} is not allowed (only read_only and devices)`);
+        throw new Error(`axis-capabilities ${name}: ${key} is not allowed (only read_only, devices and public)`);
       }
     }
     const read_only = def.read_only ?? [];
@@ -61,7 +64,10 @@ export function capabilityDefinitions(doc) {
     if (read_only.length + devices.length === 0) {
       throw new Error(`axis-capabilities ${name}: grants nothing`);
     }
-    defs.set(name, { read_only: [...read_only], devices: [...devices] });
+    if (def.public !== undefined && typeof def.public !== "boolean") {
+      throw new Error(`axis-capabilities ${name}: public must be true or false`);
+    }
+    defs.set(name, { read_only: [...read_only], devices: [...devices], public: def.public === true });
   }
   return defs;
 }

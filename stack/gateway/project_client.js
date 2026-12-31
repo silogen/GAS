@@ -22,10 +22,17 @@
 // and digests) to the door's ledger. The baseline is the developer's, at
 // $XDG_STATE_HOME/gas/projects/<sha256 of the checkout's path>.json
 // (~/.local/state without XDG_STATE_HOME), and names the work it belongs to.
+//
+// review writes the work head into a new or empty directory instead: no
+// baseline, no receipt, never a checkout. Under a taint the door checks it
+// for the catalog's tainted_exits review, which by default GAS's own checks
+// decide, where a pull needs an approver (gateway/project_door.js). What it
+// writes is plain files on the developer's host, outside any sandbox: read
+// it before running anything in it.
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -34,6 +41,7 @@ import {
   LEASE_OWN,
   credentialName,
   guardedDirs,
+  inPlaceSink,
   isGitConfig,
   isGitFetchHead,
   mayLeaveWork,
@@ -307,4 +315,40 @@ export async function watch(door, checkout, { everyMs = 1000, signal, report = (
       }, { once: true });
     });
   }
+}
+
+/**
+ * The work head into `into`, a new or empty directory: every file the
+ * manifest names, each checked against its sha256, none over another file.
+ * Resolves { root, generation, into, written }. Rejects with code not_empty
+ * when `into` holds anything, and when a file came back other than named.
+ */
+export async function review(door, into) {
+  const dir = resolve(into);
+  let entries = [];
+  try {
+    entries = readdirSync(dir);
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+  }
+  if (entries.length) throw Object.assign(new Error(`${into} is not empty`), { code: "not_empty" });
+  const head = await projectManifest(door, { review: true });
+  mkdirSync(dir, { recursive: true, mode: 0o755 });
+  const written = [];
+  const wrong = [];
+  await fetchProjectFiles(
+    door,
+    Object.keys(head.files),
+    ({ path, exec }) =>
+      inPlaceSink(dir, path, {
+        exec,
+        expect: null,
+        onDone: ({ sha256 }) => (head.files[path]?.sha256 === sha256 ? written.push(path) : wrong.push(path)),
+        onChanged: () => wrong.push(path),
+      }),
+    () => {},
+    { generation: head.generation, review: true },
+  );
+  if (wrong.length) throw Object.assign(new Error(`${wrong.length} file(s) did not come back as the manifest named them: ${wrong.slice(0, 5).join(", ")}`), { code: "bad_frames" });
+  return { root: head.root, generation: head.generation ?? null, into: dir, written };
 }

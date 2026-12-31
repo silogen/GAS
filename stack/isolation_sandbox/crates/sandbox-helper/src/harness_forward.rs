@@ -7,47 +7,123 @@
 //! request syntax. The helper still sees attacker-controlled bytes; tests
 //! below send the splice malformed bytes, floods, and short reads.
 
-use std::path::{Path, PathBuf};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use sandbox_protocol::HARNESS_VSOCK_PORT;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
+    sync::Semaphore,
+    task::JoinSet,
+    time::sleep,
 };
 
 use crate::{
     backend::{bind_private, SocketDir},
+    terminal::AbortOnDrop,
     HelperError,
 };
 
 /// Cap so a hostile guest cannot grow the helper without bound.
 pub const MAX_HARNESS_BYTES: u64 = 64 * 1024 * 1024;
+/// Relayed connections one sandbox may hold at once; each holds two of the
+/// helper's descriptors. Claude Code in the VM peaked at 3, including with
+/// 17 tool calls in one turn; it runs at most 10 tools at once, plus the
+/// model stream and the MCP stream. A connection the harness closes frees its
+/// slot only once guest-proxy shuts the vsock down both ways (axis-channel's
+/// `HARNESS_CLOSED_GRACE`): Firecracker does not pass a half-close on.
+pub const MAX_RELAY_CONNECTIONS: usize = 32;
+/// At most one warning per interval about connections refused over the cap.
+const REFUSED_WARN_EVERY: Duration = Duration::from_secs(10);
 
-pub(crate) fn start(sockets: &SocketDir, http_unix: &Path) -> Result<(), HelperError> {
-    let listener = bind_private(sockets, &format!("vsock.sock_{HARNESS_VSOCK_PORT}"))?;
-    let http = http_unix.to_path_buf();
-    tokio::spawn(async move {
-        accept_loop(listener, http).await;
-    });
-    Ok(())
+/// One sandbox's relay. Dropping it closes the listener and every
+/// connection still relayed.
+pub(crate) struct HarnessRelay {
+    _accept: AbortOnDrop,
 }
 
-async fn accept_loop(listener: UnixListener, http: PathBuf) {
+pub(crate) fn start(sockets: &SocketDir, http_unix: &Path) -> Result<HarnessRelay, HelperError> {
+    let listener = bind_private(sockets, &format!("vsock.sock_{HARNESS_VSOCK_PORT}"))?;
+    Ok(spawn(listener, http_unix.to_path_buf(), MAX_RELAY_CONNECTIONS))
+}
+
+fn spawn(listener: impl Incoming, http: PathBuf, max: usize) -> HarnessRelay {
+    HarnessRelay {
+        _accept: AbortOnDrop(tokio::spawn(accept_loop(listener, http, max))),
+    }
+}
+
+trait Incoming: Send + 'static {
+    fn next(&mut self) -> impl Future<Output = std::io::Result<UnixStream>> + Send;
+}
+
+impl Incoming for UnixListener {
+    async fn next(&mut self) -> std::io::Result<UnixStream> {
+        self.accept().await.map(|(stream, _)| stream)
+    }
+}
+
+/// Runs until its `HarnessRelay` is dropped, which aborts it; the
+/// connections it spawned are aborted with it.
+async fn accept_loop(mut listener: impl Incoming, http: PathBuf, max: usize) {
+    let slots = Arc::new(Semaphore::new(max));
+    let mut connections = JoinSet::new();
+    let mut refused = RefusedLog::default();
     loop {
-        match listener.accept().await {
-            Ok((guest, _)) => {
-                let http = http.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = forward(guest, &http).await {
-                        tracing::debug!(%error, "harness vsock splice ended");
-                    }
-                });
-            }
+        let guest = match listener.next().await {
+            Ok(guest) => guest,
             Err(error) => {
-                tracing::warn!(%error, "harness vsock accept");
-                break;
+                tracing::warn!(%error, "harness vsock accept failed");
+                sleep(Duration::from_millis(100)).await;
+                continue;
             }
+        };
+        while connections.try_join_next().is_some() {}
+        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+            drop(guest);
+            if let Some(count) = refused.refused(Instant::now()) {
+                tracing::warn!(
+                    refused = count,
+                    limit = max,
+                    "harness vsock: connections over this sandbox's limit were closed"
+                );
+            }
+            continue;
+        };
+        let http = http.clone();
+        connections.spawn(async move {
+            if let Err(error) = forward(guest, &http).await {
+                tracing::debug!(%error, "harness vsock splice ended");
+            }
+            drop(slot);
+        });
+    }
+}
+
+/// Counts refused connections and says when to warn about them.
+#[derive(Default)]
+struct RefusedLog {
+    warned: Option<Instant>,
+    since: u64,
+}
+
+impl RefusedLog {
+    /// Records one refusal; the count to warn about, when a warning is due.
+    fn refused(&mut self, now: Instant) -> Option<u64> {
+        self.since += 1;
+        if self
+            .warned
+            .is_some_and(|warned| now.duration_since(warned) < REFUSED_WARN_EVERY)
+        {
+            return None;
         }
+        self.warned = Some(now);
+        Some(std::mem::take(&mut self.since))
     }
 }
 
@@ -95,8 +171,8 @@ where
 #[allow(clippy::pedantic)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
-    use tokio::net::UnixListener;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
 
     async fn pair() -> (UnixStream, UnixStream, PathBuf) {
         // Tests run in parallel in one process: a pid alone is not a unique dir.
@@ -200,6 +276,144 @@ mod tests {
         let client = UnixStream::connect(&path).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
         (client, server, dir)
+    }
+
+    /// A gateway that echoes every connection, and a relay of at most `max`
+    /// connections to it: the relay, the path a guest dials, the temp dir.
+    async fn relay(name: &str, max: usize) -> (HarnessRelay, PathBuf, PathBuf) {
+        relay_on(name, max, 0).await
+    }
+
+    /// As `relay`, with the listener's first `accept_errors` accepts failing.
+    async fn relay_on(name: &str, max: usize, accept_errors: usize) -> (HarnessRelay, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("hfwd-{}-relay-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let gateway_path = dir.join("gateway.sock");
+        let gateway = UnixListener::bind(&gateway_path).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = gateway.accept().await {
+                tokio::spawn(async move {
+                    let (mut read, mut write) = stream.into_split();
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                });
+            }
+        });
+        let guest_path = dir.join(format!("vsock.sock_{HARNESS_VSOCK_PORT}"));
+        let listener = Flaky {
+            listener: UnixListener::bind(&guest_path).unwrap(),
+            errors: accept_errors,
+        };
+        (spawn(listener, gateway_path, max), guest_path, dir)
+    }
+
+    /// A listener whose first `errors` accepts fail as they would at the
+    /// descriptor limit.
+    struct Flaky {
+        listener: UnixListener,
+        errors: usize,
+    }
+
+    impl Incoming for Flaky {
+        async fn next(&mut self) -> std::io::Result<UnixStream> {
+            if self.errors > 0 {
+                self.errors -= 1;
+                return Err(std::io::Error::from_raw_os_error(24));
+            }
+            self.listener.next().await
+        }
+    }
+
+    async fn echoes(stream: &mut UnixStream) -> bool {
+        if stream.write_all(b"ping").await.is_err() {
+            return false;
+        }
+        let mut got = [0_u8; 4];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut got)).await,
+            Ok(Ok(_))
+        ) && &got == b"ping"
+    }
+
+    /// The relay closed `stream`: its read ends rather than waiting.
+    async fn closed(stream: &mut UnixStream) -> bool {
+        let mut got = [0_u8; 16];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), stream.read(&mut got)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    #[tokio::test]
+    async fn over_the_limit_a_new_connection_is_closed_and_the_others_still_relay() {
+        let (_relay, path, dir) = relay("cap", 2).await;
+        let mut first = UnixStream::connect(&path).await.unwrap();
+        let mut second = UnixStream::connect(&path).await.unwrap();
+        assert!(echoes(&mut first).await);
+        assert!(echoes(&mut second).await);
+        for _ in 0..5 {
+            let mut over = UnixStream::connect(&path).await.unwrap();
+            assert!(closed(&mut over).await, "a connection over the limit was relayed");
+        }
+        assert!(echoes(&mut first).await);
+        assert!(echoes(&mut second).await);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn closing_a_connection_frees_its_slot() {
+        let (_relay, path, dir) = relay("slot", 1).await;
+        let mut first = UnixStream::connect(&path).await.unwrap();
+        assert!(echoes(&mut first).await);
+        let mut over = UnixStream::connect(&path).await.unwrap();
+        assert!(closed(&mut over).await, "a connection over the limit was relayed");
+        drop(first);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut next = UnixStream::connect(&path).await.unwrap();
+            if echoes(&mut next).await {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the closed connection's slot was not freed");
+            sleep(Duration::from_millis(20)).await;
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_relay_still_serves_after_accept_errors() {
+        let (_relay, path, dir) = relay_on("accept-errors", 2, 3).await;
+        let mut guest = UnixStream::connect(&path).await.unwrap();
+        assert!(echoes(&mut guest).await, "the relay stopped after an accept error");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_relay_closes_its_listener_and_its_connections() {
+        let (relay, path, dir) = relay("drop", 4).await;
+        let mut guest = UnixStream::connect(&path).await.unwrap();
+        assert!(echoes(&mut guest).await);
+        drop(relay);
+        assert!(closed(&mut guest).await, "a relayed connection outlived its relay");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while UnixStream::connect(&path).await.is_ok() {
+            assert!(Instant::now() < deadline, "the relay's listener outlived it");
+            sleep(Duration::from_millis(20)).await;
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn refusals_are_warned_about_once_per_interval_with_their_count() {
+        let mut log = RefusedLog::default();
+        let start = Instant::now();
+        assert_eq!(log.refused(start), Some(1));
+        for i in 1..1000 {
+            assert_eq!(log.refused(start + Duration::from_millis(i)), None);
+        }
+        assert_eq!(log.refused(start + REFUSED_WARN_EVERY), Some(1000));
+        assert_eq!(log.refused(start + REFUSED_WARN_EVERY), None);
     }
 
     /// Standing fuzz (Phase D, isolation_sandbox owner): random payloads must be

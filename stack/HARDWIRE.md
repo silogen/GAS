@@ -216,7 +216,13 @@ parses hostile bytes from inside the boundary. The byte-for-byte splice moved th
 parse to the gateway HTTP stack; it did not remove it. Splice tests send
 malformed bytes, an empty close, and a flood cap (`MAX_HARNESS_BYTES`). Standing fuzz
 (`standing_fuzz_random_payloads_copy_exactly_upto_max`, both directions)
-is owned by `isolation_sandbox`.
+is owned by `isolation_sandbox`. The relay runs in the helper's process, so a
+guest cannot use it to take the helper's descriptors: it holds at most
+`MAX_RELAY_CONNECTIONS` connections per sandbox at once and closes any
+connection over that at once, keeping those it has, with at most one warning
+per 10 s that counts them. A failed accept is logged and retried after 100 ms;
+it never ends the relay. Destroying, reaping or failing to start the sandbox
+closes its relay's listener and every connection it still relays.
 
 **Proven vs not (Phase A, Halo).** `halo_claude_harness_vm_e2e.sh` with
 `HARNESS_ARGV=messages-probe` (tree unset) proves the *wire*: guest

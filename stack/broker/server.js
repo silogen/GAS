@@ -71,7 +71,7 @@ import {
   redeemReceipt,
   redeemService,
 } from "./checks.js";
-import { approvalRecordFromWire, checkTurnApproval, childApproved } from "./approvals.js";
+import { approvalRecordFromWire, checkTurnApproval, childApproved, takeOutsideTool } from "./approvals.js";
 import { listWithdrawals, restoreRow, supersedeWithdrawals, withdrawRow } from "./row_withdrawal.js";
 import { identityFromWire, identityPatch } from "./identity_wire.js";
 import { APPROVER_OPS, BROKER_EVENTS, GATEWAY_OPS, HELPER_OPS, PROXY_OPS, readLines, send } from "./protocol.js";
@@ -396,8 +396,13 @@ export async function startBroker({
       ok: true,
       result: writers.outsideAuthority(sink, {
         turn_id: str(args.turn_id), siblings: Array.isArray(args.siblings) ? args.siblings.filter(str) : [],
-        offered: str(args.offered), tool: str(args.tool), tools: Array.isArray(args.tools) ? args.tools : [], env,
+        offered: str(args.offered), tool: str(args.tool), tools: Array.isArray(args.tools) ? args.tools : [],
+        session: str(args.session), taint_ref: args.taint_ref === null ? null : (str(args.taint_ref) ?? ""), env,
       }),
+    }),
+    takeOutsideTool: ({ args = {} }) => ({
+      ok: true,
+      result: takeOutsideTool(sink, { approval_id: str(args.approval_id), session: str(args.session), lease_id: str(args.lease_id) }),
     }),
     webAuthority: ({ args = {} }) => ({
       ok: true,
@@ -560,7 +565,7 @@ export async function startBroker({
       time: Date.now() / 1000,
       check_id: `chk_${randomBytes(12).toString("hex")}`,
       kind,
-      stage: msg.stage === "effect" || kind === "file" || kind === "sql" || kind === "mail" ? "effect" : "issue",
+      stage: kind === "mail" && msg.stage === "hold" ? "hold" : msg.stage === "effect" || kind === "file" || kind === "sql" || kind === "mail" ? "effect" : "issue",
       purpose: str(msg.purpose),
       command_id: str(msg.command_id),
       grant_id: str(msg.grant_id),
@@ -584,7 +589,7 @@ export async function startBroker({
       log(`${kind} ${str(msg.purpose) ?? str(msg.server) ?? ""} ${what} refused: ${out.reason}`);
       return { ok: false, error: out.reason, check_id: row.check_id, ...(out.withdrawal ? { withdrawal: out.withdrawal } : {}) };
     }
-    return { ok: true, check_id: row.check_id, checked_at: row.time };
+    return { ok: true, check_id: row.check_id, checked_at: row.time, stage: row.stage };
   };
 
   const proxy = {

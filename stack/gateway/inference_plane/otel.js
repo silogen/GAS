@@ -58,6 +58,8 @@ export function genAiAttributes({
   provider,
   executionLocation,
   inputTokens,
+  cacheReadTokens = null,
+  cacheCreationTokens = null,
   outputTokens,
   stopReason,
 }) {
@@ -67,6 +69,8 @@ export function genAiAttributes({
     "gen_ai.request.model": requestedModel ?? null,
     "gen_ai.response.model": servedModel ?? null,
     "gen_ai.usage.input_tokens": inputTokens ?? null,
+    ...(cacheReadTokens != null ? { "gen_ai.usage.cache_read.input_tokens": cacheReadTokens } : {}),
+    ...(cacheCreationTokens != null ? { "gen_ai.usage.cache_creation.input_tokens": cacheCreationTokens } : {}),
     "gen_ai.usage.output_tokens": outputTokens ?? null,
     "gen_ai.response.finish_reasons": stopReason ? [stopReason] : null,
     "execution_location": executionLocation ?? null,

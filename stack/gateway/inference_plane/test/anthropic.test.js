@@ -132,6 +132,31 @@ test("parseAnthropicSSE accumulates text + usage across events", () => {
   assert.equal(r.stopReason, "end_turn");
 });
 
+test("the input tokens are all of the input: Anthropic's cache reads and writes are added, OpenAI's are already in", () => {
+  const json = extractResponseJson({
+    content: [{ type: "text", text: "ok" }],
+    usage: { input_tokens: 2, cache_read_input_tokens: 20_000, cache_creation_input_tokens: 1000, output_tokens: 75 },
+  });
+  assert.deepEqual([json.promptTokens, json.cacheReadTokens, json.cacheCreationTokens], [21_002, 20_000, 1000]);
+  const uncached = extractResponseJson({ content: [], usage: { input_tokens: 41, output_tokens: 1 } });
+  assert.deepEqual([uncached.promptTokens, uncached.cacheReadTokens, uncached.cacheCreationTokens], [41, null, null]);
+
+  // message_start gives the input; message_delta can give it again, in whole or in part.
+  const stream = parseAnthropicSSE([
+    'data: {"type":"message_start","message":{"usage":{"input_tokens":2,"cache_read_input_tokens":19000,"cache_creation_input_tokens":1000,"output_tokens":1}}}',
+    'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"cache_read_input_tokens":20000,"output_tokens":75}}',
+    "",
+  ].join("\n"));
+  assert.deepEqual([stream.promptTokens, stream.cacheReadTokens, stream.cacheCreationTokens, stream.completionTokens], [21_002, 20_000, 1000, 75]);
+
+  const chat = extractResponseJson({ choices: [{ message: { content: "x" } }], usage: { prompt_tokens: 120, prompt_tokens_details: { cached_tokens: 100 }, completion_tokens: 3 } });
+  assert.deepEqual([chat.promptTokens, chat.cacheReadTokens], [120, 100]);
+  const chatStream = parseAnthropicSSE('data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"prompt_tokens_details":{"cached_tokens":100},"completion_tokens":3}}\n');
+  assert.deepEqual([chatStream.promptTokens, chatStream.cacheReadTokens], [120, 100]);
+  const responses = extractResponseJson({ object: "response", output: [], usage: { input_tokens: 120, input_tokens_details: { cached_tokens: 100 }, output_tokens: 3 } });
+  assert.deepEqual([responses.promptTokens, responses.cacheReadTokens], [120, 100]);
+});
+
 test("parseAnthropicSSE skips garbled lines without throwing", () => {
   const raw = ["data: {not json", 'data: {"type":"content_block_delta","delta":{"text":"x"}}', ""].join("\n");
   const r = parseAnthropicSSE(raw);

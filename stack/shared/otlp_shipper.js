@@ -32,7 +32,7 @@ import Database from "better-sqlite3";
 
 import { layersKey, readWatermark, writeWatermark } from "./ledger_shipper.js";
 import { decodeExportTraceResponse, encodeExportTraceRequest } from "./otlp_proto.js";
-import { answerOf, closesTurnKind, decisionSpansOfRow, groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf, turnRootOfRow } from "./otlp_spans.js";
+import { answerOf, asAgent, closesTurnKind, decisionSpansOfRow, groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf, turnRootOfRow } from "./otlp_spans.js";
 import { layerOf } from "./trace_layers.js";
 
 export function otlpWatermarkPath(dbPath) {
@@ -235,6 +235,134 @@ export async function shipOtlp({
       const row = callRow.get(...TOOL_EVENTS, toolUseId);
       return row ? (toolCallOf(JSON.parse(row.data))?.[0] ?? null) : null;
     });
+    const turnBegun = cached((traceId) => {
+      const t = Number(turnOpener(traceId)?.data?.time);
+      return Number.isFinite(t) ? t : null;
+    });
+    const spanCtx = { turnRoot, toolName, turnAt, turnBegun };
+
+    // A delegate call is sent once it has ended, as a span is sent once: with
+    // its subagent's axis.subagent.end, or, when the ledger has none, with the
+    // first turn end, next turn or session end of the session that delegated
+    // it. Not with that session's next model call: a harness can call its
+    // model while a subagent still runs. These go by the row's session and
+    // event columns, from the start forward or from the closing row back.
+    const AFTER_DELEGATE = ["axis.turn_end", "llm.turn_classified", "llm.session_end", "axis.session_end"];
+    const afterList = AFTER_DELEGATE.map((x) => `'${x}'`).join(", ");
+    const endsAfterStart = db.prepare(
+      `SELECT id, event, data FROM events
+        WHERE id > ? AND session = ? AND event IN ('axis.subagent.end', ${afterList}) ORDER BY id`,
+    );
+    const delegateEndRow = (start) => {
+      for (const r of endsAfterStart.iterate(start.id, start.data.identity?.session ?? null)) {
+        if (r.event !== "axis.subagent.end" || JSON.parse(r.data).subagent?.session === start.data.subagent?.session) return r.id;
+      }
+      return null;
+    };
+    const startsBefore = db.prepare(
+      `SELECT id, data FROM events WHERE id < ? AND session = ? AND event = 'axis.subagent.start' ORDER BY id DESC`,
+    );
+    const lastEndBefore = db.prepare(
+      `SELECT id FROM events WHERE id < ? AND session = ? AND event IN (${afterList}) ORDER BY id DESC LIMIT 1`,
+    );
+    const startsBetween = db.prepare(
+      `SELECT id, data FROM events WHERE id > ? AND id < ? AND session = ? AND event = 'axis.subagent.start' ORDER BY id`,
+    );
+    const delegatesEndedBy = ({ id, data: e }) => {
+      const session = e?.identity?.session;
+      if (typeof session !== "string" || !session) return [];
+      const starts = [];
+      if (e.event === "axis.subagent.end") {
+        for (const r of startsBefore.iterate(id, session)) {
+          const start = JSON.parse(r.data);
+          if (start.subagent?.session !== e.subagent?.session) continue;
+          starts.push({ id: r.id, data: start });
+          break;
+        }
+      } else if (AFTER_DELEGATE.includes(e.event)) {
+        const from = lastEndBefore.get(id, session)?.id ?? 0;
+        for (const r of startsBetween.all(from, id, session)) starts.push({ id: r.id, data: JSON.parse(r.data) });
+      }
+      return starts.filter((s) => delegateEndRow(s) === id);
+    };
+
+    // A session's agent is named for the harness of its first model call, or,
+    // when it made none (an MCP host only runs tools), for the harness its
+    // rows name. Looked up by its campaign, an indexed column, once a row of
+    // it names one. A session named by a model call is remembered; any other
+    // only until the next page, so a session that is never named costs a
+    // lookup a page, not one a span.
+    const harnessName = `coalesce(json_extract(data, '$.harness.release.harness'), json_extract(data, '$.harness.client'))`;
+    const harnessIn = (where) => db.prepare(
+      `SELECT ${harnessName} AS name,
+              coalesce(json_extract(data, '$.harness.release.version'), json_extract(data, '$.harness.client_version')) AS version
+        FROM events
+        WHERE ${where} AND event = 'llm.request' AND ${harnessName} IS NOT NULL
+        ORDER BY id LIMIT 1`,
+    );
+    const harnessInCampaign = harnessIn("campaign_id = ? AND session = ?");
+    const harnessInSession = harnessIn("session = ?");
+    const startIn = (where) => db.prepare(
+      `SELECT id, data FROM events
+        WHERE ${where} event = 'axis.subagent.start' AND json_extract(data, '$.subagent.session') = ?
+        ORDER BY id LIMIT 1`,
+    );
+    const startInCampaign = startIn("campaign_id = ? AND");
+    const startInLedger = startIn("");
+    const campaigns = new Map();
+    const rowHarness = new Map();
+    const learn = (e) => {
+      const session = e?.identity?.session;
+      if (typeof session !== "string" || !session) return;
+      if (e.campaign_id && !campaigns.has(session)) campaigns.set(session, String(e.campaign_id));
+      const name = e.harness?.release?.harness ?? e.harness?.client;
+      if (typeof name === "string" && name && !rowHarness.has(session)) {
+        rowHarness.set(session, { name, version: e.harness?.release?.version ?? e.harness?.client_version ?? null });
+      }
+    };
+    const sessionOfTrace = db.prepare(
+      `SELECT json_extract(data, '$.identity.session') AS session FROM events
+        WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.identity.session') IS NOT NULL
+        ORDER BY id LIMIT 1`,
+    );
+    const agents = new Map();
+    let unnamed = new Map();
+    const agentOf = (session, seen = new Set()) => {
+      if (agents.has(session)) return agents.get(session);
+      if (unnamed.has(session)) return unnamed.get(session);
+      if (seen.has(session)) return null;
+      seen.add(session);
+      const campaign = campaigns.get(session);
+      const called = campaign ? harnessInCampaign.get(campaign, session) : harnessInSession.get(session);
+      const harness = called ?? rowHarness.get(session) ?? null;
+      const row = campaign ? startInCampaign.get(campaign, session) : startInLedger.get(session);
+      const start = row ? JSON.parse(row.data) : null;
+      const parentSession = start?.identity?.session ?? null;
+      const parent = parentSession ? agentOf(parentSession, seen) : null;
+      const base = harness?.name ?? parent?.base ?? null;
+      // The delegate span as sent: written in the session's trace, it goes
+      // under the turn it happened in.
+      const delegate = start ? spanOfRow({ id: row.id, data: start }, spanCtx)?.span : null;
+      const under = delegate && /^[0-9a-f]{32}$/.test(delegate.traceId ?? "") && /^[0-9a-f]{16}$/.test(delegate.spanId ?? "")
+        ? { traceId: parent?.under?.traceId ?? delegate.traceId, spanId: delegate.spanId }
+        : null;
+      const agent = {
+        base,
+        name: base && under ? `${base} subagent` : base,
+        id: session,
+        version: harness?.version ?? null,
+        depth: Number.isInteger(start?.subagent?.depth) ? start.subagent.depth : under ? (parent?.depth ?? 0) + 1 : 0,
+        parentSession: under ? parentSession : null,
+        conversation: under ? (parent?.conversation ?? start.subagent?.root_session ?? parentSession) : session,
+        under,
+      };
+      (called?.name ? agents : unnamed).set(session, agent);
+      return agent;
+    };
+    const traceOf = cached((traceId) => {
+      const session = sessionOfTrace.get(traceId)?.session;
+      return (session ? agentOf(session)?.under?.traceId : null) ?? traceId;
+    });
     const totals = { spans: 0, untraced: 0, withheld: 0, others: 0, rejected: 0 };
     const result = (error) => {
       const { withheld, others, ...rest } = totals;
@@ -249,14 +377,24 @@ export async function shipOtlp({
       const sending = rows.filter((r) => keep(r.data));
       const converted = [];
       let untraced = 0;
+      unnamed = new Map();
+      for (const r of rows) learn(r.data);
       for (const r of sending) {
-        const span = spanOfRow(r, { turnRoot, toolName, turnAt });
-        if (span) converted.push(span, ...decisionSpansOfRow(r, { turnRoot, toolName, turnAt }));
+        const span = spanOfRow(r, spanCtx);
+        const delegated = r.data?.event === "axis.subagent.start";
+        if (span) converted.push(...(delegated ? [] : [span]), ...decisionSpansOfRow(r, spanCtx));
         else untraced += 1;
         const root = turnRootOfRow(r, { turnOpener, closesTurn, turnAnswer, openTurnBefore });
         if (root) converted.push(root);
       }
-      const outgoing = spanSet === "all" ? converted : converted.filter((c) => c.genai);
+      for (const r of rows) {
+        for (const start of delegatesEndedBy(r)) {
+          if (!keep(start.data)) continue;
+          const span = spanOfRow(start, { ...spanCtx, subagentEnd: () => Number(r.data.time) });
+          if (span) converted.push(span);
+        }
+      }
+      const outgoing = (spanSet === "all" ? converted : converted.filter((c) => c.genai)).map((c) => asAgent(c, { agentOf, traceOf }));
       if (outgoing.length) {
         const body = encodeExportTraceRequest(groupByResource(outgoing));
         const sent = await post({ url: otlp.url, headers: otlp.headers, body, fetchImpl, maxRetries, retryBaseMs, requestTimeoutMs });

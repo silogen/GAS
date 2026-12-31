@@ -62,6 +62,9 @@ NIC. Completions leave only through that vsock. The helper does not parse HTTP.
 A side that closes is closed on the other at once: the gateway drops an idle
 keep-alive connection after 5 s, less than a slow model takes to answer, and
 the harness's next request must not go out on it to a reset.
+Each sandbox's relay holds at most `MAX_RELAY_CONNECTIONS` connections at once
+(`harness_forward.rs`); one over that is closed as it arrives, and the relay
+ends with its sandbox.
 Product default is `HARNESS_IN_VM=1` (harness uid 10000 in this VM).
 `HARNESS_IN_VM=0` keeps host Claude (older Halo e2e, SWE `claude_job.sh`).
 

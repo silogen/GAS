@@ -697,7 +697,27 @@ and the changes: a replacement request needs a fresh review even for
 identical bytes. For a clipped overview, `project show ID --all` reads all
 the file diffs; `--file PATH` reads one. Both pin the files to the review
 they started with and stop if it changes. Without an approver (`APPROVER_GATEWAY_SOCKET`) or that
-developer decision path, such a release is refused. Each release
+developer decision path, such a release is refused. A catalog at
+`schema_version` 3 may leave some of that to GAS's own checks instead:
+
+```json
+"tainted_exits": { "release": "auto_check", "pull": "approver", "review": "auto_check" }
+```
+
+Each of `release` (onto the head), `pull` (into the checkout) and `review`
+(`session_door.mjs project review --into DIR`, into a new empty directory)
+is `approver` or `auto_check`; left out, they are `approver`, `approver` and
+`auto_check`. With `auto_check`, that exit passes without a person when the
+publish scan finds nothing in what the changes add and DefenseClaw
+(`DEFENSECLAW_CONSULT=enforce`) answers, reads every added file and calls it
+clean. Anything else still goes to a person: what does not pass, a release
+under an approver's hold, or one whose rows say `approver: approvers`. A pass
+clears no taint, and until a person approves a release the head is shown
+from the generation a person last approved, with what passed since, so what
+passed is in what they approve. The checks do not find an encoded, split or short secret,
+or code that does harm without a known shape, and do not read deletions: set
+`pull` to `auto_check` only where an unattended tainted change in the
+developer's checkout is acceptable. Each release
 publishes a new generation that does not change afterwards, and a pull reads
 the files of the generation its manifest named, even if a release lands
 meanwhile. The agent releases, adopts and restores only with a live caller.
@@ -824,11 +844,15 @@ services and the commit `/opt/gas` was built from.
 
 **SQL and mail appliers, when you run them.** The installer does not install
 `scripts/sql_applier_server.mjs` or `scripts/mail_applier_server.mjs`. They
-ask the broker right before each statement and each mail, so upgrade in this
-order:
+ask the broker right before each statement, before each mail hold is made,
+and again before each mail is sent, so upgrade in this order:
 
 1. Upgrade and restart the broker. One from before this check refuses the
-   question (`op_not_allowed`): no SQL update runs, and a confirmed mail waits.
+   question (`op_not_allowed`): no SQL update runs, no mail hold is made, and
+   a confirmed mail waits. A broker whose yes to a hold does not say it
+   checked one (`stage` `hold`) counts as a no (`broker_too_old`), and a mail
+   applier that does not send a hold's deadline has every send refused
+   (`valid_until_missing`) until it is upgraded too.
 2. Set `GAS_BROKER_PROXY_SOCKET` and `GAS_BROKER_UID` for each applier.
 3. Restart the appliers.
 

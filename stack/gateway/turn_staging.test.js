@@ -17,6 +17,7 @@ import { createHash } from "node:crypto";
 import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -282,11 +283,13 @@ test("sandbox: a publish row's change commits, an unnamed run goes to the local 
     assert.equal(headFile("src/a.txt"), null, "not on the head before a release");
 
     const read = await call("run", { command: "read src/a.txt" });
-    // A catalog row's result comes back as digests.
-    assert.ok(read.includes(`[stdout_sha256 ${sha256("from dev\n")}]`), "the local row's lease was brought up to the staging");
+    // Testing reads nothing Development cannot, so its output comes back.
+    assert.match(read, /^from dev\n/, "the local row's lease was brought up to the staging");
+    assert.doesNotMatch(read, /output hidden|stdout_sha256/);
     const ran = events("axis.toolcall").at(-1);
     assert.equal(ran.lease_id, testing);
     assert.deepEqual(ran.route, { by: "routed", label: "Testing" });
+    assert.deepEqual(ran.output, { to_model: "shown", by: "read_scope" }, "a local row's copy comes from the same head as the publish row's");
     const up = events("axis.staging.bring_up").find((e) => e.lease_id === testing && e.writes === 1);
     assert.equal(up.via, "inbox");
     assert.ok(helper.calls.some((c) => c.op === "exec" && / -I -S -B -c '.*' inbox\/staging\/\S+$/s.test(c.command)));
@@ -299,7 +302,7 @@ test("sandbox: a publish row's change commits, an unnamed run goes to the local 
     assert.equal(events("axis.staging.undo").at(-1).via, "inbox");
     assert.equal(events("axis.staging.undo").at(-1).lease_id, testing);
     const reread = await call("run", { command: "read src/a.txt" });
-    assert.ok(reread.includes(`[stdout_sha256 ${sha256("from dev\n")}]`), "the undo wrote the staging's version back in the sandbox");
+    assert.match(reread, /^from dev\n/, "the undo wrote the staging's version back in the sandbox");
 
     const released = await call("release");
     assert.match(released, /^released: 1 file\(s\) are now the work's head \(generation 1\)/);
@@ -880,6 +883,115 @@ test("host AXIS: under dev, without an approver, a tainted release waits for the
     assert.equal(gw.pullTainted(), null, "the developer can pull it");
     assert.match(await call("run", { command: "read a.txt", authority: "Development" }), /\[staging\] the developer alice approved release/);
   }, { sandbox: false });
+});
+
+/** A world whose catalog leaves a tainted release to GAS's own checks, with a
+ *  DefenseClaw that answers `dc.action` and keeps what it was given. */
+async function withAutoRelease(fn, { approver = false } = {}) {
+  const dc = { action: "allow", screened: [] };
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      if (req.method !== "POST" || req.url !== "/api/v1/inspect/tool") return res.writeHead(404).end();
+      dc.screened.push(body);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ action: dc.action, raw_action: dc.action, severity: dc.action === "allow" ? "NONE" : "HIGH", mode: "action" }));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const tokens = mkdtempSync(join(tmpdir(), "dc-token-"));
+  writeFileSync(join(tokens, "token"), randomUUID(), { mode: 0o600 });
+  try {
+    await world((w) => fn({ ...w, dc }), {
+      sandbox: false,
+      approver,
+      catalog: { ...CATALOG, tainted_exits: { release: "auto_check" } },
+      extraEnv: { DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_SESSION: "off", DEFENSECLAW_URL: `http://127.0.0.1:${server.address().port}`, DEFENSECLAW_TOKEN_FILE: join(tokens, "token") },
+    });
+  } finally {
+    await new Promise((r) => server.close(r));
+    rmSync(tokens, { recursive: true, force: true });
+  }
+}
+
+test("tainted_exits release auto_check: a tainted release DefenseClaw and the publish scan pass lands in the call and keeps the taint; one they do not waits for the developer", async () => {
+  await withAutoRelease(async ({ gw, call, headFile, events, dc }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    gw.identity.taint = { ...TAINT };
+    assert.match(await call("run", { command: "write a.txt from the page", authority: "Development" }), /committed 1 file/);
+    const before = dc.screened.length;
+    assert.doesNotMatch(await call("release"), /awaiting_approval/);
+    assert.ok(dc.screened.slice(before).some((b) => b.includes("from the page")), "DefenseClaw read what the release adds");
+    assert.equal(headFile("a.txt"), "from the page\n");
+    assert.notEqual(gw.pullTainted(), null, "the taint stays: a release is not a pull");
+    const landed = events("axis.staging.release").at(-1);
+    assert.deepEqual([landed.auto_check?.pass, landed.auto_check?.files], [true, 1]);
+    await assert.rejects(gw.projectDoor.manifest(), (e) => e.code === "work_tainted" && !/automatic check/.test(e.message), "a pull is left to a person");
+    const reviewed = await gw.projectDoor.manifest({ purpose: "review" });
+    assert.equal(reviewed.files["a.txt"]?.size, "from the page\n".length, "a review into a new directory is checked unattended");
+    assert.throws(() => gw.projectDoor.outReady({ generation: reviewed.generation }), (e) => e.code === "work_tainted", "its pass is no pass for a pull");
+
+    assert.match(await call("run", { command: "write b.txt from the page", authority: "Development" }), /committed 1 file/);
+    dc.action = "block";
+    assert.match(await call("release"), /^awaiting_approval:/);
+    assert.equal(headFile("b.txt"), null);
+    assert.equal(events("axis.staging.release_held").at(-1).auto_check?.pass, false);
+
+    // The developer is shown a.txt too: no person saw it reach the head.
+    const door = gw.projectDoor.staging;
+    const id = door.status().stagings.find((s) => s.files.includes("b.txt")).id;
+    const shown = door.showRelease(id);
+    assert.deepEqual([shown.files, shown.base_generation], [["a.txt", "b.txt"], 0]);
+    assert.match(shown.text, /since generation 0, the head as a person last approved it/);
+    const r = door.decideRelease(id, { decision: "approved", digest: shown.digest, by: "alice" });
+    assert.deepEqual([r.outcome, r.cleared_taint], ["released", true]);
+    assert.equal(gw.pullTainted(), null, "approved having seen both, the developer can pull them");
+  });
+});
+
+test("tainted_exits release auto_check, with an approver: the approver is shown what the automatic check let onto the head too, and approves both by one digest", async () => {
+  await withAutoRelease(async ({ gw, call, headFile, events, admin, dc }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    gw.identity.taint = { ...TAINT };
+    assert.match(await call("run", { command: "write a.txt from the page", authority: "Development" }), /committed 1 file/);
+    assert.doesNotMatch(await call("release"), /awaiting_approval/);
+    assert.match(await call("run", { command: "write b.txt from the page", authority: "Development" }), /committed 1 file/);
+    dc.action = "block";
+    const id = /approval ([0-9a-f-]+)\)/.exec(await call("release"))[1];
+
+    const shown = (await admin({ op: "show", approval_id: id })).approval;
+    assert.deepEqual([shown.changes.files.map((f) => f.path), shown.changes.base_generation], [["a.txt", "b.txt"], 0]);
+    assert.match(shown.changes.diff, /a\.txt[\s\S]*b\.txt/);
+    const files = (await admin({ op: "files", approval_id: id })).pending;
+    assert.deepEqual(files.map((f) => f.path), ["a.txt", "b.txt"], "each file's whole diff can be read");
+    assert.equal(events("axis.staging.release_held").at(-1).changes_digest, shown.changes.digest);
+    assert.equal(events("axis.approval.pending").at(-1).approval.changes.base_generation, 0);
+
+    assert.equal((await admin({ op: "approve", approval_id: id, plan_digest: shown.changes.digest })).type, "ok");
+    await gw.approvalsSettled();
+    assert.equal(headFile("b.txt"), "from the page\n");
+    const landed = events("axis.staging.release").at(-1);
+    assert.deepEqual([landed.changes_digest, landed.cleared_taint], [shown.changes.digest, true]);
+    assert.equal(gw.pullTainted(), null, "approved having seen both, the developer can pull them");
+  }, { approver: true });
+});
+
+test("tainted_exits release auto_check, with an approver: a held release that only undoes an automatic one is shown by itself, and can be approved", async () => {
+  await withAutoRelease(async ({ gw, call, headFile, admin, env }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    gw.identity.taint = { ...TAINT };
+    assert.match(await call("run", { command: "write a.txt from the page", authority: "Development" }), /committed 1 file/);
+    assert.doesNotMatch(await call("release"), /awaiting_approval/);
+    await admin({ op: "hold", session: env.AXIS_SESSION, reason: "look first" });
+    assert.match(await call("run", { command: "remove a.txt", authority: "Development" }), /committed 1 file/);
+    const id = /approval ([0-9a-f-]+)\)/.exec(await call("release"))[1];
+    const shown = (await admin({ op: "show", approval_id: id })).approval;
+    assert.deepEqual([shown.changes.counts, shown.changes.base_generation], [{ added: 0, modified: 0, deleted: 1 }, null]);
+    assert.equal((await admin({ op: "approve", approval_id: id, plan_digest: shown.changes.digest })).type, "ok");
+    await gw.approvalsSettled();
+    assert.equal(headFile("a.txt"), null);
+  }, { approver: true });
 });
 
 async function withClippedDoor(fn) {

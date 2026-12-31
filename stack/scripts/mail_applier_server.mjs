@@ -12,8 +12,9 @@
 // the socket is not a uid boundary. Signed confirm / a key outside this
 // uid is a follow-up, not this hop. STARTTLS/AUTH are operator SMTP
 // policy, not a hop control. Quarantine is a drain, not a resolve.
-// GAS_BROKER_PROXY_SOCKET (+ GAS_BROKER_UID): every send is checked against a
-// live grant with the broker immediately before SMTP; required in production.
+// GAS_BROKER_PROXY_SOCKET (+ GAS_BROKER_UID): every hold is checked against a
+// live, unspent grant with the broker before it is reserved, and every send
+// again immediately before SMTP; required in production.
 
 import { brokerCheckerFromEnv } from "../broker/client.js";
 import { defaultCatalogPath } from "../shared/catalog.js";
@@ -33,7 +34,7 @@ if (!holdRoot) {
   throw new Error("no_hold_root");
 }
 const broker = brokerCheckerFromEnv(process.env, { production: isProduction(process.env) });
-if (!broker) console.error("mail applier: no GAS_BROKER_PROXY_SOCKET, so confirmed mails are not checked with the broker before they are sent");
+if (!broker) console.error("mail applier: no GAS_BROKER_PROXY_SOCKET, so holds and confirmed mails are not checked with the broker before they are reserved or sent");
 const applier = await startMailApplier({ catalog, smtp: { host, port }, holdRoot, autoDrain: true, broker });
 console.log(`MAIL_APPLIER_SOCK ${applier.ticketSock}`);
 console.log(`MAIL_CONFIRM_SOCK ${applier.confirmSock}`);

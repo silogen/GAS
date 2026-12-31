@@ -233,6 +233,10 @@ export class BrokerRemote {
     return this.#write("outsideAuthority", { args })?.result ?? null;
   }
 
+  takeOutsideTool(args) {
+    return this.#write("takeOutsideTool", { args })?.result ?? { ok: false, reason: "store_unavailable" };
+  }
+
   webAuthority(args) {
     return this.#write("webAuthority", { args })?.result ?? null;
   }

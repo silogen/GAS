@@ -761,16 +761,32 @@ arguments or the result.
 
 With `GAS_ROW_DESTINATIONS=on` and a catalog whose rows name `tools`, two more
 reasons refuse a call: `not_in_row` (no lease of the turn has rows that all
-name the tool, and no approver added one) and `destination_held` (a
+name the tool, and no approver added it) and `destination_held` (a
 destination was held and not approved, or the destination was malformed).
-Adding a row grants only the reviewed tool. After two refusals to add the same tool in a turn, its call
+An approver adds only the reviewed tool, under a row that grants it and is not
+`require_approval` (such a row is never offered): the approval is recorded
+with the broker (`axis.approval.recorded` with `tool`, §3.12), which then
+grants that tool under each turn lease of the session, `by` `approved_row`,
+without asking again, while the row's grant is unchanged, the session's work
+root is live and the record is under 24 hours old. It counts only for the
+session it was given in, not for a later one on the same work. A yes given
+before the session read untrusted content does not count while it is tainted:
+the approver is asked again and shown the taint, and that yes counts until
+more untrusted content is read. No lease is minted for it. The yes counts once
+the gateway that asked takes it (`axis.approval.used`, `use` `outside_tool`):
+one that comes after the gateway stopped waiting (`GAS_HOLD_WAIT_S`, when the
+request also ends at the approver), or that another approver's no overruled,
+grants nothing. A yes the broker did not record is refused, with
+`widen_recorded` `false`.
+After two refusals to add the same tool in a turn, its call
 is refused without asking, with `widen_decision` `refused_this_turn` and no
 `widen_approval_id`. A held destination the approver approved passes for the
 rest of the turn on that tool, row and lease under the same policy and taint.
 The row then also carries `turn` (at admission),
 `lease_id`, `label` (its row) and `by` (`turn`, `sibling` or `approved_row`)
 for the lease that admitted it; `widen_row`, `widen_approval_id` and
-`widen_decision` when it was put to the approver for a row; and, when a
+`widen_decision` when it was put to the approver for a row (`widen_recorded`
+`false` when the broker had no record of the yes); and, when a
 destination was held, `held` (`arg`, the argument; `reason`:
 `destination_not_from_user` for a destination argument,
 `embedded_destination_not_from_user` for an e-mail address or URL in another
@@ -1005,8 +1021,13 @@ that is not known, or without staging, an operator starts new work
 A developer's checkout came into the work-root at the session door, or files
 of the work head went out to it (`gateway/project_door.js`). `lease_id` (the
 work-root for `in`, the head lease for `out`), `files`, `bytes`, `digest` (of
-the names, sizes and content hashes moved), and for `in` `skipped`. Lineage
-fields of the session. Never content.
+the names, sizes and content hashes moved), and for `in` `skipped`. An `out`
+to a new directory (`session_door.mjs project review --into DIR`) has
+`purpose` `review`; a pull has none. An `out` of a tainted work that GAS's
+automatic check let through (the catalog's `tainted_exits.pull` or `review`)
+has `auto_check`: what the release check records, with `generation` (the
+staged head checked) and `base_generation` (the head the tainted changes
+began on). Lineage fields of the session. Never content.
 
 ### 3.9.3 `axis.project_landed`
 
@@ -1109,7 +1130,11 @@ started with, at most 200, `unlisted` counting the rest.
   `cleared_mark: true` when it cleared the staging's mark, and
   `cleared_taint: true` when, under `GAS_PROFILE=dev`, it also cleared the
   session's taint (an `axis.taint` row with `cleared` naming the approval,
-  as `--clear-taint` writes).
+  as `--clear-taint` writes). One the catalog's `tainted_exits.release`
+  (`auto_check`) let through without a person has `approved_by` and
+  `approved_role` `auto_check`, no `cleared_taint`, and `auto_check`: `pass`,
+  `files`, `scan_findings`, `advice_class`, `flagged`, `unread`, `truncated`
+  (`gateway/exit_check.js`; counts, never names or content).
 - `axis.staging.release_held`: a release of a marked staging (one committed
   to while the session was tainted), any release while the session is
   tainted, or any release while an approver holds the work's releases, went
@@ -1119,8 +1144,16 @@ started with, at most 200, `unlisted` counting the rest.
   work is on hold, and `approver: "none"` when, under `GAS_PROFILE=dev`, no
   approver service took it and it waits for the developer at the session
   door alone (then there is no `axis.approval.pending`; never under a hold,
-  which only an approver decides). Its decision is applied when it comes: an
-  `axis.staging.release` as above, or an `axis.staging.release_refused`.
+  which only an approver decides). When the catalog's automatic check ran
+  and did not pass, it and its `axis.approval.pending` carry `auto_check` as
+  above, with `pass: false` and `why` (which names no rule and no path).
+  While releases the automatic check let through are on the head, what a
+  person is shown, and `changes_digest`, run from the generation a person
+  last approved (the pending row's `changes.base_generation`), not from the
+  head; an approval of less than the head holds when it lands clears no
+  taint, and a release that needed no approval does not move that
+  generation. Its decision is applied when it comes: an `axis.staging.release` as above, or
+  an `axis.staging.release_refused`.
 - `axis.staging.release_refused`: `staging_id`, `by`, `reason` (`conflict`,
   `missing_content`, `lease_revoked` with `not_live`: `turn` when the agent's
   turn lease is no longer live, `work` when the work was revoked or authority
@@ -1307,12 +1340,15 @@ both are the desk user on the requester socket, and nothing records which.
   With `kind` `outside_call` (`GAS_ROW_DESTINATIONS=on`, §3.7): an outside
   MCP call held for an approver, with `call` (`offered`, `reason`
   `not_in_row` \| `destination_held`, `row`, the one it asks for or the
-  one whose destination it held, `lease_id`, `args_digest`, `destination_count`, and `held`: `arg`, `reason`
+  one whose destination it held, `lease_id`, `tool_id` (the tool as the turn
+  lease's stamp names it), `args_digest`, `destination_count`, and `held`: `arg`, `reason`
   as on `axis.outside_call`, `value_digest`), `requester` and `taint`. The
   approver is shown all arguments and all held values by `gas-approve show`;
   this row keeps only digests. `call_digest` binds the whole request and is
   required to approve. Its `decided` row adds `offered`, `reason`, `row`
-  and `call_digest`. It does not mint a turn or clear taint.
+  and `call_digest`. It does not mint a turn or clear taint. An approved
+  `not_in_row` call is recorded with the broker first (below), as `kind`
+  `outside_tool`.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`, or `unavailable` when the approver
   could not be reached or refused the request, `reason` saying why),
@@ -1385,14 +1421,22 @@ gateway hears of it, in the broker's own rows (§3.14):
   it names (`requester_publish`), for a row that says `approvers`, a held turn whose
   row says nothing, or a plan a `require_approval` row covers without
   `approver: self` (`requester_not_allowed`), or with no catalog
-  (`requester_no_catalog`); the approval is then not recorded. A pull
+  (`requester_no_catalog`); the approval is then not recorded. An outside
+  tool's approval (`kind` `outside_tool`, §3.7) adds `tool`, `row_digest`,
+  `parent_lease_id` (the session's work root) and `taint_ref` (the taint the
+  approver was shown, null for none); it is refused when the row is not the one
+  the approver was shown (`approval_grant_changed`), and is an approver's only
+  (`requester_not_allowed`), for a tool the held turn lease was offered
+  (`tool_not_offered`), under a row that grants it (`row_does_not_grant_tool`)
+  and is not `require_approval` (`row_needs_turn_approval`), and is never a
+  turn's or a child's approval. A pull
   request's approval (§3.9.5) adds `pull_request` (`repo`, `base`, `head`,
   `digest`); one without them is `invalid_pull_request`, and a `requester`
   one stands only on a row that says `self` and names its repository
   (`requester_publish`). It never mints a turn (`approval_other_kind`).
 - **`axis.approval.used`:** `approval_id`, `lease_id` (the lease it minted,
-  or for a pull request the lease it was asked under), `use` (`turn` \|
-  `catalog_child` \| `pull_request`), and the `label` of a catalog child.
+  or for a pull request or an outside tool the lease it was asked under), `use`
+  (`turn` \| `catalog_child` \| `pull_request` \| `outside_tool`), and the `label` of a catalog child.
 
 A turn lease asked for with an approval the broker does not hold, or holds
 for another session, category, parent, or a narrower envelope, or that has
@@ -1424,7 +1468,11 @@ Written by the broker process itself, in the transaction they record:
   `lease_id` (the session's work-root), `server`, and `uid`, its owner as the
   kernel named them, when it is live.
   Every row carries `check_id` (`chk_` and 24 hex digits) and `stage`: `issue` when a
-  ticket is issued, `effect` when the service asks right before the effect.
+  ticket is issued, `effect` when the service asks right before the effect,
+  `hold` when the mail applier asks before it reserves a hold. A yes names
+  its `stage` too, and the mail applier reserves a hold only on one that says
+  `hold`: a broker that judged the question as a send did not ask whether
+  the grant is spent or expired (`broker_too_old`).
   The service writes the `check_id` into its own record of the effect: the
   SQL and mail appliers into their journals, and the credential proxy into
   its log, on a line right before each send to the git host and each pull
@@ -1439,8 +1487,10 @@ Written by the broker process itself, in the transaction they record:
   database is free, and again when another connection took it in between
   (one apply can then have several rows), but not when the database already
   holds the receipt of this very apply, which it reports as applied; the mail
-  applier asks (kind `mail`, `grant_id`) right before it hands a confirmed
-  hold to SMTP. Kinds `file`, `sql` and `mail` are always stage `effect`.
+  applier asks (kind `mail`, `grant_id`) twice: before it reserves a hold
+  (stage `hold`), and again right before it hands a confirmed hold to SMTP
+  (stage `effect`), since a lease can stop between the two. Kinds `file` and
+  `sql` are always stage `effect`.
   `lease_id`, and `writer_lease_id` for an export, name the leases checked
   when the answer reached them; a refusal names the lease that stopped it
   (`lease_not_active`, `parent_not_active`, `writer_lease_not_active`,
@@ -1449,8 +1499,12 @@ Written by the broker process itself, in the transaction they record:
   the clock at each check and then marks `EXPIRED`). Kind `sql` also refuses `not_a_sql_grant`,
   `grant_mismatch` (slot, resource, precondition or the digest of slot,
   resource and body), `grant_spent` and `grant_expired`; kind `mail` refuses
-  `not_a_mail_grant` and `grant_mismatch` (slot or message digest), its grant
-  having been spent when the hold was made. Both refuse `dest_mismatch` when
+  `not_a_mail_grant`, `grant_mismatch` (slot, the digest of slot, subject and
+  body, or a `valid_until` that is not the whole seconds of the grant's own),
+  `valid_until_missing` and `unknown_stage` (neither `hold` nor `send`). At
+  stage `hold` it also refuses `grant_spent` and `grant_expired`; at the send
+  the grant was spent when the hold was made, and confirm judged the
+  deadline. Both refuse `dest_mismatch` when
   what the slot stands for differs from what the publish lease holds, and
   `dest_missing` when the applier did not say: it sends a digest of the
   database, statement and parameters it is about to run, or of the hold's own
@@ -1459,15 +1513,24 @@ Written by the broker process itself, in the transaction they record:
   uses another. The row is written before the answer is
   sent; when it cannot be, the answer is `decision_not_recorded` and the
   service does nothing. A service that gets no answer does nothing either
-  (`broker_unavailable`, `broker_timeout`); the mail applier then leaves
+  (`broker_unavailable`, `broker_timeout`, or, with `GAS_BROKER_UID` set,
+  `broker_no_socket`, `broker_socket_owner` and the like when the socket is
+  missing or not the broker's). Before a
+  hold, any refusal or no answer reserves nothing: the applier answers the
+  caller with the reason (and the `check_id` when the broker recorded one)
+  and journals `hold_refused`; a hold it does reserve journals the yes's
+  `check_id` on its `held` entry. A request that repeats one for a mail the
+  grant already holds (an answer lost to a restart) reserves nothing and is
+  not asked about: it gets that hold back as it is now, `conflict` when it
+  is another message. At the send, the mail applier leaves
   the hold confirmed for a later drain. A recorded refusal that will not
   change (a lease stopped or expired, or one whose work it received,
   `dependency_not_active`; `not_a_mail_grant`, `grant_mismatch`,
   `dest_mismatch`: a hold keeps the recipient it was made with)
   moves it to canceled with a `refused` journal entry naming the `check_id`;
   after any other, such as `unknown_grant`, it waits as well.
-  For kind `mail` alone, a lease that ended only because its turn was over
-  still counts, and the row names it in `turn_over`: its revoke is
+  For kind `mail` at the send alone (not at the hold), a lease that ended
+  only because its turn was over still counts, and the row names it in `turn_over`: its revoke is
   `turn-over:<lease_id>` and no other revoke of it succeeded, before or
   since, it is inside its `expiry`, its parent and every lease above are
   ACTIVE, the catalog in force still grants what it held, and the work it
@@ -2000,6 +2063,21 @@ How a `run` or file call came to its lease (`shared/run_authority.js`
 | `{ "by": "named", "reason": "catalog_allow" \| "turn_row" }` | It named a row the turn holds, by `role_id` or exact label: that row's lease, or the turn's own for the turn's row |
 | `{ "by": "fallback", "reason": … }` | It named a row it could not act as; `reason` is the `axis.lineage.authority_mismatch` reason, and the call ran on the turn's lease |
 
+### `output`
+
+Present when the call ran under another row's lease than the turn's own
+(`route` `named` with `catalog_allow`, or `routed`): whether its output went
+back to the model (`shared/output_flow.js`). The conversation is the turn's,
+and the other rows of the turn act on it too, so another row's output comes
+back only when it carries nothing the turn's own lease could not read. With
+`GAS_LEDGER_CONTENT=on` the output is in `content` either way, and goes to the
+trace receiver: that is the record, which nothing reads back into a session.
+
+| Value | Meaning |
+|-------|---------|
+| `{ "to_model": "shown", "by": "read_scope" }` | The row's lease reads nothing the turn's lease cannot (its AXIS policy's read-only and read-write paths, a read-only workspace counted as read, each within one of the turn's; the turn's denies all among its own), apart from paths of its AXIS capabilities that `axis-capabilities.yaml` marks `public: true`, and its network is blocked. A row's `project` does not count: every lease of a work is seeded from the same head, and a `local` row's copy holds only that, what a `publish` row committed, and what it wrote itself. Nor does its egress: the sandbox's network is blocked, and the gateway's routes that carry a row's egress (WebFetch, WebSearch, the push hop) write nothing into a lease; their own results are `outside` (§6.6). The model gets the output, as from the turn's own lease |
+| `{ "to_model": "hidden", "reason": … }` | The model gets exit, duration and the digests of stdout and stderr, and a fixed line saying which row would show it. `reason`: `reads_more`, `network`, or `policy_unverified` (either lease's policy did not verify or parse) |
+
 Only the **redacted** argv is persisted — the raw command is never written to the
 audit DB. AXIS performs no command-string inspection, so `redactCommand()`
 (masking known key shapes: `AKIA…`, `ghp_…`, `sk-ant-…`, `sk-…`, `xox[b-s]-…`;
@@ -2286,7 +2364,9 @@ prompt and completion text are **never** stored — only their character counts.
 | `harness.release` | object \| absent | The harness release the call's User-Agent names (`shared/harness_release.js`): `status` (`pinned`, `qualified`, `unqualified`, `other_harness`: a harness other than `GAS_HARNESS`'s, `unidentified`), `harness` and `version` (null when unidentified). The harness's own word, against the pinned `harness/releases.json` |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
-| `result.prompt_tokens` | integer \| null | input tokens |
+| `result.prompt_tokens` | integer \| null | input tokens, all of them: from Anthropic, its `input_tokens` with the tokens read from and written to the prompt cache added, as Anthropic counts those apart |
+| `result.cache_read_tokens` | integer \| absent | of `prompt_tokens`, those read from the provider's prompt cache (Anthropic `cache_read_input_tokens`, OpenAI `cached_tokens`); absent when the upstream did not say |
+| `result.cache_creation_tokens` | integer \| absent | of `prompt_tokens`, those written to the prompt cache (Anthropic `cache_creation_input_tokens`); absent when the upstream did not say |
 | `result.completion_tokens` | integer \| null | output tokens |
 | `result.completion_chars` | integer \| null | completion char count |
 | `result.stop_reason` | string \| null | model stop reason |
@@ -2309,6 +2389,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `attributes."gen_ai.response.model"` | string | same as `request.model` |
 | `attributes."gen_ai.provider.name"` | string | `lemonade` \| `frontier` \| `responses` |
 | `attributes."gen_ai.usage.input_tokens"`, `…output_tokens` | integer \| null | same as `result.prompt_tokens` / `completion_tokens` |
+| `attributes."gen_ai.usage.cache_read.input_tokens"`, `…cache_creation.input_tokens` | integer \| absent | same as `result.cache_read_tokens` / `cache_creation_tokens`, and absent with them. Both are counted in `gen_ai.usage.input_tokens`, as OpenTelemetry has it |
 | `attributes.execution_location` | string | `deskside` \| `cloud`; follows `routing.tier`, and for `responses` whether `routing.upstream` is on this machine |
 | `attributes."axis.turn"` | integer \| null | turn within the session (§8) |
 | `gpu` | object \| null | GPU consumption of this call, local tier only (§9.2) |
@@ -2374,7 +2455,7 @@ One `llm.request` is one measured request record. Where each item lives:
 |------|-------|
 | Local or cloud execution | `routing.tier` / `attributes.execution_location` |
 | Requested / resolved model | `attributes."gen_ai.request.model"` / `request.model` |
-| Input / output / total tokens | `result.prompt_tokens` / `result.completion_tokens` / their sum |
+| Input / output / total tokens | `result.prompt_tokens` / `result.completion_tokens` / their sum; of the input, cached: `result.cache_read_tokens`, `result.cache_creation_tokens` |
 | User | `identity.user` (trust level in `identity.user_source`) |
 | Start / completion time, latency | `time − result.duration_ms / 1000` / `time` / `result.duration_ms` |
 | Outcome, error | `decision`, `result.status`, `result.stop_reason` |
@@ -3431,11 +3512,21 @@ ledger, which stays the record.
 - **Each row a span, with its own ids.** A row's `trace_id`, `span_id` and
   `links` (§8.2) are the span's. `llm.request` is
   `chat <model>` (kind `CLIENT`), from `time − result.duration_ms` to `time`,
-  with its `gen_ai.*` attributes. `axis.toolcall` is
+  with its `gen_ai.*` attributes, but from no earlier than its turn's
+  `llm.turn_classified`: `duration_ms` counts from when the harness's request
+  came in, and the request went upstream only once the prompt was checked and
+  the turn classified. `axis.toolcall` is
   `execute_tool <tool.name>`, with `gen_ai.tool.call.id` (the harness's
   `tool_use_id`) and the redacted argv as `gen_ai.tool.call.arguments`.
   `axis.outside_call`, `axis.fetch`, `axis.search` and `axis.subagent.start` are
-  `execute_tool` too. Any other row is a workflow span named after its event,
+  `execute_tool` too; `execute_tool delegate` lasts until the subagent's
+  `axis.subagent.end`, and is sent with that row, as a span is sent once and
+  sent at its start it would have no length. A delegate call whose subagent
+  wrote no end is sent with the delegating session's first `axis.turn_end`,
+  next `llm.turn_classified`, `llm.session_end` or `axis.session_end` after
+  it, and lasts until that row; not with its next `llm.request`, as a harness
+  can call its model while a subagent runs. The subagent's own spans can
+  reach the receiver before it. Any other row is a workflow span named after its event,
   at its time, with `gen_ai.input.messages` `[GAS ledger row: <event>]` and
   `gen_ai.output.messages` `[the row as written is in gas.data]`.
 - **Two span sets, `SPLUNK_AO_SPANS`.** Agent Observability documents agent,
@@ -3452,7 +3543,9 @@ ledger, which stays the record.
   the row's `resource`, with `splunk_ao.session.id`.
 - **The turn's root.** Every row of a turn is under the turn's `root_span_id`,
   which no row holds, so the shipper makes that span, `invoke_agent`, from the
-  turn's `llm.turn_classified` (its id, start and prompt) and sends it with the
+  turn's `llm.turn_classified` (its id, start and prompt; it starts
+  `classify_ms` before that row, where the classification and the prompt's
+  check beside it began) and sends it with the
   row that closes the turn: the first `llm.request` of the trace that GAS
   refused, or that was allowed, answered 2xx and asked for no tool, else the
   turn's `axis.turn_end`. It ends at that row, with that call's answer (from
@@ -3488,7 +3581,40 @@ ledger, which stays the record.
   `llm.turn_classified`, or of its first `llm.request` when it has none. A
   row's `parent_span_id`, where it is not that root, is kept as the span's
   first link, with `gas.link.type` `caused_by`. A trace with neither row (a
-  session's own trace) keeps the parents as written.
+  session's own trace) keeps the parents as written. The one exception is a
+  tool call GAS checked: its `execute_tool` goes under the check that
+  admitted it, which takes its place (below).
+- **The agent, and what it delegated.** Splunk Agent Observability lists
+  agents by `gen_ai.agent.name` on `invoke_agent`, and asks for the span to
+  be named `invoke_agent <gen_ai.agent.name>`. The name is the harness of the
+  session's model calls (`harness.release.harness` of its first
+  `llm.request`, else `harness.client`), e.g. `claude-code`, and
+  `gen_ai.agent.id` is the session; the turn's root, its `chat` and its
+  `execute_tool` spans carry both, and the root `gen_ai.agent.version`. Other
+  spans do not: a span with no GenAI operation and an agent name is typed an
+  agent. A session that made no model call through GAS (an MCP host only
+  runs tools) is named for the harness its rows name (`harness.client`),
+  until a model call names it. A session whose harness is not named yet
+  keeps `invoke_agent`. The shipper looks a session's name up by its
+  campaign, an indexed column, and remembers one a model call gave; any
+  other it looks up again on its next page of rows, not for each span. A
+  subagent (a session an `axis.subagent.start` row names in
+  `subagent.session`) is `<name> subagent`, and its spans are sent in the
+  trace of the turn that delegated it: the receiver nests spans by parent
+  and does not draw a link, so a `delegated_by` link alone would leave it a
+  trace of its own. What has no parent there (its turns' roots, its
+  session's rows) goes under the `execute_tool delegate` span that started
+  it, so the trace keeps one span with no parent. That trace is the one the
+  delegate span is sent in: `axis.subagent.start` is written in the
+  delegating session's own trace, and goes under the turn it happened in
+  like any tool row. Its spans keep
+  `gas.session`, the trace the ledger gave them in `gas.trace.written`, and
+  name `gas.agent.parent_session` and `gas.agent.depth`; their links follow
+  their traces, and `gen_ai.conversation.id` and `splunk_ao.session.id` are
+  the delegating session's, so the whole work is one session. A desk whose
+  shipper is upgraded to this while a subagent runs splits that subagent's
+  trace: what the old shipper sent stays in the subagent's own trace, without
+  its turn's root, and the rest goes into the delegating turn's.
 - **The calls a model call asked for.** `gen_ai.output.messages` of a model
   call names the calls in its `result.tool_use_ids`:
   `{"role":"assistant","content":"[withheld by GAS: …]","tool_calls":[{"id":"toolu_01","type":"function","function":{"name":"run","arguments":"[withheld by GAS: the arguments]"}}]}`,
@@ -3550,7 +3676,11 @@ ledger, which stays the record.
   `evaluation_id`. `gas.decision.summary`, also the span event `gas.decision`,
   says it in a line: "GAS admitted it under ReadOnly, the turn's lease;
   DefenseClaw 1.0.12 admitted; AMD rules amd-deskside-default@1
-  admitted; AXIS enforced policy e22d2c0278ce in firecracker". The turn's
+  admitted; AXIS enforced policy e22d2c0278ce in firecracker". What it says
+  of AXIS is what `gas.axis.decision` says: `enforced policy …`,
+  `enforcement unknown for policy …`, or `did not enforce policy …` for a run
+  `not_enforced` or `degraded` (then with its markers), so only an enforced
+  run reads as contained. The turn's
   root carries what DefenseClaw said of the prompt, from the
   `llm.turn_classified` row's `consult`: `defenseclaw.prompt.checked` (false
   with `DEFENSECLAW_CONSULT` off, the default), and when checked
@@ -3571,12 +3701,12 @@ ledger, which stays the record.
   `policy: PATH-SSH-KEY, AMD-CRED-PATH`), and
   `gen_ai.security.policy.id`, the policy digest. A check's input is what it
   judged: the command, or the turn's prompt (withheld without
-  `GAS_LEDGER_CONTENT`). A check with nothing under it, an engine's and an
-  admission from a single engine, is also a Splunk Agent Observability control
+  `GAS_LEDGER_CONTENT`). A check with nothing under it, an engine's, is also
+  a Splunk Agent Observability control
   span, with the attributes its SDK's `ControlSpan` writes:
   `galileo.span.kind` `control`, `gen_ai.operation.name` `control` (in place
   of `apply_guardrail`), and `agent_control.control_name` and
-  `evaluator_name` (the engine, or `gas`), `check_stage` `pre`, `applies_to`
+  `evaluator_name` (the engine), `check_stage` `pre`, `applies_to`
   (`tool_call`, or `trace_call` for the prompt), `action` (`deny` for a
   refusal or hold, else `observe`), `matched` and `error_message` (an engine
   that gave no verdict). Splunk shows a control span's output as its
@@ -3587,21 +3717,29 @@ ledger, which stays the record.
   does not have, and Control Id matches nothing, as no GAS check is an Agent
   Control definition; find them by Name (`defenseclaw`, `amd-rules`), the
   Type column (`control`) or, in a trace, Type: Control. Splunk allows no span under a control span, so a
-  check with engines under it is `workflow`. Under a tool call's
-  `execute_tool`: `apply_guardrail gas tool_call`, the combined verdict
+  check with spans under it is `workflow`. A spans tree reads in the order
+  things happened, so a tool call GAS checked is decided first and run after:
+  `apply_guardrail gas tool_call`, the combined verdict
   (`gas.policy.decision`, `gas.policy.decided_by`, the engines whose verdict
   it took, and `gas.policy.approval_id` and `gas.policy.approver` for a run
-  approved after a hold), with `apply_guardrail defenseclaw tool_call` and
+  approved after a hold), is where the call's `execute_tool` would be, under
+  the turn's root, with `apply_guardrail defenseclaw tool_call` and
   `apply_guardrail amd-rules tool_call`
   under it, one per `admission.engine.engines[]` entry (an admission from a
-  single engine is that engine, with nothing under it); and `sandbox run` when
-  the command ran, whose `gas.policy.decision` says what AXIS did with its
-  policy: `enforced`, `degraded` (with `gas.axis.degraded` and
-  `gas.axis.degraded_lines`), `not_enforced` or `unknown`. Under the turn's
+  single engine has that one engine under it), and then the call's
+  `execute_tool` under it too, the run itself. There is no separate span for
+  the run in the sandbox (there was, `sandbox run`, under `execute_tool`; a
+  saved search on that name finds only spans sent before): the
+  `execute_tool` of a command that ran carries
+  what AXIS did with its policy as `gas.axis.decision`: `enforced`,
+  `degraded` (with `gas.axis.degraded` and `gas.axis.degraded_lines`),
+  `not_enforced` or `unknown`, with `gas.axis.mode`, `gas.run.exit` and
+  `gas.run.outcome`. A call refused or held is still an `execute_tool` under
+  its admission, with no length, at the row's time, and an error. Under the turn's
   root: `apply_guardrail defenseclaw llm_input`, when DefenseClaw checked the prompt
   (`llm.turn_classified` has a `consult`), with `gas.policy.class`. Each has
   `gas.span.type` `control`, `gas.policy.engine`, `gas.policy.stage`
-  (`prompt`, `command` or `run`), `gas.policy.decision`, and, for an engine,
+  (`prompt` or `command`), `gas.policy.decision`, and, for an engine,
   `gas.policy.reason`, `severity`, `rule_ids`, `reachable`, `policy_digest`,
   `version`, `evaluation_id` (which joins DefenseClaw's own record) and
   `latency_ns`, and `gas.policy.summary` as its output. Durations on spans
@@ -3617,12 +3755,15 @@ ledger, which stays the record.
   Where the numbers do not fit, an engine slower than the admission that
   waited for it, a check slower than the classification, a latency missing,
   or a run approved after a hold (whose verdicts date from before it), the
-  spans have no length, at the start of their parent's run, with
+  spans have no length, at the start of the run, with
   `gas.timing` `unavailable` and `gas.timing.why`; their latencies stay as
-  attributes. `execute_tool` starts with admission when its timing is
-  `reconstructed`, else with the run, and carries `gas.run.duration_ns`,
-  `gas.admission.duration_ns` and `gas.admission.timing`.
-- **Each row in its turn.** A trace is one turn, with one root. A tool call or
+  attributes. Admission keeps its own length, so the `execute_tool` under it
+  starts where it ends; `execute_tool` is the run alone, and carries
+  `gas.run.duration_ns`, `gas.admission.duration_ns` and
+  `gas.admission.timing`.
+- **Each row in its turn.** A trace is one turn, with one root, and the turns
+  of the subagents it delegated to, each under the delegate call that started
+  it (above). A tool call or
   authority row written with no parent outside a turn's trace (on the
   session's trace, such as a refused `axis.fetch`, or with ids made from its
   campaign, such as `axis.catalog.admit`) is sent in the turn it happened in,
