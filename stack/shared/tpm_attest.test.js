@@ -130,7 +130,7 @@ test("an EK certificate with an empty subject is checked against the pinned CA",
   writeFileSync(at("ext.cnf"), "subjectAltName=critical,dirName:tpm\nbasicConstraints=critical,CA:FALSE\n[tpm]\nCN=test TPM\n");
   ssl("x509", "-req", "-in", "ek.csr", "-force_pubkey", "ek.pub.pem", "-subj", "/", "-CA", "ca.pem", "-CAkey", "ca.key", "-days", "1", "-extfile", "ext.cnf", "-out", "ek.crt");
   const cert = readFileSync(at("ek.crt"));
-  assert.equal(new X509Certificate(cert).subject, undefined, "the certificate under test has no subject");
+  assert.ok(!new X509Certificate(cert).subject, "the certificate under test has no subject (undefined or empty, by Node build)");
 
   assert.equal(ekCertificateProblem(cert, ek.publicKey, [readFileSync(at("ca.pem"))]), null);
   assert.equal(ekCertificateProblem(cert, ek.publicKey, []), "no pinned CA signed DirName:CN=test TPM (issuer CN=Test TPM Root CA)");

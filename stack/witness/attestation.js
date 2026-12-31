@@ -256,7 +256,9 @@ export function enrollAk(store, { ledgerId, akPublic, ekPublic = null, ekCert = 
     const why = ekCertificateProblem(ekCert, ek.key, ekCas);
     if (why) throw new Error(`EK certificate refused: ${why}`);
     trust = "ek-certified";
-    ek_cert_subject = new X509Certificate(ekCert).subject.replace(/\n/g, ", ");
+    // Empty under the TCG EK Credential Profile, which names the TPM in subjectAltName.
+    const cert = new X509Certificate(ekCert);
+    ek_cert_subject = (cert.subject || cert.subjectAltName || "").replace(/\n/g, ", ") || null;
   }
   const secret = randomBytes(32);
   const credential = makeCredential(ek, ak.name, secret);

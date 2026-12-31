@@ -5,7 +5,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -16,7 +17,7 @@ import { ANCHORS_KIND, MANIFEST_KIND, signManifest } from "../shared/authority_m
 import { CHECKPOINT_KIND, checkpointBytes, checkpointHash, cosignatureOk } from "../shared/ledger_checkpoint.js";
 import { SoftwareSigner, writeSoftwareKey } from "../shared/ledger_signer.js";
 import { EMPTY_ROOT } from "../shared/merkle.js";
-import { encodeEccPublic, encodeEcdsaSignature, encodeQuote, qualifyingData, replayPcr } from "../shared/tpm_attest.js";
+import { encodeEccPublic, encodeEcdsaSignature, encodeQuote, parsePublic, qualifyingData, replayPcr } from "../shared/tpm_attest.js";
 
 const LEDGER = "LEDGER-A";
 const digest = (s) => `sha256:${createHash("sha256").update(s).digest("hex")}`;
@@ -189,6 +190,37 @@ test("without a pinned AK a checkpoint is cosigned as unattested, and a quote is
     const b2 = { ...body(signer, 2), prev: checkpointHash(b) };
     const quoted = quoteFor(ak, "a".repeat(64), { nonce: challenges.issue(LEDGER, 2000).nonce, bodyHash: checkpointHash(b2), events: startEvents(1, auth) });
     assert.equal((await submit(store, signer, b2, quoted, challenges)).alarm.alarm, "ak_unpinned");
+  });
+});
+
+// The TCG EK Credential Profile leaves an EK certificate's subject empty and
+// names the TPM in subjectAltName.
+test("enroll-ak takes an EK certificate with an empty subject and records the TPM's name", async (t) => {
+  try {
+    execFileSync("openssl", ["version"], { stdio: "ignore" });
+  } catch {
+    t.skip("no openssl to make the certificates");
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), "witness-ek-cert-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ssl = (...args) => execFileSync("openssl", args, { cwd: dir, stdio: ["ignore", "ignore", "pipe"] });
+  const ekPublic = readFileSync(new URL("../shared/testdata/tpm/ek.pub", import.meta.url));
+  writeFileSync(join(dir, "ek.pub.pem"), parsePublic(ekPublic).key.export({ type: "spki", format: "pem" }));
+  ssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-subj", "/CN=Test TPM Root CA", "-days", "1");
+  ssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", "csr.key", "-subj", "/CN=placeholder", "-out", "ek.csr");
+  writeFileSync(join(dir, "ext.cnf"), "subjectAltName=critical,dirName:tpm\nbasicConstraints=critical,CA:FALSE\n[tpm]\nCN=test TPM\n");
+  ssl("x509", "-req", "-in", "ek.csr", "-force_pubkey", "ek.pub.pem", "-subj", "/", "-CA", "ca.pem", "-CAkey", "ca.key", "-days", "1", "-extfile", "ext.cnf", "-out", "ek.crt");
+
+  await setup(async ({ store, ak, auth }) => {
+    pinMeasurements(store, { ledgerId: LEDGER, code: [PINS.code], axisPolicy: [PINS.axis_policy], leaseLimits: [PINS.lease_limits], anchors: auth.anchors, by: "it" });
+    const r = enrollAk(store, {
+      ledgerId: LEDGER, akPublic: encodeEccPublic(ak.publicKey), ekPublic,
+      ekCert: readFileSync(join(dir, "ek.crt")), ekCas: [readFileSync(join(dir, "ca.pem"))], by: "it",
+    });
+    assert.equal(r.trust, "ek-certified");
+    const pending = store.enrolled().ledgers[LEDGER].attestation.pending;
+    assert.equal(pending.ek.cert_subject, "DirName:CN=test TPM");
   });
 });
 
