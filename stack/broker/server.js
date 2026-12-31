@@ -72,7 +72,7 @@ import {
   redeemReceipt,
   redeemService,
 } from "./checks.js";
-import { approvalRecordFromWire, checkTurnApproval, childApproved } from "./approvals.js";
+import { approvalRecordFromWire, checkTurnApproval, childApproved, takeOutsideTool } from "./approvals.js";
 import { identityFromWire, identityPatch } from "./identity_wire.js";
 import { APPROVER_OPS, BROKER_EVENTS, GATEWAY_OPS, HELPER_OPS, PROXY_OPS, readLines, send } from "./protocol.js";
 
@@ -397,8 +397,13 @@ export async function startBroker({
       ok: true,
       result: writers.outsideAuthority(sink, {
         turn_id: str(args.turn_id), siblings: Array.isArray(args.siblings) ? args.siblings.filter(str) : [],
-        offered: str(args.offered), tool: str(args.tool), tools: Array.isArray(args.tools) ? args.tools : [], env,
+        offered: str(args.offered), tool: str(args.tool), tools: Array.isArray(args.tools) ? args.tools : [],
+        session: str(args.session), taint_ref: args.taint_ref === null ? null : (str(args.taint_ref) ?? ""), env,
       }),
+    }),
+    takeOutsideTool: ({ args = {} }) => ({
+      ok: true,
+      result: takeOutsideTool(sink, { approval_id: str(args.approval_id), session: str(args.session), lease_id: str(args.lease_id) }),
     }),
     webAuthority: ({ args = {} }) => ({
       ok: true,

@@ -150,6 +150,7 @@ import {
   sweepAuthority,
   webAuthority,
 } from "./tool_plane/broker.js";
+import { approvalRecordFromWire, takeOutsideTool } from "../broker/approvals.js";
 import { liveLease } from "../broker/checks.js";
 import { LEASE_CODE, LEASE_END } from "../shared/lease_authority.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
@@ -726,6 +727,12 @@ export function createUnifiedGateway({
   const REFUSALS_BEFORE_QUIET = 2;
   let outsideTurn = null;
 
+  // The taint an outside call is asked under, null when untainted: each
+  // result that taints makes it another one.
+  function taintRef() {
+    return isTainted() ? `${identity.taint.taint_id}:${identity.taint.generation ?? 0}` : null;
+  }
+
   // The same synchronous read at admission, before sending, and on result.
   // No startup-catalog fallback when the writer or the lease chain is gone.
   function outsideSnapshot(offered, entry, channelLeaseId) {
@@ -735,7 +742,7 @@ export function createUnifiedGateway({
     if (!tools.includes(tool)) return null;
     const siblings = siblingsOf(identity.catalogAdmit).map((a) => a.lease_id);
     if (channelLeaseId && !siblings.includes(channelLeaseId)) return null;
-    const now = outsideAuthority(sink, { turn_id: identity.turnLeaseId, siblings, offered, tool, tools, env });
+    const now = outsideAuthority(sink, { turn_id: identity.turnLeaseId, siblings, offered, tool, tools, session: identity.session, taint_ref: taintRef(), env });
     if (!now || (!now.scoped && catalogScopesTools(gatewayCatalog))) return null;
     const cap = planCap(now.turn);
     const within = (row) => !row || siblingDecisions([{ ...row, mint: true }], { cap })[0].mint;
@@ -752,6 +759,7 @@ export function createUnifiedGateway({
     if (!approver) return { decision: "unavailable", reason: "no_approver" };
     const { label, lease_id } = grant;
     const held = destinations[0] ?? null;
+    const waitMs = holdWaitMs || 120_000;
     const approval = {
       approval_id: randomUUID(),
       kind: "outside_call",
@@ -762,14 +770,17 @@ export function createUnifiedGateway({
         server: entry.server,
         tool: entry.name,
         tool_digest: entry.digest,
+        tool_id: toolId(offered, entry),
         catalog_digest: digest,
         lease_id,
         args,
         reason,
         row: label,
+        ...(reason === "not_in_row" ? { row_digest: grant.row.row_digest, taint_ref: taintRef() } : {}),
         destinations,
         held,
       },
+      wait_s: waitMs / 1000,
       requester: requester(),
       taint: isTainted() ? taintSummary(identity.taint) : null,
       requested_at: Date.now() / 1000,
@@ -793,7 +804,7 @@ export function createUnifiedGateway({
     log(`turn ${currentTurn}: ${offered} held (${reason}${label ? `, row ${label}` : ""}): approval ${approval.approval_id} requested`);
     let timer;
     const late = new Promise((resolve) => {
-      timer = setTimeout(() => resolve({ decision: "unavailable", reason: "no_answer_in_time" }), holdWaitMs || 120_000);
+      timer = setTimeout(() => resolve({ decision: "unavailable", reason: "no_answer_in_time" }), waitMs);
     });
     let d = await Promise.race([approver.request(approval), late]).finally(() => clearTimeout(timer));
     if (d?.decision === "approved" && (d.type !== "decision" || d.approval_id !== approval.approval_id ||
@@ -818,6 +829,38 @@ export function createUnifiedGateway({
     log(`turn ${currentTurn}: ${offered} approval ${approval.approval_id} ${d.decision}`);
     return { ...d, approval_id: approval.approval_id };
   }
+  // The approver's yes to a tool no row of the turn grants counts once the
+  // broker holds its record, which the approver writes on its own broker
+  // socket, and this gateway, still waiting, takes it. Without a broker
+  // process the gateway is the writer and records it itself, as a development
+  // broker takes the gateway's word.
+  function takeApprovedTool(d, { lease_id, label, tool, turn, row_digest, taint_ref }) {
+    const ask = { approval_id: d.approval_id, session: identity.session, lease_id };
+    if (sink?.brokerRemote) {
+      const took = sink.brokerRemote.takeOutsideTool(ask);
+      if (!took.ok) log(`outside tool ${tool}: approval ${d.approval_id} not taken (${took.reason})`);
+      return;
+    }
+    const parsed = approvalRecordFromWire(sink, {
+      kind: "outside_tool",
+      approval_id: d.approval_id,
+      session: identity.session,
+      turn,
+      held_lease_id: lease_id,
+      category: label,
+      tool,
+      row_digest,
+      taint_ref,
+      approver: d.approver ?? null,
+      approver_uid: d.approver_uid ?? null,
+      approver_source: d.approver_source ?? null,
+      approver_role: d.approver_role ?? null,
+      decided_at: d.decided_at ?? null,
+    }, { catalog: sink.authorityCatalog?.current?.()?.catalog ?? null });
+    let out = parsed.ok ? sink.recordApproval(parsed.row) : parsed;
+    if (out.ok) out = takeOutsideTool(sink, ask);
+    if (!out.ok) log(`outside tool ${tool}: approval ${d.approval_id} not recorded (${out.reason})`);
+  }
   async function admitOutsideCall(offered, entry, args, channelLeaseId) {
     const refused = { ok: false, why: "not_granted" };
     const turn = currentTurn;
@@ -827,7 +870,7 @@ export function createUnifiedGateway({
     const start = snapshot();
     if (!start) return refused;
     if (outsideTurn?.key !== start.key) {
-      outsideTurn = { key: start.key, sources: new Map(), approved: new Map(), widened: new Map(), refused: new Map() };
+      outsideTurn = { key: start.key, sources: new Map(), approved: new Map(), refused: new Map() };
     }
     const st = outsideTurn;
     const words = ownWordsByTurn.get(currentTurn) ?? "";
@@ -840,8 +883,10 @@ export function createUnifiedGateway({
       const row = start.extensions[0];
       if (!row) return { ok: false, why: "not_in_row", fields: { widen_row: null } };
       if (refusals >= REFUSALS_BEFORE_QUIET) return { ok: false, why: "not_in_row", fields: { widen_row: row.label, widen_decision: "refused_this_turn" } };
-      widen = st.widened.get(tool) !== row.label;
-      grants.push({ lease_id: identity.turnLeaseId, label: row.label, row, by: "approved_row" });
+      widen = true;
+      // Asked about under the turn's lease; granted only once the broker
+      // holds the approver's record of it (approved_row).
+      grants.push({ lease_id: identity.turnLeaseId, label: row.label, row, by: "approved_row", asked: true });
     }
     // Prefer a grant that needs no exception. Evidence never moves between
     // rows, even if another lease could also have fetched the same result.
@@ -860,11 +905,12 @@ export function createUnifiedGateway({
       if (result.ok) break;
     }
     const { g, sourceKey, policyKey, approved, check, result } = chosen;
+    let asked = g.asked === true;
     const current = () => {
       if (outsideTurn !== st || pendingChecks.size || tool !== `${offered}@${entry.digest}`) return false;
       const live = snapshot();
       if (!live || live.key !== st.key) return false;
-      if (g.by === "approved_row") return live.extensions.some((r) => r.label === g.label);
+      if (asked) return live.extensions.some((r) => r.label === g.label);
       return live.grants.some((a) => a.lease_id === g.lease_id && a.label === g.label && a.by === g.by);
     };
     if (result.invalid) return { ok: false, why: "destination_held", fields };
@@ -877,6 +923,7 @@ export function createUnifiedGateway({
     }
     if (widen || destinations.length) {
       const reason = widen ? "not_in_row" : "destination_held";
+      const taint_ref = taintRef();
       const d = await askOutsideCall({ offered, entry, args, reason, grant: g, digest: start.digest, destinations });
       if (!current()) return refused;
       if (widen) Object.assign(fields, { widen_row: g.label, widen_approval_id: d.approval_id ?? null, widen_decision: d.decision });
@@ -887,6 +934,11 @@ export function createUnifiedGateway({
       }
       for (const { value } of destinations) approved.add(destinationKey(value));
       if (!check().ok) return refused;
+      if (widen) {
+        takeApprovedTool(d, { lease_id: g.lease_id, label: g.label, tool: toolId(offered, entry), turn, row_digest: g.row.row_digest, taint_ref });
+        asked = false;
+        if (!current()) return { ok: false, why: "not_in_row", fields: { ...fields, widen_recorded: false } };
+      }
     }
     return {
       ok: true,
@@ -895,10 +947,7 @@ export function createUnifiedGateway({
       // authorized when actually dispatching, never a partial approval.
       recheck() {
         if (!current()) return false;
-        if (widen) {
-          st.refused.delete(tool);
-          st.widened.set(tool, g.label);
-        }
+        if (widen) st.refused.delete(tool);
         if (destinations.length) {
           const saved = st.approved.get(policyKey) ?? new Set();
           for (const v of approved) saved.add(v);
