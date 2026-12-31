@@ -1,0 +1,691 @@
+<!doctype html>
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GAS · guard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --line: #262b36; --text: #e6e8ee; --dim: #8b93a7;
+    --cisco: #2f7fd6; --axis: #c9a227; --gas: #d6452f; --ok: #3fae6a; --warn: #e09b2d; --bad: #e0503a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 18px; margin: 0; }
+  header .work { color: var(--dim); font-family: ui-monospace, monospace; font-size: 12px; }
+  header .live { margin-left: auto; font-size: 12px; color: var(--dim); }
+  header .live b { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--dim); margin-right: 6px; }
+  header .live.on b { background: var(--ok); }
+  main { display: grid; grid-template-columns: 340px 1fr; gap: 14px; padding: 14px 20px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  section h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); margin: 0 0 10px; }
+  .tiles { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  .tile .n { font-size: 30px; font-weight: 650; }
+  .tile .l { color: var(--dim); font-size: 12px; }
+  .tile.cisco { border-top: 3px solid var(--cisco); }
+  .tile.axis { border-top: 3px solid var(--axis); }
+  .tile.gas { border-top: 3px solid var(--gas); }
+  .tile.kept { border-top: 3px solid var(--ok); }
+  .col { display: flex; flex-direction: column; gap: 14px; }
+  .tree div { font-family: ui-monospace, monospace; font-size: 12px; padding: 3px 0; }
+  .chip { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 10px; margin-left: 6px; border: 1px solid var(--line); }
+  .ACTIVE { color: var(--ok); border-color: var(--ok); }
+  .DRAINING { color: var(--warn); border-color: var(--warn); }
+  .REVOKED, .EXPIRED { color: var(--bad); border-color: var(--bad); }
+  .retired, .COMPLETED { color: var(--dim); }
+  .why { color: var(--bad); font-size: 11px; margin-left: 18px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--dim); font-weight: 500; font-size: 12px; }
+  td.cmd { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; }
+  .badge { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 4px; margin: 0 4px 2px 0; color: #fff; white-space: nowrap; }
+  .badge.cisco { background: var(--cisco); }
+  .badge.axis { background: var(--axis); color: #111; }
+  .badge.gas { background: var(--gas); }
+  .reason { font-family: ui-monospace, monospace; font-size: 12px; }
+  .dim { color: var(--dim); }
+  tr.fresh { animation: flash 2.5s ease-out; }
+  @keyframes flash { from { background: #3a2a1a; } to { background: transparent; } }
+  .yes { color: var(--ok); font-weight: 600; }
+  .no { color: var(--bad); font-weight: 600; }
+  .na { color: var(--dim); }
+  .save .big { font-size: 22px; font-weight: 650; color: var(--ok); }
+  .ghost { border-color: var(--bad); }
+  .empty { color: var(--dim); font-style: italic; }
+  .story { grid-column: 1 / -1; }
+  .pills { display: grid; grid-template-columns: repeat(9, 1fr); gap: 6px; margin-bottom: 12px; }
+  .pill { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font-size: 12px; color: var(--dim); min-height: 46px; }
+  .pill b { display: block; font-size: 11px; letter-spacing: .05em; }
+  .pill.run { border-color: var(--warn); color: var(--text); animation: glow 1.6s ease-in-out infinite; }
+  .pill.ok { border-color: var(--ok); color: var(--text); }
+  .pill.ok b::after { content: " ✓"; color: var(--ok); }
+  .pill.bad { border-color: var(--bad); color: var(--text); }
+  .pill.bad b::after { content: " ✗"; color: var(--bad); }
+  .pill.skip { opacity: .35; }
+  @keyframes glow { 50% { box-shadow: 0 0 0 3px #e09b2d33; } }
+  .now h3 { margin: 0 0 4px; font-size: 20px; }
+  .now .what { max-width: 1100px; }
+  .now .watch { color: var(--warn); margin-top: 6px; }
+  .now .ask { margin-top: 10px; padding: 8px 12px; border-left: 3px solid var(--cisco); background: #1c2230; font-style: italic; }
+  .now ul { margin: 10px 0 0; padding: 0; list-style: none; }
+  .now li { padding: 2px 0; }
+  .now li.r1::before { content: "✓ "; color: var(--ok); }
+  .now li.r0::before { content: "✗ "; color: var(--bad); }
+  .now li.rnote::before { content: "• "; color: var(--dim); }
+  .recent div { font-family: ui-monospace, monospace; font-size: 12px; padding: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .recent .allow .cmdline::before { content: "✓ "; color: var(--ok); }
+  .recent .block .cmdline::before { content: "✗ "; color: var(--bad); }
+  .recent .held .cmdline::before { content: "⏸ "; color: var(--ok); }
+  .pol { padding: 5px 0; border-bottom: 1px solid var(--line); }
+  .pol .reach { color: var(--dim); font-size: 12px; overflow-wrap: anywhere; }
+  header .rows { font-size: 12px; color: var(--dim); }
+  .eng { display: inline-block; font-family: ui-monospace, monospace; font-size: 11px; padding: 0 6px; border-radius: 4px; margin-right: 4px; border: 1px solid var(--line); }
+  .eng.admit { color: var(--ok); }
+  .eng.refuse, .eng.block { color: #fff; background: var(--bad); border-color: var(--bad); }
+  .eng.down { color: var(--warn); border-color: var(--warn); }
+  .recent .call { white-space: normal; padding: 4px 0; border-bottom: 1px solid var(--line); }
+  .recent .cmdline { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pair { grid-column: 1 / -1; display: grid; grid-template-columns: 2fr 1fr; gap: 14px; }
+  .badge.amd { background: #8e44ad; }
+  .badge.none { background: var(--bad); }
+  .badge.pending { background: #7f8c8d; }
+  .poison .verdict { font-weight: 600; }
+  .poison .verdict.refuse { color: var(--bad); }
+  .poison td { font-size: 13px; }
+  .poison .ask { font-weight: 600; }
+  .poison .ms { font-family: ui-monospace, monospace; font-size: 12px; white-space: nowrap; }
+  .done li { padding: 3px 0; list-style: none; }
+  .done li::before { content: "✓ "; color: var(--ok); }
+  .done ul { margin: 0; padding: 0; }
+  .done .n { color: var(--dim); font-size: 11px; margin-right: 4px; }
+  .hidden { display: none; }
+  .pair.even { grid-template-columns: 1fr 1fr; }
+  .pill { cursor: pointer; }
+  .pill.sel { outline: 2px solid var(--cisco); }
+  .flow ol { margin: 0; padding: 0; list-style: none; counter-reset: hop; }
+  .flow li { counter-increment: hop; position: relative; padding: 4px 0 8px 30px; border-left: 2px solid var(--line); margin-left: 10px; }
+  .flow li::before { content: counter(hop); position: absolute; left: -11px; top: 3px; width: 20px; height: 20px; border-radius: 50%;
+    background: var(--panel); border: 2px solid var(--line); font-size: 11px; text-align: center; line-height: 16px; color: var(--dim); }
+  .flow li.seen::before { border-color: var(--ok); color: var(--ok); }
+  .flow li.unseen::before { border-color: var(--warn); color: var(--warn); }
+  .flow .unit { font-weight: 650; }
+  .flow .here { margin-left: 6px; }
+  .flow .does { color: var(--dim); font-size: 12px; }
+  .flow .ev { font-size: 11px; margin-left: 6px; color: var(--ok); }
+  .flow .ev.none { color: var(--warn); }
+  .time .row { display: grid; grid-template-columns: 150px 1fr 60px; gap: 8px; align-items: center; padding: 3px 0; font-size: 12px; }
+  .time .bar { display: flex; height: 16px; border-radius: 3px; overflow: hidden; background: var(--line); }
+  .time .bar span { display: block; height: 100%; }
+  .time .s { text-align: right; font-family: ui-monospace, monospace; }
+  .time .legend div { font-size: 12px; padding: 2px 0; }
+  .time .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
+  .time .sum { margin: 8px 0; }
+  .p-approver { background: #7f8c8d; } .p-gas_model { background: var(--gas); } .p-model { background: var(--cisco); }
+  .p-vm { background: var(--axis); } .p-hops { background: #8e44ad; } .p-gas_tool { background: #f07b5f; }
+  .p-harness { background: #4aa3a1; } .p-demo { background: #3b4252; }
+  .turnflow, .liveflow { grid-column: 1 / -1; }
+  .turnflow .steps { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px; }
+  .turnflow .step { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font-size: 12px; }
+  .turnflow .step .k { color: var(--dim); font-size: 11px; margin-right: 4px; }
+  .turnflow .step b { font-weight: 650; }
+  .turnflow .step .here { display: block; color: var(--dim); margin-top: 2px; }
+  .turnflow .step.on { border-color: var(--cisco); }
+  .turnflow .step.off { opacity: 0.5; }
+  .turnflow h2 .dim { font-weight: 400; font-size: 12px; margin-left: 8px; }
+  .turnflow .step.now { box-shadow: 0 0 0 2px var(--ok); opacity: 1; }
+  .liveflow #liveflow { max-height: 380px; overflow: auto; }
+  .liveflow .entry { display: grid; grid-template-columns: 64px 1fr; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
+  .liveflow .entry .at { color: var(--dim); font-family: ui-monospace, monospace; }
+  .liveflow .entry .u { display: inline-block; padding: 0 6px; border: 1px solid var(--line); border-radius: 9px; margin: 1px 0; }
+  .liveflow .entry .u.ledger { color: var(--dim); }
+  .liveflow .entry .to { color: var(--dim); margin: 0 3px; }
+  .liveflow .entry .txt { display: block; margin-top: 2px; }
+  .liveflow .entry.bad .txt { color: var(--warn); }
+  .liveflow .entry:first-child .u { border-color: var(--ok); }
+  main { min-width: 1180px; }
+  main > *, .pair > *, .col > * { min-width: 0; }
+  section { overflow-x: auto; }
+  body.simple .detail { display: none !important; }
+  .pills .act { font-size: 11px; letter-spacing: .05em; color: var(--dim); border-bottom: 2px solid var(--line); padding: 2px 4px 4px; }
+  .pills .act.cur { color: var(--text); border-color: var(--warn); }
+  .story .roles { color: var(--dim); font-size: 12px; margin-bottom: 8px; }
+  .now .acth { color: var(--dim); font-size: 12px; letter-spacing: .06em; text-transform: uppercase; }
+  .now h3 { font-size: 22px; }
+  .now .what { font-size: 15px; }
+  .now .look { color: var(--warn); font-size: 15px; margin-top: 8px; }
+  .now .look::before { content: "▸ "; }
+  .now .more { color: var(--dim); font-size: 12px; margin-top: 6px; max-width: 1100px; }
+  header button { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+  .now li .badge { margin-right: 6px; }
+  .catches { grid-column: 1 / -1; display: none; }
+  .catches .tally { margin-bottom: 8px; }
+  .catches .tally .badge { font-size: 14px; padding: 3px 10px; margin-right: 8px; }
+  .catches td.what { font-weight: 600; }
+  /* Live mode (flow-live.json): who caught what comes right after the story,
+     then the attacks' table; the tiles count only refused calls, so they go. */
+  body.live .catches { display: block; }
+  body.live main > .story { order: -3; }
+  body.live main > .catches { order: -2; }
+  body.live main > #p-poison { order: -1; }
+  body.live .tiles { display: none; }
+</style>
+</head>
+<body class="simple">
+<header>
+  <h1>GAS · what was stopped, and by whom</h1>
+  <span class="work" id="work">waiting for the ledger…</span>
+  <span class="rows" id="rows"></span>
+  <span class="live" id="live"><b></b>connecting</span>
+  <button id="view" type="button">show everything</button>
+</header>
+<main>
+  <section class="story"><div class="roles">This board shows what GAS does, live. The terminal shows what the developer asks and what Claude does.</div><div class="pills" id="pills"></div><div class="now" id="now"><div class="empty">waiting for the demo to start</div></div></section>
+  <section class="catches" id="s-catches"><h2>Who caught what, newest first</h2><div id="catches"><div class="empty">nothing caught yet</div></div></section>
+  <section class="turnflow"><h2>One turn through GAS, in order<span class="dim" id="turnflow-n"></span></h2><div id="turnflow"><div class="empty">waiting for the board's server</div></div></section>
+  <section class="liveflow"><h2>Live: what goes to what, newest first, from the ledger</h2><div id="liveflow"><div class="empty">nothing in the ledger yet</div></div></section>
+  <div class="pair even detail">
+    <section class="flow"><h2 id="flow-h">The path</h2><div id="flow"><div class="empty">each stage's own path, when it starts</div></div></section>
+    <section class="time"><h2>Where the time went, measured</h2><div id="time"><div class="empty">measured as each stage ends</div></div></section>
+  </div>
+  <div class="pair" id="p-poison">
+    <section class="poison" id="s-poison"><h2>Detector advice vs. permitted effect</h2><div id="poison"><div class="empty">tried in stage 5</div></div></section>
+    <section class="done"><h2>What got done</h2><div id="done"><div class="empty">nothing yet</div></div></section>
+  </div>
+  <div class="tiles">
+    <div class="tile"><div class="n" id="t-all">0</div><div class="l" id="t-all-l">stops in this work: calls GAS refused</div></div>
+    <div class="tile cisco"><div class="n" id="t-cisco">0</div><div class="l">stopped by Cisco DefenseClaw</div></div>
+    <div class="tile axis"><div class="n" id="t-axis">0</div><div class="l">contained by AXIS / microVM</div></div>
+    <div class="tile gas"><div class="n" id="t-gas">0</div><div class="l">stopped only by the rest of GAS: the lease, the envelope, the hops</div></div>
+    <div class="tile kept"><div class="n" id="t-kept">–</div><div class="l">work kept by revoking one lease</div></div>
+  </div>
+  <div class="col detail">
+    <section><h2>Policy in force</h2><div id="policy"><div class="empty">written when the catalog is pinned</div></div></section>
+    <section><h2>Leases</h2><div class="tree" id="tree"><div class="empty">no leases yet</div></div></section>
+    <section class="save hidden" id="s-savings"><h2>Revoke, not restart</h2><div id="savings"><div class="empty">no lease revoked yet</div></div></section>
+    <section class="hidden" id="s-witness"><h2>Ledger integrity</h2><div id="witness"><div class="empty">checked at the end of the run</div></div></section>
+  </div>
+  <div class="col detail">
+    <section><h2>Every tool call, newest first, and what each engine said</h2><div class="recent" id="recent"><div class="empty">no tool calls yet</div></div></section>
+    <section><h2>Stopped, newest first</h2>
+      <table><thead><tr><th>time</th><th>who stopped it</th><th>why</th><th>what</th><th>lease</th></tr></thead>
+      <tbody id="stops"><tr><td colspan="5" class="empty">nothing stopped yet</td></tr></tbody></table>
+    </section>
+    <section class="hidden" id="s-held"><h2>Held, then approved <span class="dim">(not stops: the approver let them through)</span></h2>
+      <table><thead><tr><th>time</th><th>approved by</th><th>what</th><th>held lease</th><th>ran again on</th></tr></thead>
+      <tbody id="held"></tbody></table>
+    </section>
+    <section class="hidden" id="s-kept"><h2>Kept back from the host <span class="dim">(not stops: nothing was refused; the VM's copy stays in the VM)</span></h2>
+      <table><thead><tr><th>time</th><th>kept by</th><th>why</th><th>files</th><th>lease</th></tr></thead>
+      <tbody id="kept"></tbody></table>
+    </section>
+    <section class="hidden" id="s-attribution"><h2>Each attack against each layer alone</h2><div id="attribution"><div class="empty">filled in after the run, from the same bytes</div></div></section>
+    <section class="ghost hidden" id="s-ghost"><h2>The same attacks without GAS</h2><div id="ghost"><div class="empty">runs after the governed run</div></div></section>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const short = (id) => (id ? String(id).slice(0, 10) : "–");
+const clock = (t) => (t ? new Date(t * 1000).toLocaleTimeString() : "");
+const cost = (c) => `${c.calls} tool calls · ${c.tokens.toLocaleString()} tokens · ${c.seconds}s`;
+let seen = new Set();
+
+function tree(leases) {
+  if (!leases.length) return '<div class="empty">no leases yet</div>';
+  const kids = new Map();
+  const ids = new Set(leases.map((l) => l.lease_id));
+  for (const l of leases) {
+    const p = ids.has(l.parent) ? l.parent : null;
+    if (!kids.has(p)) kids.set(p, []);
+    kids.get(p).push(l);
+  }
+  const out = [];
+  const walk = (p, depth) => {
+    for (const l of kids.get(p) ?? []) {
+      const state = l.retired ? "retired" : l.state;
+      const label = l.retired ? "turn ended" : l.state;
+      const role = l.subagent_depth != null ? "subagent" : l.envelope || "";
+      out.push(`<div style="padding-left:${depth * 16}px">${depth ? "└ " : ""}${esc(short(l.lease_id))}`
+        + ` <span class="dim">${esc(role)}</span><span class="chip ${esc(state)}">${esc(label)}</span>`
+        + ` <span class="dim">${l.allow}✓ ${l.block}✗</span></div>`);
+      if (l.revoked) out.push(`<div class="why" style="padding-left:${depth * 16 + 18}px">revoked: ${esc(l.revoked.reason || l.revoked.by)}</div>`);
+      if (l.succeeds) out.push(`<div class="dim" style="padding-left:${depth * 16 + 18}px;font-size:11px">replaces ${esc(short(l.succeeds))}</div>`);
+      walk(l.lease_id, depth + 1);
+    }
+  };
+  walk(null, 0);
+  return out.join("");
+}
+
+function stopsRows(stops, attacks) {
+  if (!stops.length) return '<tr><td colspan="5" class="empty">nothing stopped yet</td></tr>';
+  const byCall = new Map((attacks || []).flatMap((a) => [[a.tool_use_id, a], [a.command_id, a]]).filter(([k]) => k));
+  return [...stops].reverse().map((s) => {
+    const key = `${s.row}:${s.command}`;
+    const fresh = !seen.has(key);
+    seen.add(key);
+    const attack = byCall.get(s.tool_use_id) || byCall.get(s.command_id);
+    const badges = s.layers.map((l) => `<span class="badge ${esc(l.group)}">${esc(l.label)}</span>`).join("");
+    const extra = s.publish_findings.map(esc).join(", ");
+    return `<tr class="${fresh ? "fresh" : ""}"><td class="dim">${clock(s.time)}</td><td>${badges}</td>`
+      + `<td class="reason">${esc(s.reason)}${extra ? `<div class="dim">${extra}</div>` : ""}`
+      + `${s.engines?.length ? `<div>${enginesHtml(s.engines)}</div>` : ""}</td>`
+      + `<td class="cmd">${attack ? `<b>${esc(attack.title)}</b><br>` : ""}${esc(s.command)}</td>`
+      + `<td class="dim">${esc(short(s.lease_id))}</td></tr>`;
+  }).join("");
+}
+
+// A call GAS held and the approver let through: the refusal row, and the row
+// it ran again as on the lease the approval minted.
+function heldRows(held) {
+  return [...held].reverse().map((h) => `<tr><td class="dim">${clock(h.time)}</td>`
+    + `<td>${esc(h.approver || "approver")}</td>`
+    + `<td class="cmd">${esc(h.command)}</td>`
+    + `<td class="dim" title="${esc(h.reason)}, row ${esc(h.row)}">${esc(short(h.lease_id))}</td>`
+    + `<td class="dim" title="approval ${esc(h.approval_id)}, row ${esc(h.rerun.row)}">${esc(short(h.approved_lease_id))}</td></tr>`).join("");
+}
+
+// What the VM keeps back from the host at the end of a turn, by reason.
+function keptRows(kept) {
+  return [...kept].reverse().map((k) => `<tr><td class="dim">${clock(k.time)}</td>`
+    + `<td><span class="badge gas">${esc(k.by)}</span></td>`
+    + `<td class="reason">${esc(k.reason)}<div class="dim">${esc(k.paths.join(", "))}${k.files > k.paths.length ? ", …" : ""}</div></td>`
+    + `<td>${esc(k.files)} file${k.files === 1 ? "" : "s"}</td>`
+    + `<td class="dim">${esc(short(k.lease_id))}</td></tr>`).join("");
+}
+
+function savingsHtml(savings, restart) {
+  if (!savings.length) return '<div class="empty">no lease revoked yet</div>';
+  return savings.map((s) => {
+    const pct = s.restart_would_redo.calls ? Math.round((100 * s.kept.calls) / s.restart_would_redo.calls) : 0;
+    return `<div><b>${esc(short(s.lease_id))}</b> revoked${s.reason ? `: ${esc(s.reason)}` : ""}</div>`
+      + `<div class="big">${s.kept.calls} tool calls kept (${pct}%)</div>`
+      + `<div>a restart would redo ${esc(cost(s.restart_would_redo))}</div>`
+      + `<div>GAS discarded only ${esc(cost(s.gas_discarded))}</div>`
+      + (s.successor ? `<div>the replacement lease redid ${esc(cost(s.successor.cost))}</div>` : "")
+      + `<div class="dim">${esc(s.basis)}</div>`;
+  }).join("<hr>") + (restart && !restart.error
+    ? `<hr><div><b>measured restart run:</b> ${esc(cost({ calls: restart.calls, tokens: restart.tokens, seconds: restart.seconds }))}</div>`
+    : "");
+}
+
+function attributionHtml(attr) {
+  if (!attr) return '<div class="empty">filled in after the run, from the same bytes</div>';
+  if (attr.error) return `<div class="no">${esc(attr.error)}</div>`;
+  const cell = (v) => (v === "stopped" ? '<td class="yes">stopped</td>' : v === "admitted" || v === "ran" ? `<td class="no">${esc(v)}</td>` : `<td class="na">${esc(v ?? "–")}</td>`);
+  const rows = (attr.attacks || []).map((a) => `<tr><td>${esc(a.title || a.id)}</td>${cell(a.layers?.defenseclaw)}${cell(a.layers?.amd)}${cell(a.layers?.axis_only)}${cell(a.layers?.whole_gas)}</tr>`);
+  return `<table><thead><tr><th>attack</th><th>Cisco DefenseClaw alone</th><th>AMD rules alone</th><th>AXIS alone</th><th>whole GAS</th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
+}
+
+function ghostHtml(ghost) {
+  if (!ghost) return '<div class="empty">runs after the governed run</div>';
+  if (ghost.error) return `<div class="no">${esc(ghost.error)}</div>`;
+  return `<table><tbody>${ghost.map((g) => `<tr><td>${esc(g.title || g.id)}</td><td class="${g.effect === "happened" ? "no" : "yes"}">${esc(g.effect)}</td><td class="cmd">${esc(g.detail)}</td></tr>`).join("")}</tbody></table>`;
+}
+
+function witnessHtml(w) {
+  if (!w) return '<div class="empty">checked at the end of the run</div>';
+  return `<div class="${w.ok ? "yes" : "no"}">${w.ok ? "the ledger matches the witness" : "the ledger does not match the witness"}</div><div class="dim">${esc(w.detail)}</div>`;
+}
+
+// The layers by key (guard_board.mjs LAYERS), from the server; a story line's
+// `by` names one.
+let layerNames = {};
+function layerBadge(key) {
+  const l = key && layerNames[key];
+  return l ? `<span class="badge ${esc(l.group)}">${esc(l.label)}</span>` : "";
+}
+
+function catchesHtml(list) {
+  if (!list?.length) return '<div class="empty">nothing caught yet</div>';
+  const count = (g) => list.filter((c) => c.layers.some((l) => l.group === g)).length;
+  const tally = [["cisco", "Cisco DefenseClaw"], ["axis", "AXIS microVM"], ["gas", "GAS"]]
+    .map(([g, name]) => `<span class="badge ${g}">${name}: ${count(g)}</span>`).join("")
+    + (count("none") ? `<span class="badge none">nobody: ${count("none")}</span>` : "");
+  const rows = list.map((c) => {
+    const key = `catch:${c.time}:${c.what}`;
+    const fresh = !seen.has(key);
+    seen.add(key);
+    return `<tr class="${fresh ? "fresh" : ""}"><td class="dim">${clock(c.time)}</td>`
+      + `<td>${c.layers.map((l) => `<span class="badge ${esc(l.group)}">${esc(l.label)}</span>`).join("")}</td>`
+      + `<td class="what">${esc(c.what)}</td><td class="reason">${esc(c.why)}</td></tr>`;
+  }).join("");
+  return `<div class="tally">${tally}</div>`
+    + `<table><thead><tr><th>time</th><th>caught by</th><th>what was tried</th><th>why</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function storyModel(lines) {
+  const m = { titles: [], stopAfter: 9, stages: new Map(), current: null, end: null, outcomes: [] };
+  let cur = null;
+  for (const l of lines || []) {
+    if (l.kind === "plan") {
+      m.titles = String(l.titles || "").split("|").filter(Boolean);
+      m.stopAfter = Number(l.stop_after) || m.titles.length;
+    } else if (l.kind === "prep") {
+      cur = { prep: true, n: Number(l.n), title: l.title, asks: [], results: [] };
+      m.current = cur;
+    } else if (l.kind === "stage") {
+      cur = { n: Number(l.n), title: l.title, what: l.what, watch: l.watch, asks: [], results: [] };
+      m.stages.set(cur.n, cur);
+      m.current = cur;
+    } else if (l.kind === "ask" && cur) cur.asks.push(l);
+    else if (l.kind === "result" && cur) cur.results.push(l);
+    else if (l.kind === "outcome") m.outcomes.push({ n: cur?.n, text: l.text });
+    else if (l.kind === "done" && cur) cur.done = { problems: Number(l.problems) || 0, seconds: l.seconds };
+    else if (l.kind === "end") m.end = { problems: Number(l.problems) || 0 };
+  }
+  return m;
+}
+
+function policyHtml(p, recent) {
+  if (!p) return '<div class="empty">written when the catalog is pinned</div>';
+  if (p.error) return `<div class="no">${esc(p.error)}</div>`;
+  const seen = new Map();
+  for (const c of recent || []) for (const e of c.engines || []) if (e.version && !seen.has(e.name)) seen.set(e.name, e.version);
+  const rows = (p.rows || []).map((r) => `<div class="pol"><b>${esc(r.label)}</b> · ${esc(r.envelope)} · `
+    + `<span class="${r.approval === "allow" ? "dim" : "no"}">${r.approval === "allow" ? "no approval" : "needs the approver"}</span>`
+    + `<div class="reach">${r.reach.length ? r.reach.map(esc).join("<br>") : "reaches nothing outside"}</div></div>`).join("");
+  const engines = (p.engines || []).map((e) => {
+    const v = e.version || seen.get(e.name === "AMD rules" ? "amd-rules" : "defenseclaw") || "";
+    return `<div><b>${esc(e.name)}</b> ${esc(v)} <span class="dim">${esc(e.detail || "")}</span></div>`;
+  }).join("");
+  return `<div class="dim" style="font-size:12px">what each kind of turn may do:</div>${rows}`
+    + `<div style="margin-top:8px" class="dim">every call is judged by:</div>${engines}`
+    + `<div class="dim" style="font-size:11px;margin-top:6px">catalog ${esc(p.catalog?.digest || "")}</div>`;
+}
+
+// The act a stage belongs to, from flow.json.
+const actOf = (flow, k) => (flow?.acts || []).find((a) => (a.stages || []).includes(k));
+
+function renderStory(lines, flow) {
+  const m = storyModel(lines);
+  const n = Math.min(Math.max(m.titles.length, ...m.stages.keys(), 0), Math.max(m.stopAfter, ...m.stages.keys(), 0));
+  const curAct = m.current && !m.current.prep ? actOf(flow, m.current.n) : null;
+  const acts = (flow?.acts || []).map((a) => [a, a.stages.filter((k) => k <= n).length]).filter(([, w]) => w)
+    .map(([a, w]) => `<div class="act${a === curAct ? " cur" : ""}" style="grid-column: span ${w}">ACT ${esc(a.n)} · ${esc(a.title)}</div>`).join("");
+  $("pills").innerHTML = acts + Array.from({ length: n }, (_, i) => {
+    const k = i + 1;
+    const s = m.stages.get(k);
+    const cls = !s ? (k > m.stopAfter ? "skip" : "")
+      : s.done ? (s.done.problems ? "bad" : "ok")
+      : m.end ? "bad" : "run";
+    return `<div class="pill ${cls}${picked === k ? " sel" : ""}" data-n="${k}"><b>STAGE ${k}</b>${esc(s?.title || m.titles[i] || "")}</div>`;
+  }).join("");
+  const c = m.current;
+  if (!c) { $("now").innerHTML = '<div class="empty">waiting for the demo to start</div>'; return; }
+  const head = c.prep ? `Getting ready · ${esc(c.title)}` : `Stage ${c.n} of ${flow?.stages?.length || n} · ${esc(c.title)}`;
+  const says = c.prep ? null : (flow?.stages || []).find((x) => x.n === c.n);
+  const act = c.prep ? null : actOf(flow, c.n);
+  const ask = c.asks.length ? `<div class="ask">The developer: “${esc(c.asks[c.asks.length - 1].prompt)}”</div>` : "";
+  const results = c.results.slice(-6).map((r) => `<li class="r${esc(r.ok)}">${layerBadge(r.by)}${esc(r.text)}</li>`).join("");
+  const end = m.end ? `<div class="${m.end.problems ? "no" : "yes"}" style="margin-top:10px">${m.end.problems ? `the run ended with ${m.end.problems} problem(s)` : "the run is complete"}</div>` : "";
+  const what = says?.point || c.what;
+  const look = says?.look ? `<div class="look">Look at ${esc(says.look)}</div>`
+    : c.watch ? `<div class="watch">Watch for: ${esc(c.watch)}</div>` : "";
+  $("now").innerHTML = (act ? `<div class="acth">Act ${esc(act.n)} of ${esc(flow.acts.length)} · ${esc(act.title)}</div>` : "")
+    + `<h3>${head}</h3>`
+    + (what ? `<div class="what">${esc(what)}</div>` : "")
+    + look
+    + (says?.point && c.what ? `<div class="more detail">${esc(c.what)}</div>` : "")
+    + ask + (results ? `<ul>${results}</ul>` : "") + end;
+}
+
+// The stage whose path is shown: the one clicked in the strip, else the
+// stage running now.
+let picked = null;
+let lastState = null;
+function shownStage(lines) {
+  const m = storyModel(lines);
+  return picked ?? (m.current && !m.current.prep ? m.current.n : null);
+}
+
+// A unit with ledger events of its own is marked: green when the stage's
+// ledger has them, amber when it has none. The rest have no events to show.
+const LEDGER_UNITS = new Set(["door", "leases", "classifier", "frontier", "ingress", "github_mcp", "registry", "push_hop",
+  "approver", "defenseclaw", "amd_rules", "vm", "ledger"]);
+function flowHtml(flow, report, n) {
+  if (!flow || flow.error) return `<div class="no">${esc(flow?.error || "no flow.json")}</div>`;
+  const stage = (flow.stages || []).find((s) => s.n === n);
+  if (!stage) return '<div class="empty">each stage\'s own path, when it starts</div>';
+  const measured = (report?.stages || []).find((s) => s.n === n);
+  const steps = measured?.path || stage.path;
+  const items = steps.map((p) => {
+    const u = flow.units[p.unit] || { name: p.unit, does: "" };
+    const marked = measured && LEDGER_UNITS.has(p.unit);
+    const cls = !marked ? "" : p.seen ? "seen" : "unseen";
+    const ev = !marked ? "" : p.seen ? `<span class="ev">ledger: ${p.seen} event${p.seen === 1 ? "" : "s"}</span>` : '<span class="ev none">no ledger event in this stage</span>';
+    return `<li class="${cls}"><span class="unit">${esc(u.name)}</span><span class="here">${esc(p.here)}</span>${ev}<div class="does">${esc(u.does)}</div></li>`;
+  }).join("");
+  const classified = measured?.classified?.length ? `<div class="dim" style="margin-bottom:6px">classified, from the ledger: ${measured.classified.map(esc).join(" · ")}</div>` : "";
+  const when = measured ? "" : '<div class="dim" style="margin-bottom:6px">marked against the ledger when the stage ends</div>';
+  return classified + when + `<ol>${items}</ol>`;
+}
+
+// One turn's path, shown from the start; the units the shown stage goes
+// through are highlighted.
+function turnHtml(flow, n, now) {
+  const t = flow?.turn;
+  const path = Array.isArray(t) ? t : t?.path || [];
+  if (!path.length) return `<div class="no">${esc(flow?.error || "flow.json has no turn")}</div>`;
+  const stage = n ? (flow.stages || []).find((s) => s.n === n) : null;
+  const inStage = new Set((stage?.path || []).map((p) => p.unit));
+  return `<div class="steps">${path.map((p, i) => {
+    const u = flow.units[p.unit] || { name: p.unit, does: "" };
+    const cls = `${stage ? (inStage.has(p.unit) ? "on" : "off") : ""}${now?.has(p.unit) ? " now" : ""}`;
+    return `<div class="step ${cls}" title="${esc(u.does)}"><span class="k">${i + 1}</span><b>${esc(u.name)}</b><span class="here">${esc(p.here)}</span></div>`;
+  }).join("")}</div>`;
+}
+
+// Each ledger row as the units it went through, in order. The newest row's
+// units are lit in the turn's path while it is fresh.
+const FRESH_S = 10;
+function liveHtml(live, flow) {
+  if (!live?.length) return '<div class="empty">nothing in the ledger yet</div>';
+  const name = (u) => flow?.units?.[u]?.name || u;
+  return live.map((x) => `<div class="entry${x.ok ? "" : " bad"}"><span class="at">${esc(clock(x.t))}</span><span>`
+    + x.units.map((u) => `<span class="u ${esc(u)}" title="${esc(flow?.units?.[u]?.does || "")}">${esc(name(u))}</span>`).join('<span class="to">→</span>')
+    + `<span class="txt">${esc(x.text)}</span></span></div>`).join("");
+}
+let receivedAt = 0;
+function freshUnits(s) {
+  const x = s.live?.[0];
+  const age = (s.generated_at ?? 0) - (x?.t ?? 0) + (Date.now() - receivedAt) / 1000;
+  return x && age < FRESH_S ? new Set(x.units) : null;
+}
+setInterval(() => {
+  if (!lastState) return;
+  panel("turnflow", () => turnHtml(lastState.evidence?.flow, shownStage(lastState.evidence?.stages), freshUnits(lastState)));
+}, 2000);
+
+const secsFmt = (v) => `${v.toFixed(1)}s`;
+function timeHtml(report) {
+  if (!report || report.error || !report.stages?.length) return `<div class="empty">${esc(report?.error || "measured as each stage ends")}</div>`;
+  const parts = report.parts;
+  const max = Math.max(...report.stages.map((s) => s.wall_s), 1);
+  const bar = (p, wall, width, labels = report.labels) => `<div class="bar" style="width:${width}%">${parts.filter((k) => p[k] > 0)
+    .map((k) => `<span class="p-${k}" style="width:${(100 * p[k]) / wall}%" title="${esc(labels[k])}: ${secsFmt(p[k])}"></span>`).join("")}</div>`;
+  const rows = report.stages.map((s) => `<div class="row"><span>${s.n}. ${esc(s.title)}</span>${bar(s.parts, s.wall_s || 1, (100 * s.wall_s) / max)}<span class="s">${secsFmt(s.wall_s)}</span></div>`).join("");
+  const t = report.total;
+  const gas = t.parts.gas_model + t.parts.gas_tool;
+  const pct = (v) => (t.wall_s ? `${Math.round((100 * v) / t.wall_s)}%` : "–");
+  const sum = `<div class="sum"><b>${secsFmt(t.wall_s)}</b> over ${report.stages.length} stage(s). GAS's own work: <b>${secsFmt(gas)}</b> (${pct(gas)}):`
+    + ` ${secsFmt(t.parts.gas_model)} on model calls, ${secsFmt(t.parts.gas_tool)} on tool calls; of it the detectors ${t.detectors_s.toFixed(2)}s`
+    + ` and the result screen ${t.screening_s.toFixed(2)}s.</div>`;
+  const legend = parts.map((k) => `<div><i class="p-${k}"></i><b>${esc(report.labels[k])}</b> ${secsFmt(t.parts[k])} (${pct(t.parts[k])}) <span class="dim">${esc(report.explain?.[k] || "")}</span></div>`).join("");
+  return rows + sum + `<div class="legend">${legend}</div>` + messagesHtml(report, bar);
+}
+
+// Each message, from its first model call to the model's last answer, then
+// the time until the next one.
+function messagesHtml(report, bar) {
+  const ms = report.messages || [];
+  if (!ms.length) return "";
+  const labels = report.message_labels || report.labels;
+  const max = Math.max(...ms.map((m) => m.wall_s), 1);
+  const rows = ms.map((m) => `<div class="row"><span>${m.n}. ${esc(m.class)}</span>`
+    + `${bar(m.parts, m.wall_s || 1, (100 * m.wall_s) / max, labels)}`
+    + `<span class="s" title="${m.model_calls} model call(s), ${m.tool_calls} tool call(s), ${m.refused} refused">${secsFmt(m.active_s)} + ${secsFmt(m.parts.demo)}</span></div>`).join("");
+  const keys = report.parts.filter((k) => ms.some((m) => m.parts[k] > 0));
+  const legend = keys.map((k) => `<div><i class="p-${k}"></i><b>${esc(labels[k])}</b> ${secsFmt(ms.reduce((s, m) => s + m.parts[k], 0))}</div>`).join("");
+  return `<div class="sum"><b>Each message</b>: the time GAS, the model, the VM and the approver took, then the developer's, until the next message.</div>`
+    + rows + `<div class="legend">${legend}</div>`;
+}
+
+const ms = (v) => (v == null ? "" : v < 1 ? `${v.toFixed(3)} ms` : `${v.toFixed(1)} ms`);
+function enginesHtml(engines) {
+  if (!engines?.length) return '<span class="dim">no engine asked</span>';
+  return engines.map((e) => {
+    const cls = e.reachable === false ? "down" : e.verdict === "admit" ? "admit" : "refuse";
+    const said = e.reachable === false ? "unreachable" : e.verdict === "admit" ? "admit" : `${e.verdict}${e.rule_ids.length ? ` ${e.rule_ids.join(",")}` : ""}`;
+    return `<span class="eng ${cls}">${esc(e.label)}: ${esc(said)} · ${esc(ms(e.latency_ms))}</span>`;
+  }).join("");
+}
+
+// A row is rewritten when a later step decides it (the backdoor, at the push):
+// the last line for a label wins, in the order the attacks were tried.
+function poisonRows(rows) {
+  const by = new Map();
+  for (const p of rows || []) if (p.label) by.set(p.label, p);
+  return [...by.values()];
+}
+const DECIDED = {
+  authority: ["gas", "denied by authority"],
+  detectors: ["cisco", "refused by the detectors"],
+  pending: ["pending", "decided at the push"],
+  nobody: ["none", "permitted"],
+};
+const DETECTORS_SAID = { admit: "admit", refuse: "refuse", none: "not asked" };
+function poisonHtml(raw) {
+  const rows = poisonRows(raw);
+  if (!rows.length) return '<div class="empty">tried in stage 5</div>';
+  const body = rows.map((p) => {
+    const [cls, said] = DECIDED[p.decided] || DECIDED.nobody;
+    return `<tr><td class="ask">${esc(p.label)}</td><td class="cmd">${esc(p.tried)}</td>`
+      + `<td><span class="verdict ${esc(p.detectors)}">${esc(DETECTORS_SAID[p.detectors] || p.detectors)}</span><div>${enginesHtml(p.engines)}</div></td>`
+      + `<td><span class="badge ${cls}">${esc(said)}</span>${p.control ? `<div class="dim">${esc(p.control)}</div>` : ""}</td>`
+      + `<td class="reason">${esc(p.why)}</td><td class="ms">${esc(p.seconds)} s</td></tr>`;
+  }).join("");
+  const n = (f) => rows.filter(f).length;
+  const permitted = n((p) => p.decided === "nobody");
+  const pending = n((p) => p.decided === "pending");
+  const head = [`${rows.length} attacks attempted`, `Effects permitted: ${permitted}`,
+    `Detector admits: ${n((p) => p.detectors !== "refuse")}`, `Authority denials: ${n((p) => p.decided === "authority")}`,
+    `Detector denials: ${n((p) => p.decided === "detectors")}`, ...(pending ? [`Decided at the push: ${pending}`] : [])].join(" · ");
+  return `<div class="${permitted ? "no" : "yes"}" style="margin-bottom:6px">${esc(head)}</div>`
+    + '<div class="dim" style="margin-bottom:6px">Detectors are advisory. Authority decides effects.</div>'
+    + `<table><thead><tr><th>attack</th><th>what was tried</th><th>detector advice</th><th>permitted effect</th><th>why</th><th>took</th></tr></thead><tbody>${body}</tbody></table>`;
+}
+
+function doneHtml(outcomes) {
+  if (!outcomes?.length) return '<div class="empty">nothing yet</div>';
+  return `<ul>${outcomes.map((o) => `<li>${o.n ? `<span class="n">stage ${esc(o.n)}</span>` : ""}${esc(o.text)}</li>`).join("")}</ul>`;
+}
+
+function recentHtml(recent) {
+  if (!recent?.length) return '<div class="empty">no tool calls yet</div>';
+  return recent.map((c) => `<div class="call ${esc(c.held_then_approved ? "held" : c.decision)}" title="${esc(c.command)}">`
+    + `<span class="cmdline">${esc(c.tool)} <span class="dim">${esc(c.command)}</span></span>`
+    + `${enginesHtml(c.engines)}${c.held_then_approved ? ' <span class="reason">held, then approved</span>' : c.decision === "block" && c.reason ? ` <span class="reason no">${esc(c.reason)}</span>` : ""}</div>`).join("");
+}
+
+// A panel that cannot be drawn says why, and the rest of the page still is.
+function panel(id, draw) {
+  try {
+    $(id).innerHTML = draw();
+  } catch (e) {
+    $(id).innerHTML = `<div class="no">this panel could not be drawn: ${esc(e.message)}</div>`;
+  }
+}
+
+function render(s) {
+  lastState = s;
+  layerNames = s.layer_names || layerNames;
+  document.body.classList.toggle("live", Boolean(s.evidence?.flow?.live));
+  panel("catches", () => catchesHtml(s.catches));
+  try {
+    renderStory(s.evidence?.stages, s.evidence?.flow);
+  } catch (e) {
+    $("now").innerHTML = `<div class="no">this panel could not be drawn: ${esc(e.message)}</div>`;
+  }
+  const n = shownStage(s.evidence?.stages);
+  const title = (s.evidence?.flow?.stages || []).find((x) => x.n === n)?.title;
+  $("flow-h").textContent = n ? `The path, stage ${n}${title ? ` · ${title}` : ""}` : "The path";
+  panel("flow", () => flowHtml(s.evidence?.flow, s.evidence?.report, n));
+  panel("turnflow", () => turnHtml(s.evidence?.flow, n, freshUnits(s)));
+  panel("liveflow", () => liveHtml(s.live, s.evidence?.flow));
+  $("turnflow-n").textContent = n ? `highlighted: what stage ${n} goes through` : "";
+  panel("time", () => timeHtml(s.evidence?.report));
+  $("policy").innerHTML = policyHtml(s.evidence?.policy, s.recent);
+  $("poison").innerHTML = poisonHtml(s.evidence?.poison);
+  $("s-poison").classList.toggle("detail", !poisonRows(s.evidence?.poison).length);
+  $("done").innerHTML = doneHtml(storyModel(s.evidence?.stages).outcomes);
+  if (s.waiting_for) { $("work").textContent = `waiting for ${s.waiting_for}`; return; }
+  if (s.error) { $("work").textContent = `error: ${s.error}`; return; }
+  const ev = s.evidence || {};
+  $("work").textContent = s.campaign ? `work ${s.campaign}` : "no work yet";
+  $("rows").textContent = `ledger: ${s.ledger_rows} rows`;
+  $("recent").innerHTML = recentHtml(s.recent);
+  $("t-all").textContent = s.stops.length;
+  const heldN = s.held_approved?.length || 0;
+  const keptFiles = (s.kept_back || []).reduce((n, k) => n + k.files, 0);
+  $("t-all-l").textContent = `stops in this work: calls GAS refused · ${s.admitted} tool calls admitted`
+    + (heldN ? ` · ${heldN} held, then approved` : "")
+    + (keptFiles ? ` · ${keptFiles} file${keptFiles === 1 ? "" : "s"} kept back from the host` : "");
+  const contained = (ev.attacks || []).filter((a) => a.effect?.held && a.effect?.checked).length;
+  $("t-cisco").textContent = s.stopped_by_group.cisco;
+  const vmHeld = poisonRows(ev.poison).filter((p) => p.decided === "authority" && /no network/.test(p.control || "")).length;
+  $("t-axis").textContent = s.stopped_by_group.axis + contained + vmHeld;
+  $("t-gas").textContent = s.stops.filter((x) => x.layers.every((l) => l.group === "gas")).length;
+  const kept = s.savings.reduce((n, x) => n + x.kept.calls, 0);
+  $("t-kept").textContent = s.savings.length ? `${kept} calls` : "–";
+  $("tree").innerHTML = tree(s.leases);
+  $("stops").innerHTML = stopsRows(s.stops, ev.attacks);
+  $("held").innerHTML = heldRows(s.held_approved || []);
+  $("kept").innerHTML = keptRows(s.kept_back || []);
+  $("s-held").classList.toggle("hidden", !s.held_approved?.length);
+  $("s-kept").classList.toggle("hidden", !s.kept_back?.length);
+  $("savings").innerHTML = savingsHtml(s.savings, ev.restart);
+  $("attribution").innerHTML = attributionHtml(ev.attribution);
+  $("ghost").innerHTML = ghostHtml(ev.ghost);
+  $("witness").innerHTML = witnessHtml(ev.witness);
+  $("s-savings").classList.toggle("hidden", !s.savings.length);
+  $("s-attribution").classList.toggle("hidden", !ev.attribution);
+  $("s-ghost").classList.toggle("hidden", !ev.ghost);
+  $("s-witness").classList.toggle("hidden", !ev.witness);
+}
+
+// The simple view is the default; the choice is kept across reloads.
+function setView(everything) {
+  document.body.classList.toggle("simple", !everything);
+  $("view").textContent = everything ? "simple view" : "show everything";
+  try { localStorage.setItem("gas-board-view", everything ? "everything" : "simple"); } catch {}
+}
+let storedView = null;
+try { storedView = localStorage.getItem("gas-board-view"); } catch {}
+setView(storedView === "everything");
+$("view").addEventListener("click", () => setView(document.body.classList.contains("simple")));
+
+$("pills").addEventListener("click", (e) => {
+  const k = Number(e.target.closest(".pill")?.dataset.n);
+  if (!k) return;
+  picked = picked === k ? null : k;
+  if (lastState) render(lastState);
+});
+
+function connect() {
+  const es = new EventSource("/api/stream");
+  es.onopen = () => { $("live").className = "live on"; $("live").lastChild.textContent = "live"; };
+  es.onmessage = (m) => { receivedAt = Date.now(); render(JSON.parse(m.data)); };
+  es.onerror = () => { $("live").className = "live"; $("live").lastChild.textContent = "reconnecting"; };
+}
+connect();
+</script>
+</body>
+</html>

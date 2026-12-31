@@ -2246,6 +2246,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `harness.release` | object \| absent | The harness release the call's User-Agent names (`shared/harness_release.js`): `status` (`pinned`, `qualified`, `unqualified`, `other_harness`: a harness other than `GAS_HARNESS`'s, `unidentified`), `harness` and `version` (null when unidentified). The harness's own word, against the pinned `harness/releases.json` |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
+| `result.before_upstream_ms` | integer \| null | of `duration_ms`, the time from the request's arrival to its being sent upstream: GAS's own work on it (the system prompt check, screening the tool results, classifying the turn, a turn held for the approver, routing). The rest is the upstream's answer as it streamed through. `null` when it was not sent upstream |
 | `result.prompt_tokens` | integer \| null | input tokens |
 | `result.completion_tokens` | integer \| null | output tokens |
 | `result.completion_chars` | integer \| null | completion char count |

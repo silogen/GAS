@@ -914,6 +914,7 @@ export function createInferenceProxy({
     if (routed.complexity) routeHeaders["x-lemon-complexity"] = routed.complexity;
     if (routed.fallbackReason) routeHeaders["x-lemon-fallback-reason"] = routed.fallbackReason;
 
+    const beforeUpstreamMs = Date.now() - started;
     const failUpstream = (err) => {
       const durationMs = Date.now() - started;
       emitLlmRequest({
@@ -921,7 +922,7 @@ export function createInferenceProxy({
         model: servedModel,
         requestedModel: reqInfo.model, endpoint, stream: reqInfo.stream,
         messages: reqInfo.messages, promptChars: reqInfo.promptText.length,
-        decision: "unknown", result: { status: res.headersSent ? res.statusCode : 502, durationMs },
+        decision: "unknown", result: { status: res.headersSent ? res.statusCode : 502, durationMs, beforeUpstreamMs },
         routing: routed, trace,
         gpu: gpuBlock(gpuStart, onLocalGpu ? sampleGpu() : null, durationMs),
         lineage: requestLineage(),
@@ -1091,7 +1092,7 @@ export function createInferenceProxy({
       stream: reqInfo.stream, messages: reqInfo.messages,
       promptChars: reqInfo.promptText.length, decision,
       result: {
-        status: upstream.status, durationMs,
+        status: upstream.status, durationMs, beforeUpstreamMs,
         promptTokens: parsed.promptTokens, completionTokens: parsed.completionTokens,
         completionChars: parsed.completionText.length, stopReason: parsed.stopReason,
         toolUseIds: parsed.toolUseIds,

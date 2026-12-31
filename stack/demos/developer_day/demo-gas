@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+#
+# demo-gas: the `gas` command of halo-demo.sh's live mode (LIVE=1), against the
+# demo's own gateway, door and approver. The installed services' gas
+# (platforms/halo/gas.sh) takes the same words; this one asks the demo's
+# session door. With HARNESS_VM=1 it attaches to Claude Code in the session VM,
+# as the installed one does; with HARNESS_VM=0 it opens Claude Code on the host
+# through demo-claude.
+#
+#   gas work                                    your work you can resume, the last active first
+#   gas status                                  your session as the door shows it, whether a turn
+#                                               is held for the approver, and your recent work
+#   gas claude [--new-work | --resume LEASE]   start your session at the door, or get it again,
+#                                               and open Claude Code on it
+#   gas approve [list | show ID | approve ID [--clear-taint WHY] | deny ID WHY | stop SESSION]
+#                                               the approver's decisions, as the approver's account
+#
+# halo-demo.sh writes $RUN/kit/gas, which runs this with the session's
+# DEMO_SESSION_ENV.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SESSION_ENV="${DEMO_SESSION_ENV:-${GAS_DEMO_HOME:-$HOME/gas-demo}/halo-demo-run/session.env}"
+die() { echo "gas: $*" >&2; exit 2; }
+usage() {
+  echo "usage: gas work | gas status | gas claude [--new-work | --resume LEASE] | gas approve [list | show ID | approve ID [--clear-taint WHY] | deny ID WHY | stop SESSION]" >&2
+  exit 64
+}
+[ -f "$SESSION_ENV" ] || die "no demo session at $SESSION_ENV (halo-demo.sh LIVE=1 writes it)"
+# shellcheck source=/dev/null
+source "$SESSION_ENV"
+for v in STACK DOOR MCP_TOKEN_FILE AP_CMD; do
+  [ -n "${!v:-}" ] || die "$SESSION_ENV does not set $v"
+done
+door() { GAS_SESSION_TOKEN_FILE="$MCP_TOKEN_FILE" node "$STACK/scripts/session_door.mjs" "$@" --door "$DOOR"; }
+door_ready() { [ -S "$DOOR" ] || die "the demo's gateway is not up (no door at $DOOR): is halo-demo.sh LIVE=1 still running?"; }
+
+cmd="${1:-}"
+[ $# -eq 0 ] || shift
+case "$cmd" in
+  work)
+    [ $# -eq 0 ] || usage
+    door_ready
+    door work
+    ;;
+  status)
+    [ $# -eq 0 ] || usage
+    door_ready
+    echo "session:"
+    door show 2>&1 | sed 's/^/  /'
+    echo "turn:"
+    door status 2>&1 | sed 's/^/  /'
+    echo "work:"
+    door work --top 5 2>&1 | sed 's/^/  /'
+    ;;
+  claude)
+    # Nothing, --new-work, or --resume LEASE, as the installed gas takes them.
+    case "${1-}" in
+      --new-work) [ $# -eq 1 ] || die "gas claude: --new-work takes nothing after it ($2)" ;;
+      --resume)
+        if [ $# -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then die "gas claude: --resume needs a LEASE"; fi
+        [ $# -eq 2 ] || die "gas claude: --resume takes one LEASE ($3 is extra)"
+        ;;
+      --*) die "gas claude: unknown option $1 (--new-work, or --resume LEASE)" ;;
+      *) [ $# -eq 0 ] || die "gas claude: $1 is not an option (--new-work, or --resume LEASE)" ;;
+    esac
+    if [ ! -t 0 ] || [ ! -t 1 ]; then die "gas claude needs a terminal"; fi
+    door_ready
+    # Claude Code in the session VM (HARNESS_VM=1): the door starts the session,
+    # the gateway starts Claude Code there, and this terminal attaches to it, as
+    # the installed gas does. Ctrl-] detaches and leaves it running.
+    if [ "${HARNESS_VM:-0}" = 1 ]; then
+      echo "gas: Claude Code runs in the session VM; Ctrl-] detaches and leaves it running, and gas claude attaches again" >&2
+      GAS_SESSION_TOKEN_FILE="$MCP_TOKEN_FILE" exec node "$STACK/scripts/session_door.mjs" start --interactive --quiet --door "$DOOR" "$@"
+    fi
+    # A start that binds no work (live work of yours, and neither option) says
+    # which work there is and exits 1: nothing opens.
+    answer="$(door start "$@")" || exit $?
+    # shellcheck disable=SC2016 # JavaScript, not the shell's
+    printf '%s' "$answer" | node -e '
+      let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
+        const a = JSON.parse(s);
+        const work = a.campaign_id || a.lease_id;
+        if (!work) { console.error("gas: the door bound no work"); process.exit(1); }
+        console.error(`gas: session ${a.session} for ${a.user} (uid ${a.uid}, from the ${a.user_source}), work ${work}`);
+      });' || exit 1
+    echo "gas: Claude Code opens on it; /exit leaves it, and gas claude opens it again" >&2
+    exec bash "$HERE/demo-claude"
+    ;;
+  approve)
+    if [ -n "${APPROVER_USER:-}" ]; then
+      exec sudo -u "$APPROVER_USER" "$AP_CMD" "${@:-list}"
+    fi
+    echo "gas: no APPROVER_USER, so this runs as $(id -un), and GAS refuses an approval from the session's own account (self_approval)" >&2
+    exec "$AP_CMD" "${@:-list}"
+    ;;
+  -h|--help|help) usage ;;
+  *) usage ;;
+esac
