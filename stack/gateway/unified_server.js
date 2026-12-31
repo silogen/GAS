@@ -144,6 +144,7 @@ import {
   recordLeaseDependencies,
   retireLeaseCone,
   retireTurnCone,
+  rowWithdrawnChain,
   siblingFits,
   stagingAuthority,
   sweepAuthority,
@@ -1523,6 +1524,7 @@ export function createUnifiedGateway({
       if (r.held) requestTurnApproval(turn, r.lease.lease_id);
     } else if (r.held) {
       lastMintedTurn = turn;
+      noteWithdrawn(turn, r);
       log(
         `turn ${turn}: ${r.envelope} held (${r.reason}) — acting ReadOnly until re-admission`,
       );
@@ -1798,6 +1800,14 @@ export function createUnifiedGateway({
     };
   }
 
+  // A turn whose lease was not minted because its catalog row is withdrawn:
+  // its calls and session_info say so, as an ended lease alone does not.
+  function noteWithdrawn(turn, r) {
+    if (!r.withdrawal) return;
+    holdTurn(turn, { envelope: r.asked, category: r.category }, "row_withdrawn");
+    identity.held.withdrawal = r.withdrawal;
+  }
+
   // The current turn's hold as its user sees it at the session door, without
   // the model: unresolved, as the model is told it, with the calls waiting
   // for the decision; approved, until a turn that does not carry it.
@@ -1816,6 +1826,7 @@ export function createUnifiedGateway({
       decided_at: iso(h.decided_at),
       waiting: h.state === "pending" ? holdWaiting : 0,
       note: identity.held ? describeHold(identity.held) : null,
+      ...(h.withdrawal ? { withdrawal: h.withdrawal } : {}),
       ...(h.why === "cross_check" ? { why: h.why, other: h.other ?? null, failed: Boolean(h.failed) } : {}),
     };
   }
@@ -3323,6 +3334,7 @@ export function createUnifiedGateway({
           },
           leaseState: (id) => sink.leases?.()?.get?.(id)?.state ?? null,
           endedHere: (id) => endedHere.has(id),
+          withdrawn: (id) => Boolean(rowWithdrawnChain(sink, id)),
           policyFor: (id) => {
             const sel = selectPolicyForLease(viewLineage.get(id) ?? null, env);
             if (!sel.policy) return null;
@@ -3951,6 +3963,7 @@ export function createUnifiedGateway({
     if (!r.minted) {
       retireTurnLease(null, siblingsOf(identity.catalogAdmit));
       clearTurnLease();
+      noteWithdrawn(turn, r);
       return false;
     }
     identity.turnLeaseId = r.lease.lease_id;
@@ -4447,7 +4460,7 @@ export function createUnifiedGateway({
     else signal?.addEventListener?.("abort", onCancel, { once: true });
     const poll = setInterval(() => {
       const state = sink.leases?.()?.get?.(lease)?.state;
-      if (state && state !== LEASE_STATE.ACTIVE) stop.abort("lease_revoked");
+      if ((state && state !== LEASE_STATE.ACTIVE) || rowWithdrawnChain(sink, lease)) stop.abort("lease_revoked");
     }, 1000);
     let sub = null;
     let ran;
@@ -4622,6 +4635,7 @@ export function createUnifiedGateway({
     const how =
       `level ${depth}, lease ${lease}, ${minted.envelope}${minted.capped ? ", narrowed to this turn's" : ""}` +
       `${minted.held ? ", held without an approver" : ""}; ${toolCalls} tool call(s)`;
+    const withdrawnRow = outcome === "revoked" ? rowWithdrawnChain(sink, lease) : null;
     const reply = {
       answered: () =>
         `Sub-agent ${session} answered (${how}). ${describeChanges(changes, delivered, changedHere)}\n\n${answer}` +
@@ -4631,7 +4645,9 @@ export function createUnifiedGateway({
       revoked: () =>
         stoppedLease && stoppedLease !== lease
           ? `Sub-agent ${session} answered, but nothing it did is delivered: lease ${stoppedLease}, whose work its changes hold, was stopped (${how}).`
-          : `Sub-agent ${session} was stopped: its lease was revoked (${how}).`,
+          : withdrawnRow
+            ? `Sub-agent ${session} was stopped: an operator withdrew the catalog row ${withdrawnRow.label} for every session (withdrawal ${withdrawnRow.withdrawal_id}); do not retry, tell the user (${how}).`
+            : `Sub-agent ${session} was stopped: its lease was revoked (${how}).`,
       cancelled: () => `Sub-agent ${session} was stopped: the delegate call was cancelled (${how}); its work was revoked.`,
       stopped: () => `Sub-agent ${session} was stopped: this session is ending (${how}).`,
       harness_failed: () => `Sub-agent could not be started: ${ran?.error}`,

@@ -118,7 +118,7 @@ test("stoppedAmong names a lease stopped, or under one, and never one that ended
     retireTurnCone(sink, "TURN", []);
     revoke(sink, "AUTH", authorityRevokeId("AUTH"));
     revoke(sink, "GONE", endCommandId(LEASE_END.withdrawn, "GONE"));
-    assert.deepEqual(sink.leases().stoppedAmong(all), [], "a turn's end, an authority change and a withdrawn row are not stops");
+    assert.deepEqual(sink.leases().stoppedAmong(all), [], "a turn's end, an authority change and a lease no longer granted are not stops");
 
     // An operator's revoke (scripts/revoke_lease.mjs): its cone ends with it.
     retireLeaseCone(sink, "STOP");

@@ -35,9 +35,24 @@ export const SERVICES_AUDIENCE = "services";
 
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 
-/** With `live` (a liveLease refusal), the lease whose stop refused it too. */
+/** With `live` (a liveLease refusal), the lease whose stop refused it, or the withdrawal that did. */
 function refuse(reason, live = null) {
-  return live?.dependency ? { ok: false, reason, dependency: live.dependency } : { ok: false, reason };
+  return {
+    ok: false,
+    reason,
+    ...(live?.dependency ? { dependency: live.dependency } : {}),
+    ...(live?.withdrawal ? { withdrawal: live.withdrawal } : {}),
+  };
+}
+
+/** What a refusal says of the withdrawal behind it: which row, which withdrawal, which lease it ended. */
+export function withdrawalNamed(w, lease_id) {
+  return { label: w.label, withdrawal_id: w.withdrawal_id, withdrawn_lease_id: lease_id, withdrawn_at: w.time ?? null };
+}
+
+// A liveLease refusal, carrying its stopped dependency or withdrawal when it has one.
+function notLive(live, prefix = "") {
+  return refuse(`${prefix}${live.reason}`, live);
 }
 
 /**
@@ -56,9 +71,11 @@ export function dependencyStanding(sink, lease_id, { now = null, sources = [] } 
 }
 
 /**
- * The lease row, refused unless it and every ancestor are ACTIVE, and the
- * work it received from other leases still stands (dependencyStanding). Rows
- * are read checked against the authority log: one that disagrees is not there.
+ * The lease row, refused unless it and every ancestor are ACTIVE, none is
+ * stamped with a catalog row an operator withdrew after it was minted
+ * (row_withdrawn, with the withdrawal and the lease it ended), and the work it
+ * received from other leases still stands (dependencyStanding). Rows are
+ * read checked against the authority log: one that disagrees is not there.
  * With `now`, each one's deadline is also checked against it, so a lease
  * past its expiry that the sweep has not yet marked EXPIRED is refused too.
  */
@@ -70,6 +87,10 @@ export function liveLease(sink, lease_id, { now = null } = {}) {
   if (!row) return { ok: false, reason: "unknown_lease", row: null };
   let at = row;
   for (let depth = 0; ; depth += 1) {
+    // Before its state: a lease that ended with its turn is still one the
+    // withdrawal stopped, and what outlives a turn (a confirmed mail) must see it.
+    const withdrawn = store.withdrawnLease?.(at.lease_id) ?? null;
+    if (withdrawn) return { ok: false, reason: "row_withdrawn", row, withdrawal: withdrawalNamed(withdrawn, at.lease_id) };
     if (at.state !== LEASE_STATE.ACTIVE) {
       return { ok: false, reason: at === row ? "lease_not_active" : "parent_not_active", row };
     }
@@ -178,7 +199,7 @@ export function redeemReceipt(
     const bound = DIGEST.test(String(handle.fingerprint ?? "")) ? handle.fingerprint : null;
     if (bound && argv !== bound) return refuse("command_mismatch");
     const live = liveLease(sink, lid);
-    if (!live.ok) return refuse(live.reason, live);
+    if (!live.ok) return notLive(live);
     if (Number(live.row.lease_epoch) !== Number(handle.lease_epoch)) return refuse("stale_epoch");
     if (!entitledPolicyDigests(live.row, env).has(digest)) return refuse("policy_not_entitled");
     if (!sink.redeemReceiptNested({ command_id: cid, policy_digest: digest, at: now })) {
@@ -225,7 +246,7 @@ export function redeemHarness(
     if (!(now - Number(handle.created_at) <= ttlS)) return refuse("receipt_expired");
     if (handle.fingerprint !== digest) return refuse("harness_mismatch");
     const live = liveLease(sink, handle.lease_id);
-    if (!live.ok) return refuse(live.reason, live);
+    if (!live.ok) return notLive(live);
     if (Number(live.row.lease_epoch) !== Number(handle.lease_epoch)) return refuse("stale_epoch");
     if (!sink.redeemReceiptNested({ command_id: cid, policy_digest: digest, at: now })) {
       return refuse("receipt_spent");
@@ -277,7 +298,7 @@ export function redeemService(
     if (handle.lease_id !== lid) return refuse("wrong_lease");
     if (handle.fingerprint !== digest) return refuse("service_mismatch");
     const live = liveLease(sink, lid);
-    if (!live.ok) return refuse(live.reason, live);
+    if (!live.ok) return notLive(live);
     if (Number(live.row.lease_epoch) !== Number(handle.lease_epoch)) return refuse("stale_epoch");
     if (!egressHasAudience(live.row.egress, SERVICES_AUDIENCE)) return refuse("no_services_egress");
     if (!entitledPolicyDigests(live.row, env).has(policy)) return refuse("policy_not_entitled");
@@ -320,7 +341,7 @@ export function attachTerminal(sink, { session, lease_id, uid, sandbox_id, rows,
   }
   const out = sink.runInWriteTx(() => {
     const live = liveLease(sink, lid);
-    if (!live.ok) return refuse(live.reason, live);
+    if (!live.ok) return notLive(live);
     if (live.row.principal_uid == null || live.row.principal_source !== "kernel") return refuse("owner_not_kernel_named");
     if (Number(live.row.principal_uid) !== uid) return refuse("not_the_owner");
     sink.insertEvent({
@@ -344,7 +365,7 @@ export function checkTerminal(sink, { lease_id, lease_epoch } = {}) {
   const lid = typeof lease_id === "string" ? safeLeaseId(lease_id) : null;
   if (!lid) return refuse("invalid_attach");
   const live = liveLease(sink, lid);
-  if (!live.ok) return refuse(live.reason, live);
+  if (!live.ok) return notLive(live);
   if (Number(live.row.lease_epoch) !== Number(lease_epoch)) return refuse("stale_epoch");
   return { ok: true, reason: null };
 }
@@ -401,7 +422,7 @@ export function checkTicket(sink, msg = {}, { now = Date.now() / 1000 } = {}) {
     const handle = sink.receiptHandle(cid);
     if (!handle) return refuse("unknown_receipt");
     const run = liveNow(sink, handle.lease_id, now);
-    if (!run.ok) return { ...refuse(run.reason, run), lease_id: handle.lease_id };
+    if (!run.ok) return { ...notLive(run), lease_id: handle.lease_id };
     if (!egressHasAudience(run.row.egress, "github")) return refuse("no_github_egress");
     const campaign = run.row.campaign_id || run.row.lease_id;
     if (campaign_id != null && campaign_id !== campaign) return refuse("wrong_campaign");
@@ -411,7 +432,7 @@ export function checkTicket(sink, msg = {}, { now = Date.now() / 1000 } = {}) {
     if (frozen.writer_lease_id === handle.lease_id) return refuse("writer_is_publisher");
     const named = { lease_id: handle.lease_id, writer_lease_id: frozen.writer_lease_id };
     const writer = liveNow(sink, frozen.writer_lease_id, now);
-    if (!writer.ok) return { ...refuse(`writer_${writer.reason}`, writer), ...named };
+    if (!writer.ok) return { ...notLive(writer, "writer_"), ...named };
     return {
       ok: true,
       reason: null,
@@ -462,7 +483,7 @@ export function checkPullRequest(sink, { approval_id, repo, base, head, head_sha
     return refuse("not_what_was_approved");
   }
   const held = liveNow(sink, rec.held_lease_id, now);
-  if (!held.ok) return refuse(held.reason, held);
+  if (!held.ok) return notLive(held);
   const dest = pullRequestDest((held.row.egress ?? []).find((item) => item?.audience === "github"));
   if (!dest.ok) return refuse(dest.reason);
   if (!namesMatch(dest.repo, repo) || dest.base !== base || !pushRefsAllow(dest.refs, head) || head === base) {
@@ -493,7 +514,7 @@ export function checkPersonLease(sink, { lease_id } = {}) {
   const lid = safeLeaseId(lease_id);
   if (!lid) return refuse("invalid_lease");
   const live = liveLease(sink, lid);
-  if (!live.ok) return refuse(live.reason, live);
+  if (!live.ok) return notLive(live);
   if (live.row.parent_lease_id) return refuse("not_a_root");
   if (live.row.principal_source !== "kernel" || !Number.isInteger(live.row.principal_uid)) {
     return refuse("owner_not_kernel_named");
@@ -545,9 +566,9 @@ function grantLeasesLive(sink, grant, now, { turnOver = false } = {}) {
     return { ok: true };
   };
   const publisher = holds(grant.publish_lease_id);
-  if (!publisher.ok) return { ...refuse(publisher.reason, publisher), ...named };
+  if (!publisher.ok) return { ...notLive(publisher), ...named };
   const writer = holds(grant.writer_lease_id);
-  if (!writer.ok) return { ...refuse(`writer_${writer.reason}`, writer), ...named };
+  if (!writer.ok) return { ...notLive(writer, "writer_"), ...named };
   return { ok: true, reason: null, ...named, leases: [grant.publish_lease_id, grant.writer_lease_id], ...(ended.length ? { turn_over: ended } : {}) };
 }
 

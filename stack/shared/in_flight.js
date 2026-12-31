@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 // Process-local in-flight AXIS/sandbox execs, killed when their lease expires
-// or is stopped (startStopWatcher, an approver's stop). Completing, or ending
+// or is stopped (startStopWatcher, an approver's stop, a withdrawal of its
+// catalog row). Completing, or ending
 // as work ends, does not kill. Scoped by lease_id / campaign_id (the work root).
 // Not a grant. Not a second authority store.
 
@@ -50,8 +51,8 @@ export function inFlightCount() {
 /**
  * Each tick: persist EXPIRED for due rows where this process holds the ledger
  * (expireDueAll), then kill the in-flight execs whose lease, or a lease above
- * it, expired or was stopped (stoppedAmong, which the broker answers when it
- * holds the ledger). A lease that ended as work ends is not stopped: its exec
+ * it, expired, was stopped or had its catalog row withdrawn (stoppedAmong,
+ * which the broker answers when it holds the ledger). A lease that ended as work ends is not stopped: its exec
  * finishes, and its next effect is refused. Interval is unref'd so tests can
  * exit. getAuth may return null after close.
  */

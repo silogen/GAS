@@ -17,6 +17,7 @@ import Database from "better-sqlite3";
 import { checkMailGrant, checkSqlGrant, checkTicket } from "./checks.js";
 import { brokerChecker, brokerCheckerFromEnv } from "./client.js";
 import { requestOnce } from "./protocol.js";
+import { restoreRow, withdrawRow } from "./row_withdrawal.js";
 import { startBroker } from "./server.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
 import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
@@ -33,7 +34,7 @@ import {
   retireTurnCone,
 } from "../gateway/tool_plane/broker.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
-import { egressDestDigest } from "../shared/catalog.js";
+import { egressDestDigest, loadCatalogFile } from "../shared/catalog.js";
 import { applyMail } from "../shared/effect_mail.js";
 import { applySql } from "../shared/effect_sql.js";
 import { MAIL_STATES, mailApplierConfirm, mailEffectId, startFakeSmtp, startMailApplier } from "../shared/mail_applier.js";
@@ -645,6 +646,27 @@ test("a confirmed mail whose lease received work stopped since is canceled, and 
   assert.equal(recordLeaseDependencies(b.sink, { lease_id: g.publisher.lease_id, sources: [{ lease_id: fix.lease_id }] }).ok, true);
   const mail = await a.send(g, { confirmed: () => retireLeaseCone(b.sink, fix.lease_id) });
   assert.deepEqual([mail.reason, mail.status, a.smtp.messages.length], ["dependency_not_active", MAIL_STATES.canceled, 0], "a stop does not change");
+});
+
+test("a confirmed mail whose row is withdrawn after its turn was over is canceled, the publisher's row or the writer's, also once restored", async (t) => {
+  const b = await brokerHere(t);
+  const a = await appliersHere(t, { socketPath: b.proxySocket, sql: SQL, mail: MAIL });
+  const loaded = loadCatalogFile(CATALOG);
+  const why = { reason: "credential leak suspected", approver: "ops" };
+  for (const [label, reason] of [["ShipMail", "row_withdrawn"], ["Build", "writer_row_withdrawn"]]) {
+    const g = mailGrant(b.sink, `s-mail-${label}`);
+    const mail = await a.send(g, {
+      confirmed: () => {
+        for (const lease of [g.publisher, g.writer]) retireTurnCone(b.sink, lease.lease_id, [], { over: true });
+        assert.equal(checkMailGrant(b.sink, g.ask).ok, true, "a turn that is over stops nothing");
+        assert.equal(withdrawRow(b.sink, { label, ...why }, { loaded }).ok, true);
+      },
+    });
+    assert.deepEqual([mail.reason, mail.status, a.smtp.messages.length], [reason, MAIL_STATES.canceled, 0], label);
+    assert.equal(b.checked().at(-1).withdrawal.label, label);
+    assert.equal(restoreRow(b.sink, { label, ...why }).ok, true);
+    assert.equal(checkMailGrant(b.sink, g.ask).reason, reason, "a restore does not bring the lease back");
+  }
 });
 
 test("a push ticket checked again at the hop sees a lease revoked since it was issued", async (t) => {

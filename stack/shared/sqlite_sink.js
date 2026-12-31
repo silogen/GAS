@@ -876,6 +876,7 @@ export class SqliteSink {
     walked_depth,
     reached_root,
     dependency = null,
+    withdrawal = null,
   }) {
     this.insertEvent({
       event: "axis.publish_grant",
@@ -890,6 +891,7 @@ export class SqliteSink {
       admission: {
         decision: "refuse",
         reason,
+        ...(withdrawal ? { withdrawal } : {}),
       },
     });
     return {
@@ -899,7 +901,16 @@ export class SqliteSink {
       walked_depth: walked_depth ?? null,
       reached_root: reached_root ?? null,
       ...(dependency ? { dependency } : {}),
+      ...(withdrawal ? { withdrawal } : {}),
     };
+  }
+
+  // The withdrawal that ends `lease_id` or a lease above it, as a refusal names it.
+  #withdrawnChain(lease_id) {
+    const hit = this.#leases?.withdrawnChain?.(lease_id) ?? null;
+    if (!hit) return null;
+    const w = hit.withdrawal;
+    return { label: w.label, withdrawal_id: w.withdrawal_id, withdrawn_lease_id: hit.lease_id, withdrawn_at: w.time ?? null };
   }
 
   #recordPublishGrantInner(grant) {
@@ -975,6 +986,14 @@ export class SqliteSink {
       !credential_handle
     ) {
       return { ok: false, reason: "invalid_grant", grant: null };
+    }
+    // The row-live conjunct, for the publisher and the writer: before a
+    // replay too, so a grant recorded before the withdrawal is not handed back.
+    for (const [lease_id, prefix] of [[publish_lease_id, ""], [writer_lease_id, "writer_"]]) {
+      const withdrawal = this.#withdrawnChain(lease_id);
+      if (withdrawal) {
+        return this.#refusePublishGrant({ reason: `${prefix}row_withdrawn`, command_id, writer_lease_id, publish_lease_id, withdrawal });
+      }
     }
     const existingCmd = this.publishGrant(command_id);
     if (existingCmd) return { ok: true, reason: "replay", grant: existingCmd };

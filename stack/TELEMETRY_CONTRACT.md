@@ -1586,6 +1586,47 @@ Written by the broker process itself, in the transaction they record:
   `from_parent_lease_id`, `label`, `granted` (the row version it holds),
   `envelope`. The new lease starts from the old one's files
   (`axis.workspace_seed` with `carried: true`).
+- **`axis.row.withdrawn`:** an approver withdrew a catalog row for every
+  session at once (`gas-approve withdraw-row`, `broker/row_withdrawal.js`).
+  Written by the broker with the authority-log record that does it (an
+  `admission` record of kind `row.withdraw` on `lease_id` `row:<label>`).
+  `label`, `withdrawal_id`, `reason`, `approver`, `approver_uid`,
+  `approver_source` (`kernel` in production), `row_digest` (the row's
+  version in force), `signed_row_digest` (its version in the signed catalog,
+  which differs when the catalog file was narrowed since),
+  `authority_version` and `manifest_digest` (the signed
+  manifest it was recorded under, null without one), `catalog_digest`,
+  `requested_at`. From then on every lease stamped with the row and minted
+  before it, and every lease under one, is refused at its next admit,
+  redeem, publish grant, push or fetch ticket, file grant and staging
+  release with `row_withdrawn`, and no lease is minted under the row and no
+  approval of it is recorded, for a turn or an outside tool; an outside tool
+  added under the row before the withdrawal is not granted, also after a
+  restore. No lease row changes and no session is
+  enumerated: each check reads the log in its own write.
+- **`axis.row.restored`:** the withdrawal `withdrawal_id` of `label` was
+  lifted: `by` `approver` (`gas-approve restore-row`: `approver`,
+  `approver_uid`, `approver_source`, `reason`) or `catalog` (a newer signed
+  catalog, at the broker's start, whose manifest version is higher than the
+  one the withdrawal was recorded under and whose row is neither the
+  withdrawal's `row_digest` nor its `signed_row_digest`: `authority_version`, `manifest_digest`, `row_digest` null when
+  removed, `reason`). Leases may be minted under the row again; the leases
+  the withdrawal refused stay refused.
+- **`axis.row.withdrawal_kept`:** at the broker's start, a newer catalog
+  carries a withdrawn row unchanged (as signed or as in force at the
+  withdrawal), so the withdrawal stays: `label`,
+  `withdrawal_id`, `authority_version`, `withdrawn_under`, `row_digest`.
+- **`axis.row.refused`:** a check refused a lease because of a withdrawal.
+  `check` (`admit`, `mint`, `staging`, `receipt.redeem`, `harness.redeem`,
+  `service.redeem`), `reason` (`row_withdrawn`), `label`, `withdrawal_id`,
+  `withdrawn_lease_id` (the lease stamped with the row: the one refused or
+  one above it), `withdrawn_at`, and what was asked: `lease_id` (null on a
+  `mint`, with `parent_lease_id` and `kind`), and `seq`, `campaign_id`,
+  `not_live` (`turn` or `source` on a release), `staging_id` or
+  `command_id` where there is one. Refused publish grants
+  and fetch or push tickets keep their own rows (`axis.publish_grant`,
+  `axis.ticket.checked`), with `admission.withdrawal` or `withdrawal`
+  naming the same.
 - **`axis.policy.changed`:** the ledger's writer found a policy file at a
   version other than the last one it recorded (§17, policy versions).
   `changed` (`{file, from, to}` for each file that moved: `from` null the
@@ -1990,8 +2031,8 @@ from), and:
   `bytes_out` and `status` (by class, `2xx`, `4xx`, ...). Counts since it
   opened.
 - `axis.service_close`: `reason` (`closed`, `lease_ended`: no longer live
-  at the epoch it opened under, or holding work from a lease that was stopped
-  (§12), `lease_released:<why>`: its lease left the sandbox, as at a turn's
+  at the epoch it opened under, under a withdrawn catalog row, or holding work
+  from a lease that was stopped (§12), `lease_released:<why>`: its lease left the sandbox, as at a turn's
   end, or was set aside for a later turn (`set_aside`, §3.16), `tainted`, `idle`, `gateway_closing`),
   `stopped` (the helper stopped it), `opened_at`, `duration_s` and the
   counts.
@@ -2092,9 +2133,10 @@ What happened **after** admission.
 | `workspace_not_seeded` | The turn's lease was not given the work's latest files (`axis.workspace_seed` §3.9 says why: `source_not_synced`, `source_lost`, `source_busy` or `copy_failed`; with `GAS_TURN_STAGING=on`, also `staging_not_brought_up`, §3.9.6), so no call runs on it. `admission.decision` stays `admit`, `admission.reason=workspace_not_seeded`. AXIS never ran. |
 | `principal_mismatch` | The presented lease is another account's work (§3.3.3): its owner the kernel named as another uid than the session acts as, or (a session the kernel named) an asserted owner of another name. Recorded as `axis.lineage.principal_mismatch`. |
 | `lease_revoked` | The lease, or any lease above it, is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
-| `dependency_not_active` | The lease is `ACTIVE`, but it holds work it received from a lease that was stopped (§12, dependencies): a staging bring-up, a seed or carry, or a subagent's delivered changes. `admission.decision=refuse`, `admission.reason=dependency_not_active`. The refusal names the stopped lease: `dependency` on the `axis.toolcall` row, and in what the agent is told. AXIS never ran, and nothing runs on the lease again. |
+| `dependency_not_active` | The lease is `ACTIVE`, but it holds work it received from a lease that was stopped, or whose catalog row was withdrawn, also after that lease ended normally (§12, dependencies): a staging bring-up, a seed or carry, or a subagent's delivered changes. `admission.decision=refuse`, `admission.reason=dependency_not_active`. The refusal names the stopped lease: `dependency` on the `axis.toolcall` row, and in what the agent is told. AXIS never ran, and nothing runs on the lease again. |
 | `dependency_limit` | The lease is `ACTIVE` and no lease whose work it holds was found stopped, but that work reaches more than 1024 leases (§12, dependencies), more than a check walks. `admission.decision=refuse`, `admission.reason=dependency_limit`, and no `dependency`. New work (`AXIS_NEW_WORK`) starts without them. AXIS never ran. |
 | `authority_changed` | The lease, or one above it, no longer fits what is in force (§17, lease stamp): its catalog row was removed or narrowed, now needs an approval it was not minted on, or an outside tool is offered that the turn's lease was not granted with. The writer revoked it (`axis.authority.changed`). The gateway admits again only what no longer fits, under what is in force now, which may ask for approval, and runs the call again once. Leases that still fit carry on. |
+| `row_withdrawn` | The lease, or one above it, is stamped with a catalog row an approver withdrew after it was minted (`axis.row.withdrawn`). Terminal: unlike `authority_changed`, nothing is admitted again and the model is told not to retry; neither a restore nor a new catalog brings the lease back. `admission.withdrawal` names `label`, `withdrawal_id`, `withdrawn_lease_id` and `withdrawn_at`. |
 | `unknown_lease` | Presented lease id is not in STATE. Not a mint. Never upsert. `lease_id` on the refused toolcall is that presented id. `campaign_id` is **NULL** (no derived root). Not `campaign_mismatch`. |
 | `stale_epoch` | G2 fencing: last-granted `expected_epoch` ≠ this node's ledger epoch. Parent revoke is `lease_revoked`, not this. |
 | `cross_lease_state` | Gateway-mediated undeclared share (audience outside the writer's lease cone). Landlock making a path unopenable is **not** this — that stays `allow` + `command_error` / `sandbox_error`. |
@@ -2621,7 +2663,7 @@ or the one whose calls were dropped). `native_commit` carries:
 | `conflicts` | `[{ path, provenance, tool_use_ids }]`: not applied; the view's copy reset to the lease's |
 | `rewinds_refused` | `[{ path, reason }]`: rewinds the policy refused; the view's copy reset to the lease's |
 | `dropped` | `[{ path, tool_use_ids }]`, on a drop only: calls not kept; the view is reset at its next fill |
-| `dropped_because` | on a drop only: `lease_revoked`, `lease_gone` (it left the session sandbox) or `turn_ended` (the next turn's fill came first) |
+| `dropped_because` | on a drop only: `lease_revoked`, `lease_gone` (it left the session sandbox), `row_withdrawn` (its catalog row was withdrawn) or `turn_ended` (the next turn's fill came first) |
 | `lease_id` | the lease written, or whose calls were dropped |
 | `apply_refused` | on a refused apply only: why AXIS (or the lease's policy, when none passes its pin) refused writing the changes into the lease. Every change had been judged first, so this is a fault in GAS: nothing applied, the session stopped, every later request refused with the reason |
 | `baseline` | paths taken as the harness's own, never applied (the native baseline beside the catalog; `axis.session_start` `native_file_tools`) |
@@ -2751,7 +2793,8 @@ written before this have no links; §8.1's keys hold in both.
 Not linked by span, only by key (§8.1): the session a resumed one continues
 (the earlier session is in another process, so its spans are not in memory),
 the rows only the broker writes (`axis.authority.changed`,
-`axis.authority.carried`, `axis.approval.recorded`, `axis.approval.used`: no
+`axis.authority.carried`, `axis.approval.recorded`, `axis.approval.used`,
+`axis.row.*`: no
 session, no trace; they name the lease; a gateway on its own ledger, with no
 broker, writes them in its place), and `axis.taint` (it names the result by digest). An effect
 that lands outside GAS (a file the developer's tools change in the checkout
@@ -2764,7 +2807,7 @@ Every event belongs to one layer (`shared/trace_layers.js`):
 | Layer | What it holds | Events |
 |---|---|---|
 | `work` | what the agent did | `llm.*`, `axis.session_start`, `axis.session_end`, `axis.toolcall` and its intent, the outside, fetch, search, pull request, registry and subagent rows, `axis.plan`, `axis.project_*`, `axis.sandbox_*`, `axis.staging.*`, `axis.service_*`, `axis.service.intent`, `axis.workspace_seed`, `axis.harness.conversation`, `axis.harness.intent`, `axis.gateway.layout`, `claude_code.pretooluse` |
-| `authority` | what it was allowed to do, and every change to that | `axis.approval.*`, `axis.authority.*`, `axis.lineage.*`, `axis.policy*`, `axis.turn_end`, `axis.turn_lease_kept`, `axis.taint`, `axis.catalog.admit`, `axis.model_auth_denied`, `axis.session_door`, `axis.publish_grant`, `axis.ticket.checked`, `axis.receipt.redeemed`, `axis.harness.redeemed`, `axis.service.redeemed`, `axis.terminal.*`, `axis.desk_mcp`; in the graph, every lease (§8.4) and a session with no work rows (a policy probe's) |
+| `authority` | what it was allowed to do, and every change to that | `axis.approval.*`, `axis.authority.*`, `axis.row.*`, `axis.lineage.*`, `axis.policy*`, `axis.turn_end`, `axis.turn_lease_kept`, `axis.taint`, `axis.catalog.admit`, `axis.model_auth_denied`, `axis.session_door`, `axis.publish_grant`, `axis.ticket.checked`, `axis.receipt.redeemed`, `axis.harness.redeemed`, `axis.service.redeemed`, `axis.terminal.*`, `axis.desk_mcp`; in the graph, every lease (§8.4) and a session with no work rows (a policy probe's) |
 | `ledger` | the record's own integrity | `axis.ledger.*`, `broker.*` |
 
 A row of the authority or ledger layer may link to a work row (an approval to
@@ -3297,10 +3340,12 @@ its own.
 it asks each second which of their leases is stopped (`stoppedAmong`; the
 broker's `lease.stopped`, which only reads, when the broker holds the ledger):
 a lease, or a lease above it, that is `EXPIRED`, `ACTIVE` or `COMPLETING`
-past its expiry, or revoked by a stop. It kills those commands, which end
+past its expiry, revoked by a stop, or ended by a withdrawal of its catalog
+row (`axis.row.withdrawn`), also when its work ended first or the row was
+restored since. It kills those commands, which end
 `timed_out`; in the session sandbox only once the runner has killed their
 processes (`request cancelled`), or as a refused `timeout` with
-`executionUnknown` when the helper does not confirm that in 15 s. A lease that completed or ended as work ends is not stopped: its
+`executionUnknown` when the helper does not confirm that in 15 s. Any other lease that completed or ended as work ends is not stopped: its
 command finishes within its timeout, and the lease's next check refuses.
 
 **Dependencies.** When one lease receives another lease's output through a

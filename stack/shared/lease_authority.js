@@ -40,12 +40,15 @@ import {
   AuthorityFold,
   DEPENDS_KIND,
   L4_TYPE,
+  ROW_KIND,
   authorityLogStarted,
   bindAuthorityLog,
   grantApplyDigest,
   grantDigest,
   l4TypeForLeaseOp,
   migrateAuthorityLog,
+  rowRecordId,
+  stampLabel,
   startAuthorityLog,
 } from "./authority_log.js";
 
@@ -84,6 +87,7 @@ export const LEASE_CODE = {
   conflicting_intent: "conflicting_intent",
   state_mismatch: "state_mismatch",
   principal_mismatch: "principal_mismatch",
+  row_withdrawn: "row_withdrawn",
 };
 
 /** An approved plan's digest, as an execution lease carries it. */
@@ -262,6 +266,7 @@ function fail(code, extra = {}) {
     error: extra.error ?? code,
     candidates: extra.candidates ?? null,
     ...(extra.stopped_lease_id ? { stopped_lease_id: extra.stopped_lease_id } : {}),
+    ...(extra.withdrawal ? { withdrawal: extra.withdrawal } : {}),
   };
 }
 
@@ -1106,6 +1111,91 @@ export class LeaseAuthority {
     });
   }
 
+  /**
+   * Withdraw catalog row `label` for every session at once: one admission
+   * record, read back by withdrawnLease and rowWithdrawal. Run inside the
+   * caller's write transaction. A row already withdrawn is refused unless
+   * this is the same withdrawal again (a replay).
+   * @returns {{ ok: boolean, reason: string|null, withdrawal: object|null }}
+   */
+  withdrawRow({ label, withdrawal_id, ...fields }) {
+    if (this.#startBroken) return { ok: false, reason: "store_unavailable", withdrawal: null };
+    const fold = this.#fold.sync(this.#db);
+    if (fold.broken) return { ok: false, reason: "store_unavailable", withdrawal: null };
+    const now = fold.rowWithdrawal(label);
+    if (now) return now.withdrawal_id === withdrawal_id ? { ok: true, reason: "replay", withdrawal: now } : { ok: false, reason: "already_withdrawn", withdrawal: now };
+    this.#log.append({
+      type: L4_TYPE.admission,
+      lease_id: rowRecordId(label),
+      payload: { kind: ROW_KIND.withdraw, label, withdrawal_id, ...fields },
+    });
+    return { ok: true, reason: null, withdrawal: this.#fold.sync(this.#db).rowWithdrawal(label) };
+  }
+
+  /**
+   * Lift the withdrawal of `label` in force, named by `withdrawal_id`, so
+   * leases may be minted under the row again. Leases it ended stay ended.
+   * @returns {{ ok: boolean, reason: string|null, withdrawal: object|null }}
+   */
+  restoreRow({ label, withdrawal_id, ...fields }) {
+    if (this.#startBroken) return { ok: false, reason: "store_unavailable", withdrawal: null };
+    const fold = this.#fold.sync(this.#db);
+    if (fold.broken) return { ok: false, reason: "store_unavailable", withdrawal: null };
+    const now = fold.rowWithdrawal(label);
+    if (!now) return { ok: false, reason: "not_withdrawn", withdrawal: null };
+    if (withdrawal_id && withdrawal_id !== now.withdrawal_id) return { ok: false, reason: "not_the_withdrawal", withdrawal: now };
+    this.#log.append({
+      type: L4_TYPE.admission,
+      lease_id: rowRecordId(label),
+      payload: { kind: ROW_KIND.restore, label, withdrawal_id: now.withdrawal_id, ...fields },
+    });
+    return { ok: true, reason: null, withdrawal: { ...now, restored: { withdrawal_id: now.withdrawal_id, ...fields } } };
+  }
+
+  // The withdrawal a mint stamped `authority_epoch` under `parent_lease_id` would break, as a refusal names it.
+  #mintWithdrawn(authority_epoch, parent_lease_id) {
+    if (this.#startBroken) return null;
+    const fold = this.#fold.sync(this.#db);
+    const label = stampLabel(authority_epoch);
+    const own = label ? fold.rowWithdrawal(label) : null;
+    if (own) return { label: own.label, withdrawal_id: own.withdrawal_id, withdrawn_lease_id: null, withdrawn_at: own.time ?? null };
+    const above = parent_lease_id ? fold.withdrawnChain(parent_lease_id) : null;
+    return above
+      ? { label: above.withdrawal.label, withdrawal_id: above.withdrawal.withdrawal_id, withdrawn_lease_id: above.lease_id, withdrawn_at: above.withdrawal.time ?? null }
+      : null;
+  }
+
+  /** The withdrawal of `label` in force, or null; null too when the log cannot be read (callers refuse on that separately). */
+  rowWithdrawal(label) {
+    if (this.#startBroken) return null;
+    return this.#fold.sync(this.#db).rowWithdrawal(label);
+  }
+
+  /** The last withdrawal of `label` recorded at `at` or after, restored since or not, or null. */
+  rowWithdrawnSince(label, at) {
+    if (this.#startBroken) return null;
+    return this.#fold.sync(this.#db).rowWithdrawnSince(label, at);
+  }
+
+  /** Every row withdrawal in force; null when the log cannot be read. */
+  rowWithdrawals() {
+    if (this.#startBroken) return null;
+    const fold = this.#fold.sync(this.#db);
+    return fold.broken ? null : fold.rowWithdrawals();
+  }
+
+  /** The withdrawal that ended `lease_id` (AuthorityFold.withdrawnLease), or null. */
+  withdrawnLease(lease_id) {
+    if (this.#startBroken) return null;
+    return this.#fold.sync(this.#db).withdrawnLease(lease_id);
+  }
+
+  /** The nearest lease from `lease_id` up that a withdrawal ended, and the withdrawal, or null. */
+  withdrawnChain(lease_id) {
+    if (this.#startBroken) return null;
+    return this.#fold.sync(this.#db).withdrawnChain(lease_id);
+  }
+
   /** Every leases row (and the given grant rows) against the log. */
   integrityReport({ grantRows = [] } = {}) {
     const mismatches = [];
@@ -1280,8 +1370,10 @@ export class LeaseAuthority {
 
   /**
    * Of `lease_ids`, those whose running calls a stop ends now: the lease, or a
-   * lease above it, is past its deadline or was stopped (revoked, and not
-   * endedNormally). A lease that ended as work ends, completed, or that the
+   * lease above it, is past its deadline, was stopped (revoked, and not
+   * endedNormally), or is one a withdrawal of its catalog row ended
+   * (withdrawnLease), also when its work ended first or the row was restored
+   * since. Any other lease that ended as work ends, completed, or that the
    * ledger does not hold is left to finish: its next effect asks again.
    */
   stoppedAmong(lease_ids) {
@@ -1291,7 +1383,8 @@ export class LeaseAuthority {
     const stopped = (row) =>
       row.state === LEASE_STATE.EXPIRED ||
       (live.includes(row.state) && row.expiry != null && now >= row.expiry) ||
-      ([LEASE_STATE.DRAINING, LEASE_STATE.REVOKED].includes(row.state) && !this.endedNormally(row.lease_id));
+      ([LEASE_STATE.DRAINING, LEASE_STATE.REVOKED].includes(row.state) && !this.endedNormally(row.lease_id)) ||
+      Boolean(this.withdrawnLease(row.lease_id));
     const walk = (lease_id) => {
       const path = [];
       let hit = false;
@@ -1327,7 +1420,9 @@ export class LeaseAuthority {
    * Whether the work `lease_id` received from other leases still stands. The
    * leases it and every lease above it depend on, each lease above those,
    * and whatever those depend on in turn, must each be ACTIVE (and, with
-   * `now`, not past its deadline) or have ended normally (endedNormally). The
+   * `now`, not past its deadline) or have ended normally (endedNormally), and
+   * none may be one a withdrawal of its catalog row ended (withdrawnLease),
+   * also when its turn ended before the withdrawal, or the row was restored since. The
    * first one that was stopped refuses: dependency_not_active, naming it in
    * `dependency`. Edges run one way, so a lease's dependents never affect it;
    * a cycle ends the walk. A walk past MAX_DEPENDENCIES leases refuses as
@@ -1361,6 +1456,7 @@ export class LeaseAuthority {
         if (!row || depth > MAX_DEPENDENCY_CHAIN) return stopped(row?.lease_id ?? id);
         if (checked.has(row.lease_id)) break;
         const active = row.state === LEASE_STATE.ACTIVE && !(now != null && row.expiry != null && Number(row.expiry) <= now);
+        if (this.withdrawnLease(row.lease_id)) return stopped(row.lease_id);
         if (!active && !this.endedNormally(row.lease_id)) return stopped(row.lease_id);
         if (!follow(row.lease_id)) return stopped(row.lease_id);
         checked.add(row.lease_id);
@@ -1550,6 +1646,11 @@ export class LeaseAuthority {
         lease: existing,
         error: "lease_id already exists; mint is not INSERT OR IGNORE",
       });
+    }
+    // Nothing is minted under a withdrawn row, nor under a lease one ended.
+    const withdrawn = this.#mintWithdrawn(cmd.authority_epoch, parent_lease_id);
+    if (withdrawn) {
+      return fail(LEASE_CODE.row_withdrawn, { error: `catalog row ${withdrawn.label} is withdrawn (${withdrawn.withdrawal_id})`, withdrawal: withdrawn });
     }
     let campaign_id = lease_id;
     let parent = null;
