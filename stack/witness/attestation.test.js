@@ -11,8 +11,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { WitnessStore } from "./store.js";
-import { acceptCheckpoint, enroll } from "./core.js";
-import { Challenges, NONCE_TTL_S, confirmAk, enrollAk, pinMeasurements } from "./attestation.js";
+import { acceptChallenge, acceptCheckpoint, enroll, revokeKey } from "./core.js";
+import { CHALLENGE_SKEW_S, Challenges, NONCE_TTL_S, confirmAk, enrollAk, pinMeasurements } from "./attestation.js";
 import { ANCHORS_KIND, MANIFEST_KIND, signManifest } from "../shared/authority_manifest.js";
 import { CHECKPOINT_KIND, checkpointBytes, checkpointHash, cosignatureOk } from "../shared/ledger_checkpoint.js";
 import { SoftwareSigner, writeSoftwareKey } from "../shared/ledger_signer.js";
@@ -55,6 +55,12 @@ function startEvents(gen, { code = PINS.code, catalog = CATALOG, evidence }) {
     { gen, component: "axis_policy", digest: PINS.axis_policy },
     { gen, component: "lease_limits", digest: PINS.lease_limits },
   ];
+}
+
+/** What a checkpoint made at the end of `events` names. */
+function madeAt(events) {
+  const gen = events.at(-1).gen;
+  return { gen, pcr_value: replayPcr(events).toString("hex"), components: Object.fromEntries(events.filter((e) => e.gen === gen).map((e) => [e.component, e.digest])) };
 }
 
 async function setup(fn) {
@@ -102,7 +108,7 @@ async function submit(store, signer, b, attestation, challenges, now = 2000) {
 test("an attested checkpoint is cosigned with its measurements in the statement", async () => {
   await setup(async ({ store, signer, ak, auth, challenges }) => {
     const keyId = pinAll(store, ak, auth);
-    const b = body(signer, 1);
+    const b = { ...body(signer, 1), measured: madeAt(startEvents(1, auth)) };
     const { nonce } = challenges.issue(LEDGER, 2000);
     const out = await submit(store, signer, b, quoteFor(ak, keyId, { nonce, bodyHash: checkpointHash(b), events: startEvents(1, auth) }), challenges);
     assert.equal(out.status, 200, JSON.stringify(out.json));
@@ -119,9 +125,9 @@ test("an attested checkpoint is cosigned with its measurements in the statement"
 test("each way a quote can be wrong is refused with its own reason", async () => {
   await setup(async ({ store, signer, ak, auth, challenges }) => {
     const keyId = pinAll(store, ak, auth);
-    const b = body(signer, 1);
-    const h = checkpointHash(b);
     const events = startEvents(1, auth);
+    const b = { ...body(signer, 1), measured: madeAt(events) };
+    const h = checkpointHash(b);
     const fresh = () => challenges.issue(LEDGER, 2000).nonce;
     const reason = async (att) => (await submit(store, signer, b, att, challenges)).alarm?.alarm ?? "accepted";
 
@@ -159,10 +165,10 @@ test("each way a quote can be wrong is refused with its own reason", async () =>
 test("a catalog change is accepted when the catalog key signed it, refused when it did not", async () => {
   await setup(async ({ store, signer, ak, auth, challenges }) => {
     const keyId = pinAll(store, ak, auth);
-    const b = body(signer, 1);
-    const h = checkpointHash(b);
     const v8 = digest("catalog v8");
     const events = [...startEvents(1, auth), ...startEvents(2, { catalog: v8, evidence: auth.signed(v8) })];
+    const b = { ...body(signer, 1), measured: madeAt(events) };
+    const h = checkpointHash(b);
     const ok = await submit(store, signer, b, quoteFor(ak, keyId, { nonce: challenges.issue(LEDGER, 2000).nonce, bodyHash: h, events }), challenges);
     assert.equal(ok.status, 200, JSON.stringify(ok.json));
     assert.equal(ok.json.witnessed.statement.attestation.generation, 2);
@@ -236,7 +242,76 @@ test("enroll-ak refuses a key that is not a restricted TPM signer, or before the
     assert.throws(() => enrollAk(store, { ledgerId: LEDGER, akPublic: encodeEccPublic(ak.publicKey, 0x40000 | 0x2), by: "it" }), /lacks/);
     assert.throws(() => enrollAk(store, { ledgerId: "NOPE", akPublic: encodeEccPublic(ak.publicKey), by: "it" }), /not enrolled/);
     assert.throws(() => enrollAk(store, { ledgerId: LEDGER, akPublic: encodeEccPublic(ak.publicKey), by: "it", pcr: 7 }), /0-7/);
+    for (const pcr of [16, 23]) assert.throws(() => enrollAk(store, { ledgerId: LEDGER, akPublic: encodeEccPublic(ak.publicKey), by: "it", pcr }), /8 to 15/);
     assert.throws(() => confirmAk(store, { ledgerId: LEDGER, secretHex: "00", by: "it" }), /enroll-ak first/);
     assert.throws(() => pinMeasurements(store, { ledgerId: LEDGER, code: ["sha256:nothex"], by: "it" }), /not sha256/);
+  });
+});
+
+test("a quote vouches for the checkpoints its log passes through; one made in an earlier boot is cosigned as unattested, with an alarm", async () => {
+  await setup(async ({ store, signer, ak, auth, challenges }) => {
+    const keyId = pinAll(store, ak, auth);
+    let prev = null;
+    let seq = 0;
+    const send = async (measured, events) => {
+      seq += 1;
+      const b = { ...body(signer, seq), prev, ...(measured ? { measured } : {}) };
+      const out = await submit(store, signer, b, quoteFor(ak, keyId, { nonce: challenges.issue(LEDGER, 2000).nonce, bodyHash: checkpointHash(b), events }), challenges);
+      assert.equal(out.status, 200, JSON.stringify(out.json));
+      prev = checkpointHash(b);
+      return { s: out.json.witnessed.statement.attestation, alarm: out.alarm?.alarm ?? null };
+    };
+    const first = startEvents(1, auth);
+    const v8 = digest("catalog v8");
+    const boot = [...first, ...startEvents(2, { catalog: v8, evidence: auth.signed(v8) })];
+    // Made under start 1, sent after start 2 of the same boot.
+    const earlier = await send(madeAt(first), boot);
+    assert.deepEqual([earlier.s.status, earlier.s.generation, earlier.s.measurements.catalog, earlier.alarm], ["attested", 1, CATALOG, null]);
+
+    // The desk rebooted and starts clean: what it made under other limits stays that.
+    const loose = first.map((e) => (e.component === "lease_limits" ? { ...e, digest: digest("loose limits") } : e));
+    const bad = await send(madeAt(loose), first);
+    assert.equal(bad.s.status, "unattested");
+    assert.match(bad.s.reason, /earlier boot under lease_limits sha256:\w{64}, not pinned/);
+    assert.equal(bad.s.measurements, undefined);
+    assert.equal(bad.alarm, "made_unattested");
+    assert.equal((await send(madeAt(loose), first)).alarm, null, "one alarm for the run");
+
+    const pinnedEarlier = await send(madeAt(boot), first);
+    assert.deepEqual([pinnedEarlier.s.status, pinnedEarlier.alarm], ["unattested", "made_unattested"]);
+    assert.match(pinnedEarlier.s.reason, /earlier boot, which this quote does not cover/);
+    assert.match((await send(null, first)).s.reason, /does not say what it was made under/);
+    const lying = madeAt(first);
+    lying.components.lease_limits = digest("loose limits");
+    assert.match((await send(lying, first)).s.reason, /names another lease_limits/);
+    assert.equal((await send(madeAt(first), first)).s.status, "attested");
+  });
+});
+
+test("a nonce goes only to a request the desk signed, once and near its time, so no one else can use them up", async () => {
+  await setup(async ({ store, signer, dir }) => {
+    const challenges = new Challenges();
+    const ask = async (over = {}, { by = signer, now = 2000 } = {}) => {
+      const request = { kind: "gas.ledger.challenge", ledger_id: LEDGER, key_id: signer.keyId, id: "r1", time: 2000, ...over };
+      const payload = { request, signature: await by.sign(checkpointBytes(request)) };
+      const out = acceptChallenge(store, LEDGER, payload, { now, challenges });
+      return out.json.nonce ?? out.json.alarm;
+    };
+    const nonce = await ask();
+    assert.match(nonce, /^[0-9a-f]{64}$/);
+    writeSoftwareKey(join(dir, "other.key"));
+    const other = new SoftwareSigner({ keyFile: join(dir, "other.key") });
+    for (let i = 0; i < 40; i += 1) {
+      assert.equal(await ask({ id: `x${i}` }, { by: other }), "challenge_unsigned");
+      assert.equal(acceptChallenge(store, LEDGER, i % 2 ? {} : null, { now: 2000, challenges }).json.alarm, "challenge_unsigned");
+      assert.equal(await ask(), "challenge_replayed");
+    }
+    assert.equal(challenges.take(LEDGER, nonce, 2001), "ok", "the desk's nonce is still there");
+    assert.equal(await ask({ id: "r2", ledger_id: "LEDGER-B" }), "challenge_unsigned");
+    assert.equal(await ask({ id: "r3" }, { now: 2000 + CHALLENGE_SKEW_S + 1 }), "challenge_time");
+    assert.equal(await ask({ id: "r4", key_id: other.keyId }), "unknown_key");
+    revokeKey(store, { ledgerId: LEDGER, keyId: signer.keyId, by: "it", reason: "TPM cleared" });
+    assert.equal(await ask({ id: "r5" }), "revoked_key");
+    assert.equal(acceptChallenge(store, "NOPE", {}, { now: 2000, challenges }).json.alarm, "not_enrolled");
   });
 });

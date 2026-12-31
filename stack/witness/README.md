@@ -142,7 +142,7 @@ and records them in the ledger (`broker.attestation.measured`):
 |---|---|
 | `code` | SHA-256 of the `sha256sum` listing, paths byte-sorted, of every file the broker and gateway load under `stack/` (`approver broker gateway isolation_sandbox/client mcp_launcher scripts shared package.json package-lock.json`), as the release lists its files in `SHA256SUMS`. `scripts/attestation_pins.mjs` prints it for a tree. |
 | `catalog` | the catalog file in force, sent with the authority manifest that signs it |
-| `axis_policy` | the three envelope policies and `axis-capabilities.yaml`, as one digest over their digests |
+| `axis_policy` | the three envelope policies, `axis-capabilities.yaml` and the admission rules (`ADMISSION_RULES`, else `platforms/halo/admission-rules.yaml`), as one digest over their digests |
 | `lease_limits` | `lease-limits.yaml` |
 
 Each extension is `SHA-256(canonical {v, gen, component, digest})`, and the
@@ -160,10 +160,18 @@ command line, unified kernel images and shim. systemd uses 15 only in
 unified-kernel-image setups that measure a machine identity, which Halo does
 not use. If something else has extended PCR 15, the broker's log does not
 replay to it, and the broker refuses to start in production rather than share
-the register.
+the register. `GAS_ATTEST_PCR` and `enroll-ak --pcr` take 8 to 15 only.
 
-**Each checkpoint.** The broker asks the witness for a nonce
-(`POST /v1/ledgers/:id/challenge`) and has the TPM quote PCR 15 with the AK,
+An extend the TPM refused leaves no line in `attest-events.jsonl`: after a
+failed one the broker reads the PCR to see whether the TPM took it. A last
+line cut short is dropped, and after a reboot the log starts over.
+
+**Each checkpoint.** A checkpoint names what the broker ran under when it was
+made: `measured: { gen, pcr_value, components }`. To send it, the broker asks
+the witness for a nonce (`POST /v1/ledgers/:id/challenge`), in a request
+signed with the ledger key, so no one else can use the desk's nonces up; the
+desk's clock must be within 5 minutes of the witness's. It then has the TPM
+quote PCR 15 with the AK,
 over qualifying data `SHA-256("gas-attest/1\n" || nonce || body_hash)`. It
 sends the quote, its signature and the event log with the checkpoint. The
 witness cosigns only if the quote verifies under the pinned AK, the nonce is
@@ -178,16 +186,33 @@ ak_key_id, pcr, pcr_value, reset_count, generation, measurements,
 catalog_manifest }`, or `{ status: "unattested", reason }` for a ledger with
 no AK pinned.
 
+**A checkpoint sent later.** A quote shows this boot only. A checkpoint is
+attested when the quoted event log passes through the `pcr_value` it names,
+with the same components, and `generation` and `measurements` are those it was
+made under. One made before the last reboot is cosigned, so the desk can go
+on, but as `unattested` with the reason, and the witness records
+`made_unattested`. That holds for every checkpoint left unsent across a
+reboot, also one made under pinned files while the witness was offline: the
+TPM no longer shows it. So does one made while the TPM did not answer, which
+names no `measured`. `ledger_checkpoint.mjs verify --require-attested` fails
+for such a ledger from then on. It passes only when every checkpoint is
+attested, by cosignatures checked under `LEDGER_WITNESS_PUBKEY_FILE`; one not
+witnessed yet, or no checkpoint at all, fails it.
+
+A witness from before attested checkpoints has no `/challenge`. The desk then
+says so in its log and as `axis.ledger.witness_unreachable`, and its
+checkpoints wait until the witness is upgraded: upgrade the witness first.
+
 **Enrolling** (after `enroll`), in this order, since the witness judges every
 checkpoint against the pins the moment an AK is pinned and `enroll-ak`
 refuses before them:
 
 ```bash
 # desk: the AK, made under the TPM's endorsement key (EK)
-sudo bash platforms/halo/install_attestation_key.sh gas-broker   # /etc/gas/attest-ak.pub, attest-ek.pub, attest-ek.crt if the TPM has one
+sudo bash platforms/halo/install_attestation_key.sh $USER   # /etc/gas/attest-ak.pub, attest-ek.pub, attest-ek.crt if the TPM has one
 
 # witness host: what the desk may run, from a trusted copy of the release
-node scripts/attestation_pins.mjs --stack <release>/stack > pins.json
+node scripts/attestation_pins.mjs --stack <release>/stack > pins.json   # --policies, --rules: when the desk's are not the release's
 node witness/witness-admin.mjs pin --ledger <id> --pins pins.json --anchors authority-anchors.json --by <you>
 
 # witness host: the AK; a credential only the TPM holding both the AK and that EK can open
@@ -234,10 +259,10 @@ code:
 - A refused start stays in PCR 15 until the next reboot, so every later
   checkpoint since that reboot is refused too. That is deliberate: a witness
   cannot tell a reverted change from a hidden one.
-- An attestation vouches for the software that quoted and sent a checkpoint.
-  A checkpoint refused while unattested and resent after an attested restart
-  covers rows the earlier run wrote. `ledger_checkpoint.mjs verify` reports
-  which checkpoints were attested and to what.
+- An attestation names what the broker ran under when it made a checkpoint,
+  not when it wrote each row the checkpoint covers: the first one after a
+  start also covers rows written since the last one before it.
+  `ledger_checkpoint.mjs verify` reports which were attested and to what.
 - It does not establish freeze §7 class 3 (a writer that records false
   history from now on) or assumption (iv), an independent signer; both remain
   non-goals (THREAT_MODEL.md).
@@ -274,6 +299,11 @@ refusing until it reboots; `after-reboot` then checks that it recovers.
 | `quote_signature` | The quote does not verify under the pinned AK | A different TPM or key |
 | `ak_unpinned` | An attested checkpoint for a ledger with no AK confirmed | Finish enrollment (`confirm-ak`); the desk retries |
 | `unattested` | An unattested checkpoint for a ledger with an AK pinned | The writer runs with `GAS_ATTEST=off` or could not reach its AK; the reason is in the detail |
+| `made_unattested` | Not a refusal: a checkpoint was cosigned as unattested, as this quote does not cover what it was made under. One alarm per run of them with one reason | Expected after a reboot with checkpoints unsent. When the detail names a digest not pinned, the desk ran under it: treat as `measurement_unpinned` |
+
+A nonce refused (`challenge_unsigned`, `challenge_time`, `challenge_replayed`,
+`unknown_key`, `revoked_key`, `not_enrolled`) is in the answer only, not an
+alarm, since anyone can ask.
 
 ## Protocol
 
@@ -281,7 +311,9 @@ refusing until it reboots; `after-reboot` then checks that it recovers.
 `attestation` is `{ status: "quoted", ak_key_id, nonce, quote, signature, pcr, events }`
 (quote: TPMS_ATTEST, signature: TPMT_SIGNATURE, both base64, as `tpm2_quote`
 writes them; events: the PCR's event log) or `{ status: "unattested", reason }`.
-The nonce comes from `POST /v1/ledgers/:id/challenge` → `{ ok, nonce, expires_at }`.
+The nonce comes from `POST /v1/ledgers/:id/challenge` with `{ request: { kind:
+"gas.ledger.challenge", ledger_id, key_id, id, time }, signature }` (signed as a
+checkpoint is; `id` new each time) → `{ ok, nonce, expires_at }`.
 `checkpoint` is the canonical JSON of TELEMETRY_CONTRACT.md §17; `signature`
 is ECDSA P-256 / SHA-256, DER, base64, over those exact bytes; each proof is a
 list of hex SHA-256 from the sizes of checkpoint `from_seq`. Answers: `200

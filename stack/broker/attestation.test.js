@@ -6,11 +6,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { TpmAttestor, attestationFromEnv, codeDigest, measureStart, startMeasurements } from "./attestation.js";
+import { TpmAttestor, attestationFromEnv, codeDigest, measureStart, policyDigest, startMeasurements } from "./attestation.js";
 import { fakeTpm } from "./test_support.js";
 import { Challenges, judgeAttestation } from "../witness/attestation.js";
 import { akKeyId, parsePublic, replayPcr } from "../shared/tpm_attest.js";
@@ -194,4 +194,81 @@ test("the code digest is the documented sha256sum pipeline over the release's pa
 test("the AK key id is the SPKI digest the witness pins", () => {
   const tpm = fakeTpm();
   assert.equal(akKeyId(parsePublic(tpm.akPublic).key), akKeyId(tpm.ak.publicKey));
+});
+
+test("the admission rules are part of what is measured", async () => {
+  await withDir(async (dir) => {
+    const { env } = policyTree(dir);
+    const rules = join(dir, "rules.yaml");
+    writeFileSync(rules, "rules: [a, b]\n");
+    const before = policyDigest({ ...env, ADMISSION_RULES: rules });
+    assert.notEqual(before, policyDigest(env), "the file ADMISSION_RULES names, else the installed one");
+    writeFileSync(rules, "rules: [a]\n");
+    assert.notEqual(policyDigest({ ...env, ADMISSION_RULES: rules }), before);
+  });
+});
+
+test("GAS_ATTEST_PCR takes only a PCR a reboot alone resets", () => {
+  const tpm = fakeTpm();
+  for (const pcr of [7, 16, 23]) assert.throws(() => new TpmAttestor({ akPublic: tpm.akPublic, eventLog: "unused", tools: tpm, pcr }), /8 to 15/);
+});
+
+test("an extend the TPM refused leaves no event, one it took before failing keeps it, and the next quote replays either way", async () => {
+  await withDir(async (dir) => {
+    const tpm = fakeTpm();
+    const log = join(dir, "events.jsonl");
+    let code = digest("code");
+    const attestor = new TpmAttestor({ akPublic: tpm.akPublic, eventLog: log, tools: tpm, watch: async () => [{ component: "code", digest: code }] });
+    await attestor.open();
+    await attestor.measure(START);
+    const { pcrExtend, pcrRead } = tpm;
+    const lines = () => readFileSync(log, "utf8").trim().split("\n").length;
+    const replays = async () => {
+      const q = await attestor.quote("00".repeat(32), "ab".repeat(32));
+      assert.equal(replayPcr(q.events).toString("hex"), await pcrRead.call(tpm, 15));
+      assert.equal(q.events.filter((e) => e.component === "code").at(-1).digest, code);
+    };
+
+    code = digest("second");
+    tpm.pcrExtend = async () => { throw new Error("tpm2_pcrextend: busy"); };
+    await assert.rejects(attestor.quote("00".repeat(32), "ab".repeat(32)), /busy/);
+    assert.equal(lines(), 3, "the event it did not take is gone");
+    tpm.pcrExtend = pcrExtend;
+    await replays();
+    assert.equal(lines(), 4);
+
+    code = digest("third");
+    tpm.pcrExtend = async (...a) => { await pcrExtend.apply(tpm, a); throw new Error("timed out"); };
+    tpm.pcrRead = async () => { throw new Error("tpm2_pcrread: busy"); };
+    await assert.rejects(attestor.state(), /timed out/);
+    Object.assign(tpm, { pcrExtend, pcrRead });
+    await replays();
+    assert.equal(lines(), 5, "taken once, though the call failed");
+    assert.equal((await new TpmAttestor({ akPublic: tpm.akPublic, eventLog: log, tools: tpm }).open()).events, 5);
+  });
+});
+
+test("a last line cut short is dropped, and after a reboot the log starts over whatever it holds", async () => {
+  await withDir(async (dir) => {
+    const tpm = fakeTpm();
+    const log = join(dir, "events.jsonl");
+    const make = () => new TpmAttestor({ akPublic: tpm.akPublic, eventLog: log, tools: tpm });
+    const a = make();
+    await a.open();
+    await a.measure(START);
+    appendFileSync(log, '{"gen":2,"component":"co');
+    const b = make();
+    assert.equal((await b.open()).events, 3);
+    await b.measure(START);
+    assert.equal((await make().open()).events, 6);
+
+    writeFileSync(log, `not json\n${readFileSync(log, "utf8")}`);
+    await assert.rejects(make().open(), /line 1 is not an event/);
+    tpm.pcrs.clear();
+    assert.equal((await make().open()).events, 0);
+    assert.equal(readFileSync(log, "utf8"), "");
+    rmSync(log);
+    assert.equal((await make().open()).events, 0);
+    assert.equal(existsSync(log), true);
+  });
 });

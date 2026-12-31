@@ -8,7 +8,8 @@
 //   code          the installed broker and gateway code (codeDigest below)
 //   catalog       the catalog in force, with the signed authority manifest
 //                 that names it
-//   axis_policy   the envelope policies and AXIS capabilities (policyDigest)
+//   axis_policy   the envelope policies, AXIS capabilities and admission
+//                 rules (policyDigest)
 //   lease_limits  the lease limits file
 //
 // Each start is a generation: its four measurements are extended into the
@@ -25,7 +26,8 @@
 // the qualifying data binding that nonce to the checkpoint, and this boot's
 // event log. Before each quote all four are taken again; a change (a catalog
 // or policy edited while the broker runs, changed code) is extended into the
-// PCR first, so that quote shows it.
+// PCR first, so that quote shows it. Each checkpoint also names what it was
+// made under (state()), so a quote from a later start does not vouch for it.
 //
 // What this proves, and what it does not: the TPM signs what was extended,
 // and an extend cannot be undone before a reboot. The measuring is done by
@@ -42,7 +44,7 @@
 
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -54,6 +56,7 @@ import { catalogPathFromEnv } from "../shared/gas_profile.js";
 import { leaseLimitsPath } from "../shared/lease_limits.js";
 import { policyDir } from "../shared/envelope_policy.js";
 import { digestFile } from "../shared/policy_digest.js";
+import { rulesPathFromEnv } from "../shared/policy_versions.js";
 import { akKeyId, parsePublic, qualifyingData, replayPcr, eventExtension } from "../shared/tpm_attest.js";
 
 export const DEFAULT_AK_HANDLE = "0x81010022";
@@ -105,7 +108,7 @@ export function codeDigest(stackDir = STACK_DIR) {
   return { digest: `sha256:${sha256hex(listing)}`, files: files.length };
 }
 
-/** The envelope policies and AXIS capabilities, as one digest over their manifest names and digests. */
+/** The envelope policies, AXIS capabilities and admission rules, as one digest over their names and digests. */
 export function policyDigest(env = process.env) {
   const paths = authorityFilePaths(env);
   const files = {};
@@ -113,6 +116,8 @@ export function policyDigest(env = process.env) {
     const path = paths.get(name);
     files[name] = existsSync(path) ? digestFile(path) : null;
   }
+  const rules = rulesPathFromEnv(env);
+  files["admission-rules"] = existsSync(rules) ? digestFile(rules) : null;
   return `sha256:${sha256hex(canonicalJson(files))}`;
 }
 
@@ -190,13 +195,20 @@ class EventLog {
     this.#path = path;
   }
 
+  /** A last line cut short (a full disk, a power cut) is dropped: a line is extended only once it is whole and synced. */
   load() {
-    this.events = existsSync(this.#path)
-      ? readFileSync(this.#path, "utf8")
-          .split("\n")
-          .filter(Boolean)
-          .map((l) => JSON.parse(l))
-      : [];
+    const text = existsSync(this.#path) ? readFileSync(this.#path, "utf8") : "";
+    const lines = text.split("\n").filter(Boolean);
+    const events = [];
+    for (const [i, line] of lines.entries()) {
+      try {
+        events.push(JSON.parse(line));
+      } catch (e) {
+        if (i < lines.length - 1 || text.endsWith("\n")) throw new Error(`${this.#path} line ${i + 1} is not an event: ${e.message}`);
+      }
+    }
+    this.events = events;
+    if (text && !text.endsWith("\n")) this.reset(events);
     return this.events;
   }
 
@@ -209,9 +221,14 @@ class EventLog {
 
   append(event) {
     const fd = openSync(this.#path, "a", 0o640);
+    const { size } = fstatSync(fd);
     try {
-      writeSync(fd, `${JSON.stringify(event)}\n`);
+      const line = Buffer.from(`${JSON.stringify(event)}\n`);
+      for (let at = 0; at < line.length;) at += writeSync(fd, line, at);
       fsyncSync(fd);
+    } catch (e) {
+      ftruncateSync(fd, size);
+      throw e;
     } finally {
       closeSync(fd);
     }
@@ -228,10 +245,11 @@ export class TpmAttestor {
   #chain = Promise.resolve();
   #watch;
   #onMeasured;
+  #unsure = false;
   keyId;
 
   constructor({ handle = DEFAULT_AK_HANDLE, pcr = DEFAULT_PCR, akPublic, eventLog, tools = tpmTools(), watch = null, onMeasured = () => {} }) {
-    if (!Number.isInteger(pcr) || pcr < 8 || pcr > 23) throw new Error(`GAS_ATTEST_PCR must be 8 to 23, got ${pcr}`);
+    if (!Number.isInteger(pcr) || pcr < 8 || pcr > 15) throw new Error(`GAS_ATTEST_PCR must be 8 to 15, which only a reboot resets; got ${pcr}`);
     this.#tools = tools;
     this.#handle = handle;
     this.#pcr = pcr;
@@ -267,25 +285,46 @@ export class TpmAttestor {
       const inTpm = parsePublic(await this.#tools.readPublic(this.#handle));
       if (akKeyId(inTpm.key) !== this.keyId) throw new Error(`the key at ${this.#handle} is not GAS_ATTEST_AK_PUB_FILE's`);
       const pcr = await this.#tools.pcrRead(this.#pcr);
-      const events = this.#log.load();
       if (pcr === ZERO) {
-        if (events.length) this.#log.reset();
+        // Whatever the log holds is from before the reboot, readable or not.
+        this.#log.reset();
         return { pcr_value: pcr, events: 0 };
       }
-      if (replayPcr(events).toString("hex") === pcr) return { pcr_value: pcr, events: events.length };
-      if (events.length && replayPcr(events.slice(0, -1)).toString("hex") === pcr) {
-        this.#log.reset(events.slice(0, -1));
-        return { pcr_value: pcr, events: events.length - 1, dropped: 1 };
-      }
-      throw new Error(`PCR ${this.#pcr} is ${pcr}, which the event log does not replay to: something else extended it (set GAS_ATTEST_PCR, or reboot)`);
+      this.#log.load();
+      return this.#settle(pcr);
     });
+  }
+
+  // The log against the PCR: they agree, or the last line was never extended and goes.
+  #settle(pcr) {
+    const events = this.#log.events;
+    if (replayPcr(events).toString("hex") === pcr) return { pcr_value: pcr, events: events.length };
+    if (events.length && replayPcr(events.slice(0, -1)).toString("hex") === pcr) {
+      this.#log.reset(events.slice(0, -1));
+      return { pcr_value: pcr, events: events.length - 1, dropped: 1 };
+    }
+    throw new Error(`PCR ${this.#pcr} is ${pcr}, which the event log does not replay to: something else extended it (set GAS_ATTEST_PCR, or reboot)`);
+  }
+
+  // After an extend that failed, whether the TPM took it is read from the PCR.
+  async #resettle() {
+    if (!this.#unsure) return;
+    this.#settle(await this.#tools.pcrRead(this.#pcr));
+    this.#unsure = false;
   }
 
   async #extend(measurements, gen) {
     for (const m of measurements) {
       const event = { gen, component: m.component, digest: m.digest, ...(m.evidence ? { evidence: m.evidence } : {}), time: Date.now() / 1000 };
       this.#log.append(event);
-      await this.#tools.pcrExtend(this.#pcr, eventExtension(event).toString("hex"));
+      try {
+        await this.#tools.pcrExtend(this.#pcr, eventExtension(event).toString("hex"));
+      } catch (e) {
+        this.#unsure = true;
+        // If the PCR cannot be read either, the next measurement or quote settles it.
+        await this.#resettle().catch(() => {});
+        throw e;
+      }
     }
     const pcr = await this.#tools.pcrRead(this.#pcr);
     const want = replayPcr(this.#log.events).toString("hex");
@@ -296,21 +335,41 @@ export class TpmAttestor {
   /** A new generation: extend each measurement and read the PCR back. Returns what was recorded. */
   measure(measurements) {
     return this.#serial(async () => {
-      const gen = Math.max(0, ...this.#log.events.map((e) => e.gen)) + 1;
+      await this.#resettle();
+      const gen = this.#gen() + 1;
       const pcr_value = await this.#extend(measurements, gen);
       return { gen, pcr: this.#pcr, pcr_value, ak_key_id: this.keyId, components: Object.fromEntries(measurements.map((m) => [m.component, m.digest])) };
     });
   }
 
+  /** What the broker runs under now, for the checkpoint being made: { gen, pcr_value, components }. A change is extended first. */
+  state() {
+    return this.#serial(async () => {
+      await this.#remeasure();
+      const gen = this.#gen();
+      const components = {};
+      for (const e of this.#log.events) if (e.gen === gen) components[e.component] = e.digest;
+      return { gen, pcr_value: replayPcr(this.#log.events).toString("hex"), components };
+    });
+  }
+
+  #gen() {
+    return Math.max(0, ...this.#log.events.map((e) => e.gen));
+  }
+
+  async #remeasure() {
+    await this.#resettle();
+    const changed = this.#watch ? await this.#changed() : [];
+    if (!changed.length) return;
+    const gen = this.#gen();
+    const pcr_value = await this.#extend(changed, gen);
+    this.#onMeasured({ gen, pcr: this.#pcr, pcr_value, ak_key_id: this.keyId, components: Object.fromEntries(changed.map((m) => [m.component, m.digest])), remeasured: true });
+  }
+
   /** What the witness needs for this nonce and checkpoint: the quote, its signature and the event log. */
   quote(nonceHex, bodyHashHex) {
     return this.#serial(async () => {
-      const changed = this.#watch ? await this.#changed() : [];
-      if (changed.length) {
-        const gen = Math.max(0, ...this.#log.events.map((e) => e.gen));
-        const pcr_value = await this.#extend(changed, gen);
-        this.#onMeasured({ gen, pcr: this.#pcr, pcr_value, ak_key_id: this.keyId, components: Object.fromEntries(changed.map((m) => [m.component, m.digest])), remeasured: true });
-      }
+      await this.#remeasure();
       const { quote, signature } = await this.#tools.quote(this.#handle, this.#pcr, qualifyingData(nonceHex, bodyHashHex).toString("hex"));
       return {
         status: "quoted",
@@ -326,7 +385,7 @@ export class TpmAttestor {
 
   async #changed() {
     const now = await this.#watch();
-    const gen = Math.max(0, ...this.#log.events.map((e) => e.gen));
+    const gen = this.#gen();
     const last = new Map();
     for (const e of this.#log.events) if (e.gen === gen) last.set(e.component, e.digest);
     return now.filter((m) => last.get(m.component) !== m.digest);

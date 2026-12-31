@@ -26,7 +26,7 @@ import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 import { WitnessStore } from "./store.js";
-import { acceptCheckpoint, acceptSelfReport, checkSilence } from "./core.js";
+import { acceptChallenge, acceptCheckpoint, acceptSelfReport, checkSilence } from "./core.js";
 import { Challenges } from "./attestation.js";
 
 const MAX_BODY = 1 << 20;
@@ -92,8 +92,8 @@ export function createWitness({ store, maxSilenceS = 900, onAlarm = () => {}, no
       const challenge = url.pathname.match(/^\/v1\/ledgers\/([^/]+)\/challenge$/);
       if (req.method === "POST" && challenge) {
         const ledgerId = decodeURIComponent(challenge[1]);
-        if (!store.enrolled().ledgers[ledgerId]) return send(res, 403, { ok: false, alarm: "not_enrolled" });
-        return send(res, 200, { ok: true, ...challenges.issue(ledgerId, now()) });
+        const out = acceptChallenge(store, ledgerId, await readJson(req), { now: now(), challenges });
+        return send(res, out.status, out.json);
       }
       if (req.method === "POST" && url.pathname === "/v1/checkpoints") {
         const payload = await readJson(req);

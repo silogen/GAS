@@ -17,6 +17,15 @@
 //     the catalog by the catalog key's signature       (else measurement_unpinned, catalog_unsigned,
 //                                                             measurement_incomplete)
 //
+// Each checkpoint names what it was made under. It is cosigned as attested
+// only when the quoted log passes through that state: one made before the
+// desk's last reboot, or that does not say, is cosigned as unattested with
+// the reason, and is an alarm (made_unattested), as a later start under
+// pinned settings cannot vouch for it.
+//
+// A nonce is given only to a request the desk signed with its ledger key, so
+// no one else can use up the few kept open.
+//
 // Without a pinned AK it cosigns the checkpoint as unattested and says so in
 // the cosignature. The AK is pinned in two steps: enroll-ak makes a
 // credential only the TPM that holds both the AK and the given endorsement
@@ -45,6 +54,9 @@ import {
 
 export const NONCE_TTL_S = 120;
 export const DEFAULT_PCR = 15;
+export const CHALLENGE_KIND = "gas.ledger.challenge";
+/** How far a desk's clock may be from the witness's when it asks for a nonce. */
+export const CHALLENGE_SKEW_S = 300;
 const MAX_OPEN = 16;
 const MAX_USED = 4096;
 const MAX_EVENTS = 1024;
@@ -59,6 +71,16 @@ const sha256hex = (b) => createHash("sha256").update(b).digest("hex");
 export class Challenges {
   #open = new Map();
   #used = new Map();
+  #asked = new Map();
+
+  /** False when this signed request was already answered: a captured one gets no second nonce. */
+  first(ledgerId, id, now = Date.now() / 1000) {
+    for (const [k, until] of this.#asked) if (until < now) this.#asked.delete(k);
+    const key = `${ledgerId}:${id}`;
+    if (this.#asked.has(key)) return false;
+    this.#asked.set(key, now + 2 * CHALLENGE_SKEW_S);
+    return true;
+  }
 
   issue(ledgerId, now = Date.now() / 1000) {
     const open = this.#open.get(ledgerId) ?? new Map();
@@ -124,7 +146,7 @@ function catalogSigned(event, anchors) {
  * statement, evidence } or { ok: false, status, alarm, detail }. `statement`
  * goes into the cosignature.
  */
-export function judgeAttestation(ledger, { ledgerId, bodyHash, attestation, challenges, now = Date.now() / 1000 }) {
+export function judgeAttestation(ledger, { ledgerId, bodyHash, measured = null, attestation, challenges, now = Date.now() / 1000 }) {
   const cfg = ledger?.attestation ?? null;
   const ak = cfg?.ak ?? null;
   const att = attestation && typeof attestation === "object" ? attestation : null;
@@ -181,20 +203,26 @@ export function judgeAttestation(ledger, { ledgerId, bodyHash, attestation, chal
   }
   const pins = cfg.pins ?? {};
   const latestGen = Math.max(...events.map((e) => e.gen));
-  const measurements = {};
-  let catalog = null;
+  const latest = new Set();
+  const catalogs = new Map();
   for (const e of events) {
     if (e.component === "catalog") {
       const signed = catalogSigned(e, anchors);
       if (signed.problem) return refuse(403, "catalog_unsigned", `catalog ${e.digest} (start ${e.gen}): ${signed.problem}`);
-      if (e.gen === latestGen) catalog = signed;
+      catalogs.set(e.digest, signed);
     } else if (!(pins[e.component] ?? []).includes(e.digest)) {
       return refuse(403, "measurement_unpinned", `${e.component} ${e.digest} (start ${e.gen}) is not pinned`);
     }
-    if (e.gen === latestGen) measurements[e.component] = e.digest;
+    if (e.gen === latestGen) latest.add(e.component);
   }
-  const missing = COMPONENTS.filter((c) => !measurements[c]);
+  const missing = COMPONENTS.filter((c) => !latest.has(c));
   if (missing.length) return refuse(403, "measurement_incomplete", `start ${latestGen} measured no ${missing.join(", ")}`);
+  const evidence = { nonce: att.nonce, quote: att.quote, signature: att.signature, events };
+
+  const made = madeUnder(measured, events, pins);
+  if (made.problem) return { ok: true, statement: { status: "unattested", reason: made.problem }, evidence, alarm: "made_unattested", detail: made.problem };
+  const { generation, measurements } = made;
+  const catalog = catalogs.get(measurements.catalog);
 
   return {
     ok: true,
@@ -205,12 +233,41 @@ export function judgeAttestation(ledger, { ledgerId, bodyHash, attestation, chal
       pcr,
       pcr_value: pcrValue.toString("hex"),
       reset_count: quote.resetCount,
-      generation: latestGen,
+      generation,
       measurements,
       catalog_manifest: { version: catalog.version, digest: catalog.digest },
     },
-    evidence: { nonce: att.nonce, quote: att.quote, signature: att.signature, events },
+    evidence,
   };
+}
+
+/**
+ * The start and measurements a checkpoint was made under, when the quoted log
+ * shows them: { generation, measurements }, or { problem } saying why this
+ * quote does not vouch for it.
+ */
+function madeUnder(measured, events, pins) {
+  const claimed = measured?.components;
+  if (!HEX64.test(String(measured?.pcr_value)) || !claimed || typeof claimed !== "object") return { problem: "the checkpoint does not say what it was made under" };
+  let pcr = null;
+  const upTo = events.findIndex((e) => {
+    pcr = replayPcr([e], pcr ?? undefined);
+    return pcr.toString("hex") === measured.pcr_value;
+  });
+  if (upTo < 0) {
+    const unpinned = COMPONENTS.filter((c) => c !== "catalog" && !(pins[c] ?? []).includes(claimed[c]));
+    return {
+      problem: unpinned.length
+        ? `made in an earlier boot under ${unpinned.map((c) => `${c} ${String(claimed[c]).slice(0, 80)}`).join(", ")}, not pinned`
+        : "made in an earlier boot, which this quote does not cover",
+    };
+  }
+  const generation = events[upTo].gen;
+  const measurements = {};
+  for (const e of events.slice(0, upTo + 1)) if (e.gen === generation) measurements[e.component] = e.digest;
+  const wrong = COMPONENTS.filter((c) => !measurements[c] || claimed[c] !== measurements[c]);
+  if (wrong.length) return { problem: `the checkpoint names another ${wrong.join(", ")} than the quoted log at that point` };
+  return { generation, measurements };
 }
 
 function ledgerOf(store, ledgerId) {
@@ -227,7 +284,7 @@ function ledgerOf(store, ledgerId) {
  */
 export function enrollAk(store, { ledgerId, akPublic, ekPublic = null, ekCert = null, ekCas = [], pcr = DEFAULT_PCR, by, now = Date.now() / 1000 }) {
   if (!by) throw new Error("enroll-ak needs --by <who is enrolling>");
-  if (!Number.isInteger(pcr) || pcr < 8 || pcr > 23) throw new Error("--pcr must be 8 to 23 (0-7 are firmware's)");
+  if (!Number.isInteger(pcr) || pcr < 8 || pcr > 15) throw new Error("--pcr must be 8 to 15 (0-7 are firmware's, 16-23 can be reset without a reboot)");
   const ak = parsePublic(akPublic);
   const problem = akProblem(ak);
   if (problem) throw new Error(`the AK is ${problem}`);

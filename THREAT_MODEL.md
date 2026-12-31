@@ -227,12 +227,13 @@ per-call control that does.
 
 - **What an attested checkpoint says.** The ledger's witness cosigns a
   checkpoint only with a TPM quote showing that the broker started under the
-  code, catalog, AXIS policy and lease limits IT pinned
+  code, catalog, AXIS policy, admission rules and lease limits IT pinned
   ([`stack/witness/README.md`](./stack/witness/README.md#attested-checkpoints)).
   That is measured at load, by the broker's own start code, which is part of
   what it measures: code changed together with its measuring code can report
   the pinned digests, and nothing sees the running process, the kernel or
-  root after the measurement. It is not a measured boot. Two things remain
+  root after the measurement. A checkpoint made before the desk's last reboot
+  and sent after it is cosigned as unattested. It is not a measured boot. Two things remain
   non-goals: a writer that records false history from now on (freeze §7 class
   3), and an independent signer (assumption (iv)). The key that signs a
   checkpoint is the writer's own, on the same desk.

@@ -617,7 +617,7 @@ for f in ledger-key.auth ledger-key.pub.pem; do
   [ -s "$LEDGER_KEY/$f" ] || die "no $LEDGER_KEY/$f (install_ledger_key.sh)"
 done
 # The broker runs production, which refuses to start without it (broker/attestation.js).
-[ -n "$ATTEST_KEY" ] || die "--attest-key <dir with attest-ak.pub and attest-ek.pub> is required (sudo bash $HALO_DIR/install_attestation_key.sh gas-broker)"
+[ -n "$ATTEST_KEY" ] || die "--attest-key <dir with attest-ak.pub and attest-ek.pub> is required (sudo bash $HALO_DIR/install_attestation_key.sh \$USER)"
 for f in attest-ak.pub attest-ek.pub; do
   [ -s "$ATTEST_KEY/$f" ] || die "no $ATTEST_KEY/$f (install_attestation_key.sh)"
 done

@@ -11,7 +11,8 @@
 //   ledger_checkpoint.mjs status      local checkpoints, what the witness acknowledged, STATE vs log
 //   ledger_checkpoint.mjs verify      recompute every log from its rows and compare with the last
 //                                     local checkpoint and the witness's latest; exit 1 on any difference
-//                                     [--require-attested]: and on any checkpoint witnessed but not attested
+//                                     [--require-attested]: and unless every checkpoint is attested, by
+//                                     cosignatures checked under LEDGER_WITNESS_PUBKEY_FILE
 //
 // verify also reports, for every local checkpoint, what the witness's
 // cosignature says: attested (to which AK, start and measurements),
@@ -170,10 +171,15 @@ async function main() {
           ledgerId,
           witnessPublicKeyPem: pinnedKey,
         });
+        if (opts["require-attested"]) {
+          if (!pinnedKey) problems.push("--require-attested needs LEDGER_WITNESS_PUBKEY_FILE: without the witness's key its cosignatures are not checked");
+          if (out.attestation.runs.length === 0) problems.push("--require-attested: the ledger has no checkpoint");
+        }
         for (const run of out.attestation.runs) {
           const span = run.from === run.to ? `checkpoint ${run.from}` : `checkpoints ${run.from}-${run.to}`;
           if (run.verdict === "cosignature_invalid") problems.push(`${span}: the kept cosignature does not verify under the pinned witness key`);
           if (run.verdict === "witnessed_not_attested" && opts["require-attested"]) problems.push(`${span}: witnessed but not attested (${run.reason})`);
+          if (run.verdict === "not_witnessed" && opts["require-attested"]) problems.push(`${span}: not witnessed, so not attested`);
         }
         out.ok = problems.length === 0;
         out.problems = problems;

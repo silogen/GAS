@@ -26,10 +26,10 @@
 #                              reboot
 #                 verify       ledger_checkpoint.mjs verify: attested runs up
 #                              to the last cosigned checkpoint, then
-#                              not_witnessed; --require-attested fails exactly
-#                              when a run is witnessed but not attested
+#                              not_witnessed; --require-attested fails
 #   after-reboot  after the reboot `run` asks for: a new PCR 15, start 1
-#                 measured, and every checkpoint since cosigned attested
+#                 measured, every checkpoint since cosigned attested,
+#                 and those `run` left refused cosigned as unattested
 #
 #   sudo -v
 #   bash scripts/halo_attested_checkpoints_e2e.sh run --desk <desk.env> [--journeys <dir>] [--results <dir>]
@@ -190,6 +190,7 @@ if [ "$mode" = after-reboot ]; then
   check "its last cosignature is attested" test "$(witness_row | js 'o?.last_attestation')" = attested
   ledger verify > "$D/verify-after-reboot.json"
   check "the verifier's last run is attested" test "$(js 'o.attestation.runs.at(-1).verdict' < "$D/verify-after-reboot.json")" = attested
+  check "those made before the reboot are not" test "$(js '/earlier boot/.test(o.attestation.runs.at(-2)?.reason ?? "")' < "$D/verify-after-reboot.json")" = true
   print_runs "$D/verify-after-reboot.json"
   [ "$fails" = 0 ] && echo "after-reboot: all checks passed" || echo "after-reboot: $fails failed"
   [ "$fails" = 0 ]
@@ -279,12 +280,7 @@ print_runs "$D/verify.json"
 check "verify passes: every kept cosignature verifies ($(js 'o.problems.join("; ") || "no problems"' < "$D/verify.json"))" test "$plain" = 0
 check "the last attested run ends at $s1" test "$(js 'o.attestation.runs.filter((r) => r.verdict === "attested").at(-1).to' < "$D/verify.json")" = "$s1"
 check "then not_witnessed" test "$(js 'o.attestation.runs.at(-1).verdict' < "$D/verify.json")" = not_witnessed
-unattested="$(js 'o.attestation.counts.witnessed_not_attested ?? 0' < "$D/verify.json")"
-if [ "$unattested" -gt 0 ]; then
-  check "--require-attested fails on the $unattested checkpoint(s) witnessed before the AK was pinned" test "$strict" = 1
-else
-  check "--require-attested passes: nothing witnessed unattested" test "$strict" = 0
-fi
+check "--require-attested fails on the checkpoints not witnessed" test "$strict:$(js 'o.problems.some((p) => p.endsWith("not witnessed, so not attested"))' < "$D/verify-strict.json")" = 1:true
 
 echo
 echo "PCR $PCR keeps the changed start: this desk's checkpoints are refused until it reboots."
