@@ -38,7 +38,7 @@ const runnerPort = 10240
 
 // runnerProtocol is sandbox-protocol's RUNNER_PROTOCOL_VERSION; the runner
 // refuses a request of any other version.
-const runnerProtocol = 3
+const runnerProtocol = 4
 
 // AxisMode is the only pin supported by the OpenVMM backend.
 const AxisMode = "per_call"
@@ -334,6 +334,13 @@ func Boot(img Image, vmDir string) (g *Guest, err error) {
 
 // Exec runs argv in the guest under AXIS with policy (empty: the runner's default).
 func (g *Guest) Exec(leaseID string, argv []string, cwd string, env map[string]string, timeout time.Duration, policy string, limits *Limits) (Exec, error) {
+	return g.ExecUntil(nil, leaseID, argv, cwd, env, timeout, policy, limits)
+}
+
+// ExecUntil is Exec that ends early once cancelled closes (helper.rs
+// exec_until): ErrCancelled if the call was still waiting for the runner;
+// otherwise the runner kills it and it answers as timed out.
+func (g *Guest) ExecUntil(cancelled <-chan struct{}, leaseID string, argv []string, cwd string, env map[string]string, timeout time.Duration, policy string, limits *Limits) (Exec, error) {
 	if leaseID == "" || g.AxisMode != AxisMode {
 		return Exec{}, errors.New("exec needs a lease ID and a per_call runner")
 	}
@@ -351,11 +358,19 @@ func (g *Guest) Exec(leaseID string, argv []string, cwd string, env map[string]s
 		Exec
 		reply
 	}
-	err := g.roundTrip(req, nil, timeout+30*time.Second, func(r *bufio.Reader) error {
-		if err := readJSON(r, &out); err != nil {
+	var id string
+	before := func(request string) error {
+		id = request
+		if isClosed(cancelled) {
+			return ErrCancelled
+		}
+		return nil
+	}
+	err := g.exchange(req, nil, timeout+30*time.Second, before, func(r *bufio.Reader) error {
+		if err := g.cancelWhile(id, cancelled, func() error { return readJSON(r, &out) }); err != nil {
 			return err
 		}
-		if out.Version != runnerProtocol || out.RequestID != req["request_id"] {
+		if out.Version != runnerProtocol || out.RequestID != id {
 			return errors.New("exec reply does not match the request")
 		}
 		if err := out.check("executed"); err != nil {

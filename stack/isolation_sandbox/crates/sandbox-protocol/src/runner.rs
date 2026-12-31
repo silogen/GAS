@@ -21,7 +21,8 @@ use crate::{AxisMode, ExecutionReport, TtySize};
 /// another version, so a guest image and a helper built apart fail before a
 /// session is served, never mid-session. Version 2: `ExportReady` carries
 /// the archive's sha256. Version 3: mandatory mode, lease and release.
-pub const RUNNER_PROTOCOL_VERSION: u16 = 3;
+/// Version 4: `Cancel`.
+pub const RUNNER_PROTOCOL_VERSION: u16 = 4;
 
 /// Guest port the runner dials on the host (vsock CID 2). `guest/sandbox-init`
 /// passes the same port to the runner.
@@ -170,6 +171,15 @@ pub enum RunnerRequest {
     Shutdown {
         version: u16,
         request_id: String,
+    },
+    /// Sent while the exec `cancels` names runs, which then ends as at its
+    /// deadline (`timed_out`), its processes killed, and answers as usual.
+    /// Never answered itself: one that names no exec in progress (it ended
+    /// as this was sent) is ignored.
+    Cancel {
+        version: u16,
+        request_id: String,
+        cancels: String,
     },
     /// Spawn as `GUEST_HARNESS_UID` under the runner's harness profile
     /// (Landlock and seccomp), not AXIS. `wait`: run to completion (probe /
@@ -347,6 +357,7 @@ impl RunnerRequest {
             | Self::Export { version, .. }
             | Self::Import { version, .. }
             | Self::Shutdown { version, .. }
+            | Self::Cancel { version, .. }
             | Self::StartHarness { version, .. }
             | Self::ViewFill { version, .. }
             | Self::ViewScan { version, .. }
@@ -366,6 +377,7 @@ impl RunnerRequest {
             | Self::Export { request_id, .. }
             | Self::Import { request_id, .. }
             | Self::Shutdown { request_id, .. }
+            | Self::Cancel { request_id, .. }
             | Self::StartHarness { request_id, .. }
             | Self::ViewFill { request_id, .. }
             | Self::ViewScan { request_id, .. }

@@ -169,6 +169,50 @@ exec "$@""#, root.display(), env!("CARGO_BIN_EXE_sandbox-runner")));
     fn release(&self, lease: &str) -> Value {
         json!({"operation":"release_lease","lease_id":lease,"axis_mode":self.mode})
     }
+
+    async fn cancel(&mut self, cancels: &str) {
+        let frame = json!({"operation":"cancel","version":RUNNER_PROTOCOL_VERSION,"request_id":"stop","cancels":cancels});
+        write_json_line(self.wire.get_mut(), &frame).await.unwrap();
+    }
+
+    /// Starts a call that would run 12 s, then touch `late`, and returns the
+    /// pids of its shell and its `sleep`, once both run.
+    async fn start_long_call(&mut self) -> Vec<i32> {
+        let register = if self.mode == AxisMode::PerLease { " >> ../../cg/call-L1/cgroup.procs" } else { "" };
+        let command = format!("echo $${register}; sleep 12 & echo $!{register}; echo $$ $! > pids; wait; touch late");
+        let mut frame = self.request("L1", &command);
+        frame["timeout_ms"] = json!(20_000);
+        frame["version"] = json!(RUNNER_PROTOCOL_VERSION);
+        frame["request_id"] = json!("call");
+        write_json_line(self.wire.get_mut(), &frame).await.unwrap();
+        let pids = self.root.join("workspace/L1/pids");
+        for _ in 0..100 {
+            if let Some(pids) = fs::read_to_string(&pids).ok().filter(|text| text.ends_with('\n')) {
+                return pids.split_whitespace().map(|pid| pid.parse().unwrap()).collect();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the call never started");
+    }
+
+    async fn reply(&mut self, within: Duration) -> RunnerResponse {
+        let bytes = tokio::time::timeout(within, read_json_line(&mut self.wire, 65_536)).await.unwrap().unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+}
+
+/// Dead, or a zombie its parent has yet to reap.
+async fn all_gone(pids: &[i32]) -> bool {
+    for _ in 0..50 {
+        if pids.iter().all(|pid| {
+            fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map_or(true, |stat| stat.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('Z')))
+        }) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
 }
 
 #[tokio::test]
@@ -353,6 +397,46 @@ async fn axis_mode_timeout_output_and_background_cleanup_do_not_restart_a_superv
         g.exec("L1", "sleep 0.3; test ! -e leaked", 0).await;
         assert_eq!(g.starts().len(), usize::from(mode == AxisMode::PerLease));
         assert!(matches!(g.send(g.release("L1")).await, RunnerResponse::LeaseReleased { .. }));
+    }
+}
+
+#[tokio::test]
+async fn axis_mode_a_cancel_kills_the_call_before_it_is_answered() {
+    for mode in [AxisMode::PerCall, AxisMode::PerLease, AxisMode::None] {
+        let mut g = Guest::new(mode).await;
+        let pids = g.start_long_call().await;
+        g.cancel("call").await;
+        let out = g.reply(Duration::from_secs(3)).await;
+        let RunnerResponse::Executed { ref request_id, timed_out: true, exit_code: -1, ref stderr, .. } = out else {
+            panic!("{mode:?}: {out:?}");
+        };
+        assert_eq!((request_id.as_str(), stderr.as_str()), ("call", "request cancelled"), "{mode:?}");
+        assert!(all_gone(&pids).await, "{mode:?}: the call's processes outlived its answer");
+        if mode == AxisMode::PerLease {
+            fs::write(g.root.join("cg/call-L1/cgroup.procs"), format!("{}\n", g.starts()[0])).unwrap();
+        }
+        assert_eq!(g.exec("L1", "echo next", u32::from(mode == AxisMode::PerCall)).await, "next\n", "{mode:?}");
+        assert!(!g.root.join("workspace/L1/late").exists(), "{mode:?}");
+        assert!(matches!(g.send(g.release("L1")).await, RunnerResponse::LeaseReleased { .. }));
+    }
+}
+
+#[tokio::test]
+async fn axis_mode_a_cancel_for_a_call_that_ended_is_ignored() {
+    let mut g = Guest::new(AxisMode::PerCall).await;
+    g.exec("L1", "true", 1).await;
+    g.cancel("call").await;
+    assert_eq!(g.exec("L1", "echo still", 1).await, "still\n");
+}
+
+#[tokio::test]
+async fn axis_mode_a_helper_gone_mid_call_kills_the_call() {
+    for mode in [AxisMode::PerCall, AxisMode::PerLease, AxisMode::None] {
+        let mut g = Guest::new(mode).await;
+        let pids = g.start_long_call().await;
+        tokio::io::AsyncWriteExt::shutdown(g.wire.get_mut()).await.unwrap();
+        assert!(all_gone(&pids).await, "{mode:?}: the call outlived the helper");
+        assert!(!g.root.join("workspace/L1/late").exists(), "{mode:?}");
     }
 }
 

@@ -10,8 +10,8 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, os::unix::fs::MetadataExt, path
 
 use super::{
     build_tool_command, check_project_mountpoint, check_real_cwd, clear_axis_tmpdir, degradation_markers,
-    elapsed_ms, ensure_real_dir, execute_under, lease_dir, project_mount, relative_normal, run_tool, sha256_hex,
-    validate_argv, validate_environment, validate_timeout, AxisMode, CallLimits, CommandOutput, ExecutionReport,
+    elapsed_ms, ensure_real_dir, execute_under, lease_dir, project_mount, relative_normal, run_tool_with_input, sha256_hex,
+    validate_argv, validate_environment, validate_timeout, AxisMode, CallLimits, Cancel, CommandOutput, ExecutionReport,
     ProjectMount, RunnerConfig, RunnerError, RunnerRequest, RunnerResponse, ToolUser, AXIS_TMPDIR_NAME,
     RUNNER_PROTOCOL_VERSION,
 };
@@ -146,7 +146,9 @@ impl Leases {
         Ok(())
     }
 
-    pub(super) async fn handle(&mut self, config: &RunnerConfig, request: RunnerRequest) -> Result<RunnerResponse, RunnerError> {
+    pub(super) async fn handle(
+        &mut self, config: &RunnerConfig, request: RunnerRequest, cancel: &Cancel,
+    ) -> Result<RunnerResponse, RunnerError> {
         let started = Instant::now();
         if let RunnerRequest::ReleaseLease { request_id, lease_id, axis_mode, .. } = request {
             if axis_mode != config.axis_mode {
@@ -188,7 +190,7 @@ impl Leases {
         };
         let outcome = if axis_mode == AxisMode::PerCall {
             let (command, ms) = build_tool_command(config, argv, &cwd, env, timeout_ms, policy.as_deref(), limits.as_ref(), stable_path)?;
-            run_tool(config, &command, config.max_output_bytes, ms).await
+            run_tool_with_input(config, &command, config.max_output_bytes, ms, None, cancel).await
         } else {
             validate_argv(&argv)?;
             validate_environment(&env, &config.env_allow)?;
@@ -212,7 +214,7 @@ impl Leases {
                 clear_axis_tmpdir(&root).await?;
                 ensure_real_dir(&root, Path::new(AXIS_TMPDIR_NAME), Some(tool))
                     .map_err(|e| RunnerError::Io(e.to_string()))?;
-                let result = execute_under(&command, config.max_output_bytes, ms, None, None).await;
+                let result = execute_under(&command, config.max_output_bytes, ms, None, None, cancel).await;
                 if supervisor::empty_group(&config.call_cgroup).await.is_err()
                     || !same_directory(&root, directory_identity)
                     || command.project.as_ref().is_some_and(|p| check_project_mountpoint(&p.target).is_err())
@@ -232,14 +234,16 @@ impl Leases {
                     project: stable_path.then(|| project_mount(config, &root)).transpose()?,
                     directory: root, tool,
                 };
-                self.supervised(config, binding, argv, env, timeout_ms).await
+                self.supervised(config, binding, argv, env, timeout_ms, cancel).await
             }
         };
+        // A cancelled command a signal ended reports as one that timed out.
         let (output, timed_out) = match outcome {
-            Ok(output) => (output, false),
-            Err(RunnerError::TimedOut) => (CommandOutput {
-                exit_code: -1, stdout: vec![], stderr: b"request timed out".to_vec(),
-            }, true),
+            Ok(output) if !(cancel.requested() && output.exit_code == -1) => (output, false),
+            Ok(_) | Err(RunnerError::TimedOut) => {
+                let reason: &[u8] = if cancel.requested() { b"request cancelled" } else { b"request timed out" };
+                (CommandOutput { exit_code: -1, stdout: vec![], stderr: reason.to_vec() }, true)
+            }
             Err(error) => return Err(error),
         };
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -258,6 +262,7 @@ impl Leases {
 
     async fn supervised(
         &mut self, config: &RunnerConfig, binding: Binding, argv: Vec<String>, env: BTreeMap<String, String>, timeout_ms: u64,
+        cancel: &Cancel,
     ) -> Result<CommandOutput, RunnerError> {
         let id = binding.id.clone();
         if let Some(running) = self.active.get(&id) {
@@ -289,7 +294,7 @@ impl Leases {
             self.active.insert(id.clone(), Active { binding, process });
         }
         let active = self.active.get_mut(&id).ok_or_else(|| refuse("missing supervisor"))?;
-        match active.process.command(argv, env, timeout_ms, config.max_output_bytes).await {
+        match active.process.command(argv, env, timeout_ms, config.max_output_bytes, cancel).await {
             Ok(outcome) => outcome,
             Err(error) => {
                 self.cleanup_failed |= active.process.stop().await.is_err();

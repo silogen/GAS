@@ -53,7 +53,7 @@ import {
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
 import { stripStandingIntentFlags } from "./disposition.js";
-import { startExpiryWatcher } from "../../shared/in_flight.js";
+import { startStopWatcher } from "../../shared/in_flight.js";
 import { withCatalogBind } from "./run_authority_bind.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
 import { assertNoRemovedSettings, assertPlatformReady, gasProfile, loadPinnedCatalog } from "../../shared/gas_profile.js";
@@ -111,7 +111,7 @@ const sink =
 const fallback = new JsonlFallbackSink({
   filePath: defaultFallbackPath(cfg.auditDb),
 });
-startExpiryWatcher(() => sink.leases());
+startStopWatcher(() => sink.leases());
 
 const log = createDebugLog({ path: debugLogPath(cfg.auditDb, process.env), prefix: "[axis-mcp]", session: identity.session });
 if (standingIntent.length) {

@@ -3267,7 +3267,8 @@ A failed renew uses the existing refuse: `admission.decision=refuse`,
   A refused renew's `lease_commands` row carries the state and epoch of the lease
   that asked, not of the stopped one.
 - `revoke(L2)` → L2 `DRAINING`; L3 next renew refuses; new mint under L2 refuses;
-  sibling L4 continues; in-flight AXIS call N is not killed.
+  sibling L4 continues. The ledger kills no in-flight AXIS call N; the
+  gateway's watcher does, when the revoke is a stop (Running calls, below).
 - `complete_drain` is explicit `DRAINING` → `REVOKED`. D3 does not infer AXIS exit.
 - Same `command_id` returns the first result. Same `command_id`, different parent
   → fail-closed. Same `lease_id`, different `command_id` is not mint idempotency.
@@ -3291,6 +3292,16 @@ is a stop: `retire:<id>` (`scripts/revoke_lease.mjs`, an approver's stop, a
 sibling dropped from the plan) and any other command id. So is an expiry
 before the end, and a stop issued after a normal end, which is a command of
 its own.
+
+**Running calls.** While a gateway has a `run` or native Bash command running,
+it asks each second which of their leases is stopped (`stoppedAmong`; the
+broker's `lease.stopped`, which only reads, when the broker holds the ledger):
+a lease, or a lease above it, that is `EXPIRED`, `ACTIVE` or `COMPLETING`
+past its expiry, or revoked by a stop. It kills those commands, which end
+`timed_out`; in the session sandbox only once the runner has killed their
+processes (`request cancelled`), or as a refused `timeout` with
+`executionUnknown` when the helper does not confirm that in 15 s. A lease that completed or ended as work ends is not stopped: its
+command finishes within its timeout, and the lease's next check refuses.
 
 **Dependencies.** When one lease receives another lease's output through a
 handoff the gateway controls (a staging bring-up, §3.9.6; a seed from another

@@ -85,7 +85,7 @@ func TestAxisModeRefusesExperimentBeforeBoot(t *testing.T) {
 	}
 }
 
-const execReply = `{"version":3,"request_id":"r1","status":"executed","exit_code":0,"stdout":"ok","stderr":"","duration_ms":1,"degraded":[],"timed_out":false,"execution":{"lease_id":"probe","axis_mode":"per_call","axis_invoked":true,"axis_starts":1,"axis_enforced":true,"policy_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}` + "\n"
+const execReply = `{"version":4,"request_id":"r1","status":"executed","exit_code":0,"stdout":"ok","stderr":"","duration_ms":1,"degraded":[],"timed_out":false,"execution":{"lease_id":"probe","axis_mode":"per_call","axis_invoked":true,"axis_starts":1,"axis_enforced":true,"policy_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}` + "\n"
 
 func TestAxisModeExplicitExec(t *testing.T) {
 	g, c := pipeGuest(t)
@@ -101,7 +101,7 @@ func TestAxisModeExplicitExec(t *testing.T) {
 		t.Fatal(err)
 	}
 	op := <-request
-	if op["version"] != 3.0 || op["lease_id"] != "probe" || op["axis_mode"] != "per_call" {
+	if op["version"] != 4.0 || op["lease_id"] != "probe" || op["axis_mode"] != "per_call" {
 		t.Errorf("unbound runner request: %v", op)
 	}
 	body, _ := json.Marshal(out)
@@ -118,7 +118,7 @@ func TestAxisModeRejectsRunnerMismatch(t *testing.T) {
 		`"axis_starts":1`:       `"axis_starts":0`,
 		`"timed_out":false,`:    "",
 		`"axis_enforced":true,`: "",
-		`"version":3`:           `"version":2`,
+		`"version":4`:           `"version":3`,
 		`"axis_invoked":true`:   `"axis_invoked":true,"unknown":1`,
 	} {
 		g, c := pipeGuest(t)
@@ -132,7 +132,7 @@ func TestAxisModeRejectsRunnerMismatch(t *testing.T) {
 func TestAxisModeReleaseAcknowledgement(t *testing.T) {
 	for _, lease := range []string{"probe", "wrong"} {
 		g, c := pipeGuest(t)
-		runner(t, c, []byte(`{"version":3,"request_id":"r1","status":"lease_released","axis_mode":"per_call","lease_id":"`+lease+`"}`+"\n"))
+		runner(t, c, []byte(`{"version":4,"request_id":"r1","status":"lease_released","axis_mode":"per_call","lease_id":"`+lease+`"}`+"\n"))
 		if err := g.ReleaseLease("probe"); (err == nil) != (lease == "probe") {
 			t.Fatalf("lease %s: %v", lease, err)
 		}

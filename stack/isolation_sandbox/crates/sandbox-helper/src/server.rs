@@ -6,7 +6,7 @@ use std::{fs, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
 use sandbox_protocol::{
     read_json_line, write_json_line, ControlErrorKind, ControlOperation, ControlRequest,
-    ControlResponse, ControlResult, TtySize, CONTROL_PROTOCOL_VERSION,
+    ControlResponse, ControlResult, ExecCancel, TtySize, CONTROL_PROTOCOL_VERSION,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
@@ -128,6 +128,19 @@ async fn handle_connection(helper: &Helper, stream: UnixStream) -> std::io::Resu
                 }
                 Err(error) => write_json_line(&mut stream, &respond(Err(error))).await,
             }
+        }
+        ControlOperation::Exec { spec } => {
+            let cancelled = async {
+                match read_json_line(&mut stream, MAX_CONTROL_REQUEST).await {
+                    Ok(line) if serde_json::from_slice::<ExecCancel>(&line).is_ok_and(|frame| frame.cancel) => {}
+                    _ => std::future::pending().await,
+                }
+            };
+            let result = helper
+                .exec_until(caller, spec, cancelled)
+                .await
+                .map(|result| ControlResult::Executed { result });
+            write_json_line(&mut stream, &respond(result)).await
         }
         op => {
             let response = dispatch(

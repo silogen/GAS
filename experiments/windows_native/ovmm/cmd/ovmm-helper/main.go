@@ -266,13 +266,18 @@ func (h *helper) serve(conn net.Conn, low bool) {
 		h.attachTerminal(pid, req.Op, io.MultiReader(bytes.NewReader(append([]byte(nil), early...)), conn), conn)
 		return
 	}
+	var cancelled <-chan struct{}
+	if named.Operation == "exec" {
+		cancelled = guest.WatchCancel(br)
+	}
 	start := time.Now()
-	op, body, err := h.dispatch(req.Op)
+	op, body, err := h.dispatch(req.Op, cancelled)
 	log.Printf("pid %d %s %.1f ms err=%v", pid, op, float64(time.Since(start).Microseconds())/1000, err)
 	writeResponse(conn, body, err)
 }
 
-func (h *helper) dispatch(raw json.RawMessage) (string, map[string]any, error) {
+// dispatch runs one operation; cancelled ends an exec early.
+func (h *helper) dispatch(raw json.RawMessage, cancelled <-chan struct{}) (string, map[string]any, error) {
 	var op struct {
 		Operation string `json:"operation"`
 	}
@@ -309,7 +314,7 @@ func (h *helper) dispatch(raw json.RawMessage) (string, map[string]any, error) {
 			Spec      execSpec `json:"spec"`
 		}
 		if err = strict(&r); err == nil {
-			body, err = h.exec(r.Spec)
+			body, err = h.exec(r.Spec, cancelled)
 		}
 	case "release_lease":
 		var r struct {
@@ -523,7 +528,7 @@ func (h *helper) get(id string) (*sandbox, error) {
 	return s, nil
 }
 
-func (h *helper) exec(spec execSpec) (map[string]any, error) {
+func (h *helper) exec(spec execSpec, cancelled <-chan struct{}) (map[string]any, error) {
 	if spec.AxisMode != guest.AxisMode || !idPattern.MatchString(spec.LeaseID) {
 		return nil, invalid("exec requires axis_mode=per_call and an explicit lease_id")
 	}
@@ -541,7 +546,9 @@ func (h *helper) exec(spec execSpec) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.tree.Lock()
+	if err := guest.LockUntil(&s.tree, cancelled); err != nil {
+		return nil, rejected("%v", err)
+	}
 	defer s.tree.Unlock()
 	if h.broker != "" {
 		if spec.Receipt == nil {
@@ -559,12 +566,14 @@ func (h *helper) exec(spec execSpec) (map[string]any, error) {
 		}
 	}
 	started := time.Now()
-	out, err := s.g.Exec(spec.LeaseID, spec.Argv, cwd, spec.Env, time.Duration(spec.TimeoutMs)*time.Millisecond, spec.Policy, spec.Limits)
+	out, err := s.g.ExecUntil(cancelled, spec.LeaseID, spec.Argv, cwd, spec.Env, time.Duration(spec.TimeoutMs)*time.Millisecond, spec.Policy, spec.Limits)
 	result := map[string]any{"exit_code": out.ExitCode, "stdout": out.Stdout, "stderr": out.Stderr, "timed_out": out.TimedOut, "execution": out.Execution,
 		"degraded": nonNil(out.Degraded), "duration_ms": time.Since(started).Milliseconds(), "reported_by": "sandbox"}
 	var re *guest.RunnerError
 	switch {
 	case err == nil:
+	case errors.Is(err, guest.ErrCancelled):
+		return nil, rejected("%v", err)
 	case errors.As(err, &re) && re.Kind == "invalid_request":
 		return nil, invalid("%s", re.Message)
 	// The call's own doing: its output, its spawn, or limits the runner will

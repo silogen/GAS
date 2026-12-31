@@ -42,7 +42,7 @@ use nix::{
     unistd::Pid,
 };
 use sandbox_protocol::{
-    read_json_line, write_json_line, AxisMode, CallLimits, EnforcementReport, ExecutionReport, RunnerErrorKind, RunnerHello,
+    read_json_line, write_json_line, AxisMode, FrameReader, CallLimits, EnforcementReport, ExecutionReport, RunnerErrorKind, RunnerHello,
     RunnerProtocolError, RunnerRequest, RunnerResponse, RunnerTemplateReady, ViewApplyEntry, ViewApplyReport, ViewFile,
     GUEST_HARNESS_BASE_URL, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_SERVICES_ROOT, GUEST_VIEW_PATH,
     MAX_SERVICES, RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
@@ -676,8 +676,9 @@ where
 
     let mut harness_pid: Option<i32> = None;
     let mut view_state = view::ViewState::default();
+    let mut frames = FrameReader::default();
     loop {
-        let line = match read_json_line(&mut stream, config.max_request_bytes).await {
+        let line = match frames.next(&mut stream, config.max_request_bytes).await {
             Ok(line) => line,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return leases.shutdown().await,
             Err(error) => return Err(RunnerError::Io(format!("request frame: {error}"))),
@@ -693,6 +694,10 @@ where
                 continue;
             }
         };
+        // The exec it named ended as it was sent.
+        if matches!(request, RunnerRequest::Cancel { .. }) {
+            continue;
+        }
         // Nothing a tool left behind may run while the runner works on the
         // workspace as root (export, import) or starts the next call.
         if config.axis_mode != AxisMode::PerLease {
@@ -731,8 +736,42 @@ where
                 }
                 Err(error) => error_response(request_id, &error),
             })
+        } else if matches!(request, RunnerRequest::Exec { .. }) {
+            enum Interrupted {
+                HelperGone,
+                Failed(RunnerError),
+            }
+            let running = request.request_id().to_owned();
+            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let cancel = Cancel(Some(cancel_rx));
+            let (reply, interrupted) = {
+                let call = dispatch(config, request, &mut harness_pid, &mut view_state, &terminal_token, services, &mut leases, &cancel);
+                tokio::pin!(call);
+                // The helper writes nothing during an exec but its cancel, and
+                // closes the stream only when it is gone.
+                let mut interrupted = None;
+                loop {
+                    tokio::select! {
+                        reply = &mut call => break (reply, interrupted),
+                        frame = frames.next(&mut stream, config.max_request_bytes), if interrupted.is_none() => {
+                            interrupted = match frame.map(|line| serde_json::from_slice::<RunnerRequest>(&line)) {
+                                Ok(Ok(RunnerRequest::Cancel { cancels, .. })) if cancels == running => None,
+                                Ok(_) => Some(Interrupted::Failed(RunnerError::InvalidRequest("a request during an exec".into()))),
+                                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Some(Interrupted::HelperGone),
+                                Err(error) => Some(Interrupted::Failed(RunnerError::Io(format!("request frame: {error}")))),
+                            };
+                            cancel_tx.send_replace(true);
+                        }
+                    }
+                }
+            };
+            match interrupted {
+                Some(Interrupted::HelperGone) => return leases.shutdown().await,
+                Some(Interrupted::Failed(error)) => return Err(error),
+                None => reply,
+            }
         } else {
-            dispatch(config, request, &mut harness_pid, &mut view_state, &terminal_token, services, &mut leases).await
+            dispatch(config, request, &mut harness_pid, &mut view_state, &terminal_token, services, &mut leases, &Cancel::default()).await
         };
         match reply {
             Reply::Frame(response) => write_frame(&mut stream, &response).await?,
@@ -778,6 +817,7 @@ enum Reply {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch(
     config: &RunnerConfig,
     request: RunnerRequest,
@@ -786,6 +826,7 @@ async fn dispatch(
     token: &str,
     services: &service::Services,
     leases: &mut leases::Leases,
+    cancel: &Cancel,
 ) -> Reply {
     let request_id = request.request_id().to_owned();
     if request_id.is_empty() || request_id.len() > 256 || request_id.chars().any(char::is_control) {
@@ -808,7 +849,7 @@ async fn dispatch(
     }
     match request {
         RunnerRequest::Exec { .. } | RunnerRequest::ReleaseLease { .. } => Reply::Frame(
-            leases.handle(config, request).await.unwrap_or_else(|error| error_response(request_id, &error))
+            leases.handle(config, request, cancel).await.unwrap_or_else(|error| error_response(request_id, &error))
         ),
         RunnerRequest::Export {
             max_bytes, path, ..
@@ -865,9 +906,9 @@ async fn dispatch(
             Ok(started) => started.into_response(request_id),
             Err(error) => error_response(request_id, &error),
         }),
-        RunnerRequest::Import { .. } => Reply::Frame(error_response(
+        RunnerRequest::Import { .. } | RunnerRequest::Cancel { .. } => Reply::Frame(error_response(
             request_id,
-            &RunnerError::Internal("import is handled by serve_stream".into()),
+            &RunnerError::Internal("handled by serve_stream".into()),
         )),
         RunnerRequest::ViewFill { lease, .. } => {
             let filled = match lease_dir(config, &lease) {
@@ -966,7 +1007,7 @@ async fn view_apply(
         let cwd = root.to_str().ok_or_else(|| RunnerError::InvalidRequest("the lease's path is not UTF-8".into()))?;
         let argv = vec![harness_profile::AXIS_CHANNEL.into(), "apply".into()];
         let (command, timeout_ms) = build_tool_command(config, argv, cwd, BTreeMap::new(), APPLY_TIMEOUT_MS, Some(policy.as_str()), None, false)?;
-        let output = run_tool_with_input(config, &command, config.max_output_bytes, timeout_ms, Some(plan.input.clone()))
+        let output = run_tool_with_input(config, &command, config.max_output_bytes, timeout_ms, Some(plan.input.clone()), &Cancel::default())
             .await
             .map_err(|error| refused(error.to_string()))?;
         let mut reported = BTreeMap::new();
@@ -2012,7 +2053,7 @@ async fn run_harness(
             write_claude_json(config, &env, json)?;
         }
         let spec = harness_spec(config, argv, cwd, env, view);
-        let output = execute_under(&spec, config.max_output_bytes, timeout_ms, profile.as_ref(), None).await?;
+        let output = execute_under(&spec, config.max_output_bytes, timeout_ms, profile.as_ref(), None, &Cancel::default()).await?;
         Ok(HarnessOutcome {
             pid: 0,
             uid: harness_uid(config),
@@ -2141,7 +2182,7 @@ async fn run_tool(
     max_output_bytes: usize,
     timeout_ms: u64,
 ) -> Result<CommandOutput, RunnerError> {
-    run_tool_with_input(config, spec, max_output_bytes, timeout_ms, None).await
+    run_tool_with_input(config, spec, max_output_bytes, timeout_ms, None, &Cancel::default()).await
 }
 
 /// `run_tool`, with `input` on the call's stdin.
@@ -2151,13 +2192,14 @@ async fn run_tool_with_input(
     max_output_bytes: usize,
     timeout_ms: u64,
     input: Option<Vec<u8>>,
+    cancel: &Cancel,
 ) -> Result<CommandOutput, RunnerError> {
     check_real_cwd(&spec.cwd, &config.workspace_path)?;
     if let Some(project) = &spec.project {
         check_project_mountpoint(&project.target)
             .map_err(|message| RunnerError::Configuration(format!("project path: {message}")))?;
     }
-    let outcome = execute_under(spec, max_output_bytes, timeout_ms, None, input).await;
+    let outcome = execute_under(spec, max_output_bytes, timeout_ms, None, input, cancel).await;
     stop_tools(config.tool_user);
     clear_axis_tmpdir(&config.workspace_path).await?;
     if spec.cwd != config.workspace_path {
@@ -2271,7 +2313,7 @@ async fn execute(
     max_output_bytes: usize,
     timeout_ms: u64,
 ) -> Result<CommandOutput, RunnerError> {
-    execute_under(spec, max_output_bytes, timeout_ms, None, None).await
+    execute_under(spec, max_output_bytes, timeout_ms, None, None, &Cancel::default()).await
 }
 
 /// A new outer command owns its process group, including the AXIS wrapper.
@@ -2321,6 +2363,7 @@ async fn execute_under(
     timeout_ms: u64,
     profile: Option<&harness_profile::Prepared>,
     input: Option<Vec<u8>>,
+    cancel: &Cancel,
 ) -> Result<CommandOutput, RunnerError> {
     let mut command = prepare_command(spec, if input.is_some() { Stdio::piped() } else { Stdio::null() })?;
     if let Some(profile) = profile {
@@ -2338,7 +2381,7 @@ async fn execute_under(
             let _ = stdin.write_all(&bytes).await;
         });
     }
-    let output = collect_child_output(&mut child, max_output_bytes, timeout_ms).await;
+    let output = collect_child_output(&mut child, max_output_bytes, timeout_ms, cancel).await;
     if output.is_err() {
         kill_and_reap(&mut child).await;
     }
@@ -2349,10 +2392,32 @@ async fn execute_under(
     output
 }
 
+/// The helper's `Cancel` of the exec in progress; `default()` is never
+/// cancelled.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Cancel(Option<tokio::sync::watch::Receiver<bool>>);
+
+impl Cancel {
+    pub(crate) fn requested(&self) -> bool {
+        self.0.as_ref().is_some_and(|receiver| *receiver.borrow())
+    }
+
+    pub(crate) async fn wait(&self) {
+        if let Some(receiver) = &self.0 {
+            if receiver.clone().wait_for(|&cancelled| cancelled).await.is_ok() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    }
+}
+
+/// A cancel ends the call as its deadline does.
 async fn collect_child_output(
     child: &mut Child,
     max_output_bytes: usize,
     timeout_ms: u64,
+    cancel: &Cancel,
 ) -> Result<CommandOutput, RunnerError> {
     enum Event {
         Stdout(io::Result<usize>),
@@ -2384,6 +2449,7 @@ async fn collect_child_output(
             read = stderr.read(&mut stderr_buffer), if !stderr_done => Event::Stderr(read),
             result = child.wait(), if status.is_none() => Event::Exited(result),
             () = &mut deadline => Event::TimedOut,
+            () = cancel.wait() => Event::TimedOut,
         };
         let result = match event {
             Event::Stdout(Ok(0)) => {
@@ -2885,7 +2951,7 @@ mod tests {
         let request = RunnerRequest::ViewScan { version: RUNNER_PROTOCOL_VERSION, request_id: "r1".into() };
         let services = service::Services::new(&config, "t", None);
         let Reply::Frame(RunnerResponse::Error { error, .. }) =
-            dispatch(&config, request, &mut None, &mut state, "t", &services, &mut leases::Leases::new(false)).await
+            dispatch(&config, request, &mut None, &mut state, "t", &services, &mut leases::Leases::new(false), &Cancel::default()).await
         else {
             panic!("a scan without the view drive is refused");
         };
