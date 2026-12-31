@@ -828,7 +828,8 @@ export function createStagingStore({ root, work, now = Date.now }) {
    * head the generation a person last saw (`unseen_since`). A person's
    * approval of what the head held at generation `seenThrough` lifts it; a
    * person's approval shown less than the head holds now keeps it, and says
-   * so (`unseen_since`). A release that needed no approval lifts it.
+   * so (`unseen_since`). A release that needed no approval keeps it: no
+   * person saw the head for it.
    */
   function release(id, { taint = null, approved = null, approvedUnder = null, checked = false, seenThrough = null, authorize } = {}) {
     return withLock(() => {
@@ -889,7 +890,8 @@ export function createStagingStore({ root, work, now = Date.now }) {
       }
       const generation = h.generation + 1;
       const wasUnseen = Number.isSafeInteger(h.unseen_since) ? h.unseen_since : null;
-      const unseen = checked ? (wasUnseen ?? h.generation) : approved && seenThrough !== h.generation ? wasUnseen : null;
+      const seen = approved && !checked && seenThrough === h.generation;
+      const unseen = seen ? null : checked ? (wasUnseen ?? h.generation) : wasUnseen;
       const { unseen_since: _was, ...rest } = h;
       const next = {
         ...rest,
@@ -907,7 +909,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
         files: changed,
         attribution: changed.map((rel) => ({ path: rel, commit: headWrote[rel] })),
         ...(approved ? { cleared_mark: Boolean(state.tainted) } : {}),
-        ...(unseen !== null && !checked ? { unseen_since: unseen } : {}),
+        ...(unseen !== null && approved && !checked ? { unseen_since: unseen } : {}),
       };
       const refused = publish(next, guard);
       return refused ?? saveAfterCommit(landed, result);

@@ -2756,7 +2756,8 @@ export function createUnifiedGateway({
     };
 
   // A held release (staging_plane.js askRelease): its approver is shown the
-  // staging's changes to the head it started from, each file's whole diff as
+  // staging's changes to the head it started from, or to the head a person
+  // last saw while automatic releases are on it, each file's whole diff as
   // pages, with DefenseClaw's advice, and approves them by their digest
   // (approver/server.js). The decision is applied when it comes (`apply`)
   // and recorded with what came of it. Null without an approver.

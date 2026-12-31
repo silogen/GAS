@@ -909,7 +909,10 @@ export function createStagingPlane({
       const before = store.generationFiles(since);
       if (!before) return refuse("changes_unread", { why: `generation ${since} of the head is not kept` });
       try {
-        shown = { ...(await manifestChanges({ before, after: state.files, pathOf: (_side, _rel, f) => store.objectPath(f.sha256) })), base_generation: since };
+        const all = await manifestChanges({ before, after: state.files, pathOf: (_side, _rel, f) => store.objectPath(f.sha256) });
+        // One that only undoes what passed leaves nothing changed since: it
+        // is shown by itself, as an approval needs a changed file.
+        if (all.entries.length) shown = { ...all, base_generation: since };
       } catch (e) {
         return refuse("changes_unread", { why: String(e.message || e).slice(0, 200) });
       }
@@ -939,7 +942,7 @@ export function createStagingPlane({
           rows: state.rows ?? [],
           approver_rule: bound.rule,
           held: held.held,
-          changes,
+          changes: shown,
           auto_check: entry.auto_check,
         },
         (d) => decided(store, id, entry, d),
@@ -958,7 +961,7 @@ export function createStagingPlane({
       generation: r.generation,
       files: r.files.length,
       digest: pathsDigest(r.files),
-      changes_digest: changes.digest,
+      changes_digest: shown.digest,
       ...(held.marked ? { marked: true } : {}),
       ...(asked ? {} : { approver: "none" }),
       ...(holdId ? { hold_id: holdId } : {}),

@@ -1135,7 +1135,8 @@ started with, at most 200, `unlisted` counting the rest.
   person is shown, and `changes_digest`, run from the generation a person
   last approved (the pending row's `changes.base_generation`), not from the
   head; an approval of less than the head holds when it lands clears no
-  taint. Its decision is applied when it comes: an `axis.staging.release` as above, or
+  taint, and a release that needed no approval does not move that
+  generation. Its decision is applied when it comes: an `axis.staging.release` as above, or
   an `axis.staging.release_refused`.
 - `axis.staging.release_refused`: `staging_id`, `by`, `reason` (`conflict`,
   `missing_content`, `lease_revoked` with `not_live`: `turn` when the agent's
