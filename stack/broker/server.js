@@ -539,7 +539,7 @@ export async function startBroker({
       time: Date.now() / 1000,
       check_id: `chk_${randomBytes(12).toString("hex")}`,
       kind,
-      stage: msg.stage === "effect" || kind === "file" || kind === "sql" || kind === "mail" ? "effect" : "issue",
+      stage: kind === "mail" && msg.stage === "hold" ? "hold" : msg.stage === "effect" || kind === "file" || kind === "sql" || kind === "mail" ? "effect" : "issue",
       purpose: str(msg.purpose),
       command_id: str(msg.command_id),
       grant_id: str(msg.grant_id),
@@ -562,7 +562,7 @@ export async function startBroker({
       log(`${kind} ${str(msg.purpose) ?? str(msg.server) ?? ""} ${what} refused: ${out.reason}`);
       return { ok: false, error: out.reason, check_id: row.check_id };
     }
-    return { ok: true, check_id: row.check_id, checked_at: row.time };
+    return { ok: true, check_id: row.check_id, checked_at: row.time, stage: row.stage };
   };
 
   const proxy = {

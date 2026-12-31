@@ -601,18 +601,37 @@ export function checkSqlGrant(sink, { grant_id, slot, resource, from, effect_id,
 }
 
 /**
- * The mail hop's question immediately before it hands a confirmed hold to
- * SMTP: a mail.send grant for exactly this slot and message, with its
+ * The mail hop's question, asked twice. Both times: a mail.send grant for
+ * exactly this slot, message and `valid_until` (the whole seconds of the
+ * grant's own, which the hold keeps and confirm is judged by), with its
  * publish and writer leases ACTIVE, and `dest_digest` the sender and
- * recipient the publish lease holds. The grant was spent when the hold was
- * reserved, and a person confirmed the hold since; neither stands for a
- * lease that was stopped. A turn that is simply over stops nothing here: the
- * hold outlives it by design, and the person's next message is not a no.
+ * recipient the publish lease holds.
+ *
+ * At stage `hold`, before the hop reserves a hold, the grant is also
+ * unspent and unexpired: the hold is what spends it.
+ *
+ * At stage `send` (the default), immediately before it hands a confirmed
+ * hold to SMTP, the grant was spent when the hold was reserved, and a person
+ * confirmed the hold before its `valid_until`; neither stands for a lease
+ * that was stopped. A turn that is simply over stops nothing here: the hold
+ * outlives it by design, and the person's next message is not a no.
  */
-export function checkMailGrant(sink, { grant_id, slot, effect_id, dest_digest } = {}, { now = Date.now() / 1000, env = process.env } = {}) {
+export function checkMailGrant(
+  sink,
+  { grant_id, slot, effect_id, valid_until, dest_digest, stage = "send" } = {},
+  { now = Date.now() / 1000, env = process.env } = {},
+) {
+  if (stage !== "hold" && stage !== "send") return refuse("unknown_stage");
   const grant = typeof grant_id === "string" && grant_id ? sink.publishGrantById(grant_id) : null;
   if (!grant) return refuse("unknown_grant");
   if (grant.effect_type !== EFFECT_TYPE.mailSend) return refuse("not_a_mail_grant");
   if (grant.dest?.slot !== slot || !effect_id || grantEffectId(grant) !== effect_id) return refuse("grant_mismatch");
+  if (valid_until === undefined || valid_until === null || valid_until === "") return refuse("valid_until_missing");
+  if (!Number.isInteger(valid_until) || valid_until !== Math.floor(Number(grant.valid_until))) return refuse("grant_mismatch");
+  if (stage === "hold") {
+    if (grant.consumed_at) return refuse("grant_spent");
+    if (grantExpired(grant, now)) return refuse("grant_expired");
+    return onLeaseDest(sink, grantLeasesLive(sink, grant, now), "mail", slot, dest_digest);
+  }
   return onLeaseDest(sink, grantLeasesLive(sink, grant, now, { turnOver: true, env }), "mail", slot, dest_digest);
 }
