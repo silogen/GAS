@@ -2070,9 +2070,12 @@ export function createUnifiedGateway({
     const d = await approver.request({ ...approval, command: redactCommand(runArgs.shell ?? runArgs.command), reason: engine?.reason ?? null });
     let result = held;
     if (d.decision === "approved") {
+      // The turn may be over by now, or its lease set aside for a later one.
+      const leaseId = runArgs.identity?.lineage?.lease_id ?? approval.lease_id;
       result = await handleRun({
         ...runArgs,
         seq: identity.nextSeq(),
+        leaseEnded: !leaseUsable(leaseId),
         requireApproval: false,
         policyDigest: null,
         admissionEngine: engine

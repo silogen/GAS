@@ -465,6 +465,9 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   runs, and an export or a push is left to the run tool.
  *   installTool is install_packages when the gateway serves it: a command
  *   that fails outside a ReadOnly turn says that it installs Python and npm packages.
+ *   leaseEnded: the caller found the call's lease no longer usable (its turn
+ *   is over, or it is set aside for a later turn) after the call waited for
+ *   an approval; the call is refused as lease_revoked and asks no one.
  */
 export async function handleRun({
   command,
@@ -479,6 +482,7 @@ export async function handleRun({
   guardUnavailable = false,
   workspaceNotSeeded = null,
   dependencyNotActive = null,
+  leaseEnded = false,
   requireApproval = false,
   policyDigest = null,
   approver = null,
@@ -660,7 +664,14 @@ export async function handleRun({
     identity.rememberWallet({ lease_id: identity.lineage.lease_id });
   }
 
+  if (leaseEnded && !admission) {
+    authorityStoreOk = true;
+    leaseRevoked = true;
+    admission = planAdmission({ sinkOk: true, auditRequired: auditRequired(env), leaseRevoked: true, policyDigest, approver, evidence });
+  }
+
   const brokered =
+    !leaseEnded &&
     sinkOk &&
     !unknownLease &&
     !(started && !started.ok) &&

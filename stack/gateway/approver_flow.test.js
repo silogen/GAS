@@ -414,6 +414,29 @@ test("a held command waits for the approver; approved, it runs once and its reco
   );
 });
 
+test("a held command approved after its turn is over does not run: its lease is checked again after the wait", async () => {
+  await withApprover(
+    async ({ approver, admin, approvalRows, gw }) => {
+      await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+      const lease = gw.identity.turnLeaseId;
+      const run = gw.runTool("git filter-branch --force HEAD");
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      assert.equal(held.kind, "command");
+
+      await gw.classifyRequest(newTurn("stop, just read the logs"));
+      assert.notEqual(gw.identity.turnLeaseId, lease, "the next turn has its own lease");
+      await admin({ op: "approve", approval_id: held.approval_id });
+      const out = await run;
+      assert.equal(out.ran, false, JSON.stringify(out.event));
+      assert.equal(out.event.block_reason, "lease_revoked");
+      const decided = approvalRows().find((r) => r.event === "axis.approval.decided" && r.kind === "command");
+      assert.deepEqual([decided.decision, decided.outcome], ["approved", "lease_revoked"]);
+    },
+    { env: AMD_RULES },
+  );
+});
+
 test("a held command is listed whole; one too long to list whole is refused, not cut, and does not run", async () => {
   await withApprover(
     async ({ approver, admin, approvalRows, gw, logPath }) => {
