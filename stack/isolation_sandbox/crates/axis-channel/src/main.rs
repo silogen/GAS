@@ -11,6 +11,7 @@ use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -236,18 +237,37 @@ fn guest_proxy(mut args: impl Iterator<Item = String>) {
 fn proxy_one(tcp: TcpStream, cid: u32, port: u32) -> io::Result<()> {
     let vsock = vsock_connect(cid, port)?;
     tcp.set_nodelay(true)?;
-    relay(OwnedFd::from(tcp), OwnedFd::from(vsock))
+    relay(OwnedFd::from(tcp), OwnedFd::from(vsock), HARNESS_CLOSED_GRACE)
 }
+
+/// How long the gateway's answer may take once the harness has closed its
+/// side. Firecracker does not pass a half-close on to the host, so neither the
+/// helper nor the gateway learns of it, and an answer the gateway keeps open
+/// (an idle MCP event stream, which Claude Code drops every 6 minutes) would
+/// hold the connection, and one of the helper's relay slots, until the gateway
+/// next writes.
+const HARNESS_CLOSED_GRACE: Duration = Duration::from_secs(10);
 
 /// Copies between two sockets both ways. A direction that ends shuts down the
 /// other socket's write side: the gateway closes an idle keep-alive
 /// connection (Node's default is 5 s, less than a slow model's answer), and
 /// the harness has to see that close then, not as a reset on its next request.
-fn relay(a: OwnedFd, b: OwnedFd) -> io::Result<()> {
+/// Once `a` (the harness) has ended, `b` gets `grace` to end too; then it is
+/// shut down both ways, which the host does see.
+fn relay(a: OwnedFd, b: OwnedFd, grace: Duration) -> io::Result<()> {
     let (mut a_rd, a_wr) = (fs::File::from(a.try_clone()?), fs::File::from(a));
+    let b_end = b.try_clone()?;
     let (mut b_rd, b_wr) = (fs::File::from(b.try_clone()?), fs::File::from(b));
-    let up = thread::spawn(move || copy_then_shutdown(&mut a_rd, b_wr));
+    let (down_done, down_ended) = mpsc::channel::<()>();
+    let up = thread::spawn(move || {
+        let copied = copy_then_shutdown(&mut a_rd, b_wr);
+        if down_ended.recv_timeout(grace) == Err(mpsc::RecvTimeoutError::Timeout) {
+            let _ = nix::sys::socket::shutdown(b_end.as_raw_fd(), nix::sys::socket::Shutdown::Both);
+        }
+        copied
+    });
     let down = copy_then_shutdown(&mut b_rd, a_wr);
+    let _ = down_done.send(());
     let up = up.join().unwrap_or_else(|_| Err(io::Error::other("relay thread panicked")));
     down.and(up)
 }
@@ -290,9 +310,13 @@ mod tests {
     /// A relay between a harness's socket pair and a gateway's, as guest-proxy
     /// runs one; returns the harness's and the gateway's ends.
     fn relayed() -> (UnixStream, UnixStream, thread::JoinHandle<io::Result<()>>) {
+        relayed_within(HARNESS_CLOSED_GRACE)
+    }
+
+    fn relayed_within(grace: Duration) -> (UnixStream, UnixStream, thread::JoinHandle<io::Result<()>>) {
         let (harness, near) = UnixStream::pair().unwrap();
         let (far, gateway) = UnixStream::pair().unwrap();
-        let relay = thread::spawn(move || relay(OwnedFd::from(near), OwnedFd::from(far)));
+        let relay = thread::spawn(move || relay(OwnedFd::from(near), OwnedFd::from(far), grace));
         for end in [&harness, &gateway] {
             end.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         }
@@ -328,5 +352,31 @@ mod tests {
         drop(gateway);
         assert_eq!(read_to_end(&harness), b"HTTP/1.1 200 OK\r\n\r\n");
         relay.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_harness_that_closes_ends_an_answer_the_gateway_keeps_open() {
+        let (harness, mut gateway, relay) = relayed_within(Duration::from_millis(200));
+        (&harness).write_all(b"GET /mcp HTTP/1.1\r\n\r\n").unwrap();
+        let mut request = [0_u8; 21];
+        gateway.read_exact(&mut request).unwrap();
+        let head = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+        gateway.write_all(head).unwrap();
+        let mut got = [0_u8; 52];
+        (&harness).read_exact(&mut got).unwrap();
+        assert_eq!(&got, head);
+        drop(harness);
+        thread::sleep(Duration::from_millis(50));
+        assert!(!relay.is_finished(), "the answer gets its grace");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !relay.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "the relay outlived the closed harness");
+            thread::sleep(Duration::from_millis(10));
+        }
+        relay.join().unwrap().unwrap();
+        assert!(
+            gateway.write_all(b"data: late\n\n").is_err(),
+            "closed both ways, as the host sees it"
+        );
     }
 }
