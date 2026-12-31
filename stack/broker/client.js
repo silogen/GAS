@@ -402,6 +402,11 @@ export class RemoteLedger {
         const hit = withdrawnChain(lease_id);
         return hit?.lease_id === lease_id ? hit.withdrawal : null;
       },
+      stoppedAmong: (lease_ids) => {
+        if (!lease_ids?.length) return [];
+        const stopped = this.call("lease.stopped", { lease_ids })?.result;
+        return Array.isArray(stopped) ? stopped : [];
+      },
     };
   }
 

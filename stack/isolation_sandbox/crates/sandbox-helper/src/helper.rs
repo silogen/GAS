@@ -19,7 +19,7 @@ use std::{
 };
 
 use sandbox_protocol::{
-    read_json_line, write_json_line, AxisMode, ControlErrorKind, CreateSpec, ExecResult, ExecSpec,
+    read_json_line, write_json_line, AxisMode, ControlErrorKind, FrameReader, CreateSpec, ExecResult, ExecSpec,
     ExportResult, ExportRetry, HarnessResult, HarnessSpec, HelperInfo, ImportResult, LeaseRef,
     RunnerHello, RunnerRequest, RunnerResponse, SandboxHandle, ServiceReport, ServiceSpec, TtySize, ViewCopyReport,
     ViewFillReport, ViewScanReport, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_HARNESS_UID,
@@ -361,6 +361,17 @@ impl Helper {
     }
 
     pub async fn exec(&self, caller: u32, spec: ExecSpec) -> Result<ExecResult, HelperError> {
+        self.exec_until(caller, spec, std::future::pending()).await
+    }
+
+    /// `exec`, which `cancelled` ends early: a call still waiting for the
+    /// runner never runs; a running one is killed and answers as timed out.
+    pub async fn exec_until(
+        &self,
+        caller: u32,
+        spec: ExecSpec,
+        cancelled: impl std::future::Future<Output = ()>,
+    ) -> Result<ExecResult, HelperError> {
         let session = self.owned(caller, &spec.sandbox_id).await?;
         self.check_mode(&session.handle, spec.axis_mode)?;
         validate_id("lease_id", &spec.lease_id)?;
@@ -377,7 +388,11 @@ impl Helper {
         let digest = spec.policy.as_deref().map(policy_digest);
         let started = Instant::now();
         // Redeem immediately before dispatch, not before waiting behind another call.
-        let mut channel = session.channel.lock().await;
+        tokio::pin!(cancelled);
+        let mut channel = tokio::select! {
+            channel = session.channel.lock() => channel,
+            () = &mut cancelled => return Err(HelperError::Rejected("exec cancelled before it ran".into())),
+        };
         if let Some(broker) = &self.config.broker {
             if receipt_lease(spec.cwd.as_deref())? != spec.lease_id {
                 return Err(HelperError::Rejected("lease_id differs from lease directory".into()));
@@ -415,7 +430,16 @@ impl Helper {
             stable_path: spec.stable_path,
         };
         let deadline = Duration::from_millis(spec.timeout_ms) + RESPONSE_GRACE;
-        let response = match round_trip(&mut channel, &request, deadline).await {
+        let cancel = RunnerRequest::Cancel {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id: next_request_id(&mut channel),
+            cancels: request_id.clone(),
+        };
+        let cancel = async move {
+            cancelled.await;
+            cancel
+        };
+        let response = match round_trip_until(&mut channel, &request, deadline, cancel).await {
             Ok(response) => response,
             Err(error) => return Err(self.channel_failed(&session, channel, error).await),
         };
@@ -1477,12 +1501,34 @@ async fn round_trip(
     request: &RunnerRequest,
     deadline: Duration,
 ) -> Result<RunnerResponse, HelperError> {
+    round_trip_until(channel, request, deadline, std::future::pending()).await
+}
+
+/// `round_trip`, which writes the request `cancel` yields while it waits,
+/// then waits on for the answer to `request`.
+async fn round_trip_until(
+    channel: &mut RunnerChannel,
+    request: &RunnerRequest,
+    deadline: Duration,
+    cancel: impl std::future::Future<Output = RunnerRequest>,
+) -> Result<RunnerResponse, HelperError> {
     if channel.broken {
         return Err(HelperError::Unavailable("runner channel is broken".into()));
     }
     let result = timeout(deadline, async {
         write_json_line(&mut channel.stream, request).await?;
-        read_json_line(&mut channel.stream, MAX_RUNNER_FRAME).await
+        let mut frames = FrameReader::default();
+        let cancel = std::pin::pin!(cancel);
+        let mut cancel = Some(cancel);
+        loop {
+            tokio::select! {
+                line = frames.next(&mut channel.stream, MAX_RUNNER_FRAME) => return line,
+                frame = async { cancel.as_mut().expect("guarded").await }, if cancel.is_some() => {
+                    cancel = None;
+                    write_json_line(&mut channel.stream, &frame).await?;
+                }
+            }
+        }
     })
     .await;
     let line = match result {
@@ -2211,6 +2257,65 @@ mod tests {
         });
         assert!(helper.exec(1000, exec_spec(AxisMode::PerCall, "r1")).await.is_err());
         peer.await.unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn executed(request_id: &str, timed_out: bool) -> serde_json::Value {
+        serde_json::json!({"status":"executed","version":RUNNER_PROTOCOL_VERSION,
+            "request_id":request_id,"exit_code":if timed_out { -1 } else { 0 },"stdout":"","stderr":"","degraded":[],
+            "duration_ms":1,"timed_out":timed_out,"execution":{"lease_id":"L1","axis_mode":"per_call","axis_invoked":true,
+            "axis_enforced":false,"axis_starts":1,"policy_digest":policy_digest("test\n")}})
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_exec_has_the_runner_kill_it_and_waits_for_its_answer() {
+        let root = temp_root("cancel-exec");
+        let (client, server) = UnixStream::pair().unwrap();
+        let (helper, _) = helper_with_session(&root, client).await;
+        let (started, cancel) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let mut runner = BufReader::new(server);
+            let exec: RunnerRequest = serde_json::from_slice(&read_json_line(&mut runner, 4096).await.unwrap()).unwrap();
+            started.send(()).unwrap();
+            let cancel: RunnerRequest = serde_json::from_slice(&read_json_line(&mut runner, 4096).await.unwrap()).unwrap();
+            let RunnerRequest::Cancel { cancels, request_id, .. } = cancel else { panic!("{cancel:?}") };
+            assert_eq!(cancels, exec.request_id());
+            assert_ne!(request_id, exec.request_id());
+            write_json_line(&mut runner, &executed(exec.request_id(), true)).await.unwrap();
+            let next: RunnerRequest = serde_json::from_slice(&read_json_line(&mut runner, 4096).await.unwrap()).unwrap();
+            assert!(matches!(next, RunnerRequest::Exec { .. }), "{next:?}");
+            write_json_line(&mut runner, &executed(next.request_id(), false)).await.unwrap();
+        });
+        let cancelled = async {
+            cancel.await.unwrap();
+        };
+        let mut spec = exec_spec(AxisMode::PerCall, "r1");
+        spec.timeout_ms = 60_000;
+        let result = tokio::time::timeout(Duration::from_secs(5), helper.exec_until(1000, spec, cancelled))
+            .await
+            .expect("the cancel reached the runner")
+            .unwrap();
+        assert!(result.timed_out && result.exit_code == -1, "{result:?}");
+        assert!(!helper.exec(1000, exec_spec(AxisMode::PerCall, "r2")).await.unwrap().timed_out);
+        peer.await.unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_exec_cancelled_while_it_waits_for_the_runner_never_runs() {
+        let root = temp_root("cancel-queued");
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let (helper, _) = helper_with_session(&root, client).await;
+        let session = helper.sessions.lock().await["sbx-1"].clone();
+        let busy = session.channel.lock().await;
+        let error = helper.exec_until(1000, exec_spec(AxisMode::PerCall, "r1"), async {}).await.unwrap_err();
+        assert!(error.to_string().contains("cancelled before it ran"), "{error}");
+        drop(busy);
+        drop(helper);
+        drop(session);
+        let mut sent = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut server, &mut sent).await.unwrap();
+        assert!(sent.is_empty(), "{}", String::from_utf8_lossy(&sent));
         fs::remove_dir_all(root).unwrap();
     }
 

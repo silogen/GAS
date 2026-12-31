@@ -17,6 +17,7 @@ export const GATEWAY_OPS = new Set([
   "emit",
   "device_sample",
   "lease.get",
+  "lease.stopped",
   "grant.get",
   "push.last",
   "turn_envelope",

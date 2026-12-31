@@ -96,6 +96,9 @@ function callEnv(own, claimed) {
   return out;
 }
 
+/** The most leases one lease.stopped asks about: a gateway's running calls. */
+const MAX_STOPPED_ASK = 256;
+
 function str(v) {
   return typeof v === "string" && v ? v : null;
 }
@@ -257,6 +260,10 @@ export async function startBroker({
       const store = str(lease_id) ? sink.leases() : null;
       return { ok: true, result: store?.get(lease_id) ?? null, withdrawn: store?.withdrawnChain?.(lease_id) ?? null };
     },
+    "lease.stopped": ({ lease_ids }) => ({
+      ok: true,
+      result: Array.isArray(lease_ids) ? sink.leases()?.stoppedAmong(lease_ids.slice(0, MAX_STOPPED_ASK).filter(str)) ?? [] : [],
+    }),
     "grant.get": ({ command_id }) => ({ ok: true, result: sink.publishGrant(str(command_id)) }),
     "push.last": ({ campaign_id, repo, ref }) => ({
       ok: true,
