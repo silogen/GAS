@@ -824,11 +824,15 @@ services and the commit `/opt/gas` was built from.
 
 **SQL and mail appliers, when you run them.** The installer does not install
 `scripts/sql_applier_server.mjs` or `scripts/mail_applier_server.mjs`. They
-ask the broker right before each statement and each mail, so upgrade in this
-order:
+ask the broker right before each statement, before each mail hold is made,
+and again before each mail is sent, so upgrade in this order:
 
 1. Upgrade and restart the broker. One from before this check refuses the
-   question (`op_not_allowed`): no SQL update runs, and a confirmed mail waits.
+   question (`op_not_allowed`): no SQL update runs, no mail hold is made, and
+   a confirmed mail waits. A broker whose yes to a hold does not say it
+   checked one (`stage` `hold`) counts as a no (`broker_too_old`), and a mail
+   applier that does not send a hold's deadline has every send refused
+   (`valid_until_missing`) until it is upgraded too.
 2. Set `GAS_BROKER_PROXY_SOCKET` and `GAS_BROKER_UID` for each applier.
 3. Restart the appliers.
 
