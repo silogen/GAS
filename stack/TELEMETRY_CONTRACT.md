@@ -1461,7 +1461,8 @@ Written by the broker process itself, in the transaction they record:
   service does nothing. A service that gets no answer does nothing either
   (`broker_unavailable`, `broker_timeout`); the mail applier then leaves
   the hold confirmed for a later drain. A recorded refusal that will not
-  change (a lease stopped or expired, `not_a_mail_grant`, `grant_mismatch`,
+  change (a lease stopped or expired, or one whose work it received,
+  `dependency_not_active`; `not_a_mail_grant`, `grant_mismatch`,
   `dest_mismatch`: a hold keeps the recipient it was made with)
   moves it to canceled with a `refused` journal entry naming the `check_id`;
   after any other, such as `unknown_grant`, it waits as well.
@@ -1469,7 +1470,9 @@ Written by the broker process itself, in the transaction they record:
   still counts, and the row names it in `turn_over`: its revoke is
   `turn-over:<lease_id>` and no other revoke of it succeeded, before or
   since, it is inside its `expiry`, its parent and every lease above are
-  ACTIVE, and the catalog in force still grants what it held. A turn's lease
+  ACTIVE, the catalog in force still grants what it held, and the work it
+  received from other leases still stands (else `dependency_not_active`, as
+  for a lease still ACTIVE). A turn's lease
   replaced or narrowed while the turn goes on (for taint, or an authority
   change), and one under a turn's lease, do not.
   A yes says the effect was allowed, not that it ran. The row is written

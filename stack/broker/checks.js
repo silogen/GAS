@@ -529,7 +529,8 @@ export function checkFileGrant(
 /**
  * A grant's publish and writer leases, each with every ancestor, ACTIVE and
  * inside its deadline. With `turnOver`, one that ended only because its turn
- * was over also counts (endedOnlyWithTurn), and is named in `turn_over`.
+ * was over also counts (endedOnlyWithTurn), and is named in `turn_over`, so
+ * long as the work it received from other leases still stands.
  */
 function grantLeasesLive(sink, grant, now, { turnOver = false } = {}) {
   const named = { lease_id: grant.publish_lease_id ?? null, writer_lease_id: grant.writer_lease_id ?? null };
@@ -537,6 +538,9 @@ function grantLeasesLive(sink, grant, now, { turnOver = false } = {}) {
   const holds = (id) => {
     const live = liveNow(sink, id, now);
     if (live.ok || !turnOver || live.reason !== "lease_not_active" || !endedOnlyWithTurn(sink, live.row, now)) return live;
+    // liveLease asks this only of a lease still ACTIVE.
+    const standing = dependencyStanding(sink, live.row.lease_id, { now });
+    if (!standing.ok) return { ok: false, reason: standing.reason, row: live.row, dependency: standing.dependency };
     ended.push(live.row.lease_id);
     return { ok: true };
   };

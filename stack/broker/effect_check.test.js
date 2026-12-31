@@ -28,6 +28,7 @@ import {
   commitTurnChild,
   consumePublishGrant,
   freezePublishExport,
+  recordLeaseDependencies,
   retireLeaseCone,
   retireTurnCone,
 } from "../gateway/tool_plane/broker.js";
@@ -138,7 +139,7 @@ function publishSetup(sink, session, category, egress) {
   const paths = [{ path: "out.txt", hash: `sha256:${"a".repeat(64)}` }];
   assert.equal(commitPublishExport(sink, { command_id: wrote.command_id, lease_id: writer.lease_id, campaign_id: root, paths: ["out.txt"] }).ok, true);
   assert.equal(freezePublishExport(sink, wrote.command_id, paths).ok, true);
-  return { root, writer, publisher, pub: run(publisher, 1) };
+  return { identity, root, writer, publisher, pub: run(publisher, 1) };
 }
 
 function sqlGrant(sink, session) {
@@ -263,11 +264,12 @@ async function appliersHere(t, { socketPath, sql, mail, timeoutMs }) {
       dest: { slot: SQL_SLOT, resource: g.ask.resource }, body: "approved", precondition: g.ask.from,
       grant_id: g.ask.grant_id, ticketSock: sqlApplier.ticketSock,
     }),
-    send: async (g) => {
+    send: async (g, { confirmed = () => {} } = {}) => {
       const grant_id = g.ask.grant_id;
       const held = await applyMail({ dest: { slot: MAIL_SLOT }, subject: "halo", body: "halo-mail-hop", grant_id, ticketSock: mailApplier.ticketSock });
       assert.equal(held.status, MAIL_STATES.held, held.reason);
       await mailApplierConfirm(mailApplier.confirmSock, { grant_id, digest: held.digest });
+      confirmed();
       const past = new Date(Date.now() - 1000);
       utimesSync(join(mailApplier.dirs.confirmed, grant_id), past, past);
       return (await mailApplier.drain())[0];
@@ -422,6 +424,18 @@ test("a confirmed mail outlives a turn that is simply over, and nothing else tha
     assert.equal(b.checked().at(-1).turn_over, undefined, what);
   }
 
+  // The turn's own lease received work another lease wrote, stopped since.
+  const dep = mailGrant(b.sink, "s-stop-dependency");
+  const fix = commitTurnChild(b.sink, { identity: dep.identity, envelope: ENVELOPE.ExecuteLocal, category: "Build", egress: [], env: {} }).lease;
+  assert.equal(recordLeaseDependencies(b.sink, { lease_id: dep.publisher.lease_id, sources: [{ lease_id: fix.lease_id }] }).ok, true);
+  over(dep);
+  assert.equal((await ask(dep)).ok, true, "the work it received still stands");
+  retireLeaseCone(b.sink, fix.lease_id);
+  const stopped = await ask(dep);
+  assert.deepEqual([stopped.ok, stopped.error], [false, "dependency_not_active"], "a stop of the work behind it is a no");
+  const row2 = b.checked().at(-1);
+  assert.deepEqual([row2.ok, row2.reason, row2.turn_over], [false, "dependency_not_active", undefined], "the ledger says why");
+
   // Only the hop a person confirms at has a wait the turn may end in.
   const sql = sqlGrant(b.sink, "s-over-sql");
   over(sql);
@@ -433,6 +447,16 @@ test("a confirmed mail outlives a turn that is simply over, and nothing else tha
   b.sink.authorityCatalog = { current: () => ({ ...now, digest: "changed", catalog: { ...now.catalog, rows: now.catalog.rows.filter((r) => r.label !== "ShipMail") } }) };
   assert.equal((await ask(g)).error, "lease_not_active", "the row was withdrawn since");
   b.sink.authorityCatalog = catalog;
+});
+
+test("a confirmed mail whose lease received work stopped since is canceled, and no one is mailed", async (t) => {
+  const b = await brokerHere(t);
+  const a = await appliersHere(t, { socketPath: b.proxySocket, sql: SQL, mail: MAIL });
+  const g = mailGrant(b.sink, "s-mail-dependency");
+  const fix = commitTurnChild(b.sink, { identity: g.identity, envelope: ENVELOPE.ExecuteLocal, category: "Build", egress: [], env: {} }).lease;
+  assert.equal(recordLeaseDependencies(b.sink, { lease_id: g.publisher.lease_id, sources: [{ lease_id: fix.lease_id }] }).ok, true);
+  const mail = await a.send(g, { confirmed: () => retireLeaseCone(b.sink, fix.lease_id) });
+  assert.deepEqual([mail.reason, mail.status, a.smtp.messages.length], ["dependency_not_active", MAIL_STATES.canceled, 0], "a stop does not change");
 });
 
 test("a push ticket checked again at the hop sees a lease revoked since it was issued", async (t) => {
