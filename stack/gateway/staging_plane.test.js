@@ -194,7 +194,7 @@ test("a lease of a work that held nothing, with no directory yet, is brought up 
   assert.equal(existsSync(join(w.stateRoot, "T")), false, "no seed gave T a directory");
   assert.equal(await w.plane.beforeCall("T"), null);
   assert.equal(w.read("T", "parse.py"), "def parse(line): return line.split()\n");
-  assert.deepEqual(w.events.filter(([k]) => k === "bring_up").map(([, f]) => [f.lease_id, f.via, f.writes]), [["T", "host", 1]]);
+  assert.deepEqual(w.events.filter(([k]) => k === "bring_up").map(([, f]) => [f.lease_id, f.via, f.writes, f.depends_on]), [["T", "host", 1, ["D"]]]);
 });
 
 test("undo: a local call's changes to the staging's files are written back and kept as a backup; its new files stay", async (t) => {
